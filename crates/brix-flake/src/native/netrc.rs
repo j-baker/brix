@@ -97,21 +97,38 @@ impl Netrc {
         std::fs::read_to_string(path).ok().map(|t| Netrc::parse(&t))
     }
 
-    /// The credentials for `host`: the first matching `machine` entry
-    /// (compared case-insensitively, as curl does), else the `default`.
-    pub fn lookup(&self, host: &str) -> Option<&Credentials> {
+    /// The first `machine` entry for `host` (compared case-insensitively,
+    /// as curl does).
+    pub fn machine(&self, host: &str) -> Option<&Credentials> {
         self.machines
             .iter()
             .find(|(m, _)| m.eq_ignore_ascii_case(host))
             .map(|(_, c)| c)
-            .or(self.default.as_ref())
+    }
+
+    /// The `default` entry, which stands for every host without a
+    /// `machine` entry of its own.
+    pub fn default_entry(&self) -> Option<&Credentials> {
+        self.default.as_ref()
+    }
+
+    /// The credentials for `host`: its [`Netrc::machine`] entry, else the
+    /// `default`.
+    pub fn lookup(&self, host: &str) -> Option<&Credentials> {
+        self.machine(host).or(self.default_entry())
     }
 
     /// The `Authorization: Basic …` header value for `host`, if any.
     pub fn basic_auth_header(&self, host: &str) -> Option<String> {
-        let c = self.lookup(host)?;
-        let raw = format!("{}:{}", c.login, c.password);
-        Some(format!("Basic {}", base64::encode(raw.as_bytes())))
+        self.lookup(host).map(Credentials::basic_auth_header)
+    }
+}
+
+impl Credentials {
+    /// The `Authorization: Basic …` header value of these credentials.
+    pub fn basic_auth_header(&self) -> String {
+        let raw = format!("{}:{}", self.login, self.password);
+        format!("Basic {}", base64::encode(raw.as_bytes()))
     }
 }
 

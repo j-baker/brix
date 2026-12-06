@@ -31,7 +31,10 @@ serde_json.workspace = true
 bstr.workspace = true
 regex.workspace = true
 libc.workspace = true
-rustix = { workspace = true, features = ["termios"] }
+# `system`: the host name a FlakeHub token is made for.
+rustix = { workspace = true, features = ["termios", "system"] }
+# The expiry of a FlakeHub token, in local time.
+jiff = { workspace = true, features = ["tz-system", "tzdb-zoneinfo"] }
 # Safe interface enumeration and process execution; personality setters on Linux.
 nix = { version = "0.31", default-features = false, features = ["net", "process", "personality"] }
 tempfile.workspace = true

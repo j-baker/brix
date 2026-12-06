@@ -25,7 +25,8 @@ serde_json.workspace = true
 bstr.workspace = true
 regex.workspace = true
 libc.workspace = true
-rustix = { workspace = true, features = ["termios"] }
+rustix = { workspace = true, features = ["termios", "system"] }
+jiff = { workspace = true, features = ["tz-system", "tzdb-zoneinfo"] }
 # Safe interface enumeration and process execution; personality setters on Linux.
 nix = { version = "0.31", default-features = false, features = ["net", "process", "personality"] }
 tempfile.workspace = true

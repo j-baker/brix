@@ -60,6 +60,11 @@ pub struct FetchSettings {
     /// optional netrc (basic auth for hosts the file names when a request
     /// has no `Authorization` header of its own). `None` sends none.
     pub netrc_file: Option<std::path::PathBuf>,
+    /// Credentials brix holds itself, by host: sent as basic
+    /// authentication, like the netrc file's, to a host that file has no
+    /// `machine` entry for (its `default` entry yields to these). The
+    /// FlakeHub token of `brix flakehub login` is used this way.
+    pub host_credentials: BTreeMap<String, BasicAuth>,
     /// `filetransfer-retry-attempts` (alias `download-attempts`, default 5): how
     /// many times a download that fails transiently is tried in all; 0
     /// tries once, as 1 does (`nix --offline` makes it 0 unless the user
@@ -95,6 +100,23 @@ pub struct FetchSettings {
     pub archive_observer: Option<ArchiveWatch>,
 }
 
+/// A login and password for HTTP basic authentication
+/// ([`FetchSettings::host_credentials`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct BasicAuth {
+    pub login: String,
+    pub password: String,
+}
+
+impl fmt::Debug for BasicAuth {
+    /// Without the password, which is a secret.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BasicAuth")
+            .field("login", &self.login)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A [`crate::ArchiveObserver`] as a setting. Cheap to clone.
 #[derive(Clone)]
 pub struct ArchiveWatch(pub Arc<dyn crate::ArchiveObserver>);
@@ -117,6 +139,7 @@ impl Default for FetchSettings {
             experimental_features: BTreeSet::new(),
             tarball_ttl: 3600,
             netrc_file: None,
+            host_credentials: BTreeMap::new(),
             download_attempts: 5,
             download_retry_delay_ms: 100,
             connect_timeout: 15,

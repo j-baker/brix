@@ -61,6 +61,8 @@ brix-alloc     the allocator of the brix binary: mimalloc under a
 brix           the library facade: the public API    (the native host)
 brix-cli       the `brix` binary
 brix-testutil  shared test helpers (a dev-dependency, not published)
+brix-eval-driver  brix-eval's `eval_nixpkgs` example as a binary, for
+               the Nix PGO build: crate2nix builds no examples
 ```
 
 A crate depends only on crates above it in that list: `brix-eval` on
@@ -319,7 +321,14 @@ backend on the same client (`native/git_http.rs`; gix's own backends,
 curl and reqwest, are not built). It trusts the CA certificates Nix's
 `ssl-cert-file` names, and only those, as curl does for Nix. Downloads
 (not Git fetches) give up connecting after `connect-timeout` seconds and
-are tried `filetransfer-retry-attempts` times.
+are tried `filetransfer-retry-attempts` times. The client follows
+redirects itself, so that every request of a chain gets the credentials
+of its own host, as curl's netrc handling does for Nix: the netrc file's
+`machine` entry, else the credentials brix holds for the host
+(`FetchSettings::host_credentials`: the FlakeHub token of `brix flakehub
+login`, which brix-cli's `flakehub.rs` stores and loads), else the netrc
+file's `default` entry. A request's own `Authorization` header (an
+access token) goes to the host it was written for only.
 
 Everything that runs an external program is behind brix-flake's
 `external-programs` cargo feature (brix and brix-cli pass it through),
@@ -519,8 +528,8 @@ roles (`installable.rs`), the JSON documents of `derivation show` and
 `data/nix-cli-tree.json` is the reference `nix __dump-cli` with the
 descriptions stripped (`scripts/update-cli-tree.sh` regenerates it),
 `tree.rs` loads it and adds brix's extensions (`flake compile`,
-`--compiled-input`, `--no-compiled-inputs`, each marked as such in its
-help) and the hidden `__dump-cli` and `__parse`, `descriptions.rs` holds
+`--compiled-input`, `--no-compiled-inputs` and the `flakehub` commands,
+each marked as such in its help) and the hidden `__dump-cli` and `__parse`, `descriptions.rs` holds
 the help text, and `args.rs` parses `argv` the way Nix's
 `Args`/`MultiCommand` do and renders `--help`. A test compares brix's
 `__dump-cli` with the reference's. brix implements `eval`, `build`,
@@ -874,8 +883,11 @@ NixOS system, the fuzzer's long run) and are run by hand with
 benches (`cargo bench -p brix-syntax`: parse all of nixpkgs;
 `cargo bench -p brix-eval`: a few synthetic expressions, and
 `hello.drvPath` and `lib.version` of `$BRIX_NIXPKGS`), the measurement
-examples of brix-eval (`eval_nixpkgs`, `profile`) and the PGO and BOLT
-pipeline `scripts/pgo-build.sh` are run by hand.
+examples of brix-eval (`eval_nixpkgs`, `profile`) and the local PGO and
+BOLT pipeline `scripts/pgo-build.sh` are run by hand. The Nix PGO and
+BOLT package (`nix/pgo-bolt.nix`, a flake check) builds on crate2nix
+without cargo: the same `Cargo.nix` as the ordinary package, with the
+stage's rustc options added to every crate.
 
 ## Performance: measured and rejected
 

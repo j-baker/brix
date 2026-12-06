@@ -384,6 +384,16 @@ brix accepts it.
 The commands brix does not implement at all are run by Nix (see
 `docs/ARCHITECTURE.md`).
 
+### FlakeHub commands and credentials
+
+`brix flakehub login`, `logout` and `status` are brix's own; `nix` has
+no such commands (`determinate-nixd` and `fh` log in for it, by writing
+a netrc file). With a token stored by `brix flakehub login`, brix sends
+credentials Nix would not have: basic authentication with the login
+`flakehub` to the hosts of FlakeHub's website and API, unless the netrc
+file has a `machine` entry for the host, which wins as it does in Nix.
+Without a stored token, requests carry what Nix's would.
+
 ### Command-line values still read as text
 
 Nix takes every command-line argument as bytes. brix accepts arbitrary

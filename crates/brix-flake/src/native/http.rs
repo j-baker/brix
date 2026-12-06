@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::input::FetchSettings;
-use crate::native::netrc::Netrc;
+use crate::native::netrc::{Credentials, Netrc};
 use crate::progress::{Activity, ActivityKind, NoProgress, Progress};
 use crate::{err, Error, Result};
 use brix_store::url::{parse_url, url_path_to_path};
@@ -319,15 +319,7 @@ impl HttpClient {
         }
         // curl's `t_startsingle`, from which it measures a timeout.
         let started = Instant::now();
-        let sent = match body {
-            None => self
-                .prepare(self.agent().get(url), url, headers, settings)
-                .call(),
-            Some(body) => self
-                .prepare(self.agent().post(url), url, headers, settings)
-                .send(body),
-        };
-        let mut resp = sent.map_err(|e| Failure {
+        let failed = |e: ureq::Error| Failure {
             transient: is_transient(&e),
             error: err!(
                 "unable to {} '{}': {}",
@@ -337,13 +329,55 @@ impl HttpClient {
             ),
             status: None,
             retry_after_ms: None,
-        })?;
-        let header = |name: &str| {
-            resp.headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
         };
+        // Redirects are followed here rather than by ureq, as curl follows
+        // them for Nix (`CURLOPT_FOLLOWLOCATION`): each request of the
+        // chain gets the credentials of its own host, which is how a
+        // private flake at `https://flakehub.com/f/…` is fetched from the
+        // `api.flakehub.com` it redirects to.
+        let mut target = url.to_owned();
+        let mut headers = std::borrow::Cow::Borrowed(headers);
+        let mut body = body;
+        let mut immutable_url = None;
+        let mut redirects = 0;
+        let mut resp = loop {
+            let sent = match body {
+                None => self
+                    .prepare(self.agent().get(&target), &target, &headers, settings)
+                    .call(),
+                Some(body) => self
+                    .prepare(self.agent().post(&target), &target, &headers, settings)
+                    .send(body),
+            };
+            let resp = sent.map_err(&failed)?;
+            // Nix's header callback keeps the last `Link` of the whole
+            // chain: a redirect's own counts unless a later response
+            // has one too.
+            if let Some(link) =
+                response_header(&resp, "link").and_then(|link| parse_immutable_link(&link))
+            {
+                immutable_url = Some(link);
+            }
+            let Some(redirect) = Redirect::of(&target, &resp) else {
+                break resp;
+            };
+            if redirects == MAX_REDIRECTS {
+                return Err(failed(ureq::Error::TooManyRedirects));
+            }
+            redirects += 1;
+            // curl sends a request's own `Authorization` header on to
+            // the host it was written for only.
+            if !same_origin(&target, &redirect.url) {
+                headers
+                    .to_mut()
+                    .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+            }
+            if redirect.as_get {
+                body = None;
+            }
+            target = redirect.url;
+        };
+        let header = |name: &str| response_header(&resp, name);
         let status = resp.status().as_u16();
         if !resp.status().is_success() {
             let retry_after_ms = header("retry-after")
@@ -359,7 +393,6 @@ impl HttpClient {
                 retry_after_ms,
             });
         }
-        let immutable_url = header("link").and_then(|link| parse_immutable_link(&link));
         let data = self
             .read_body(url, verb, resp.body_mut(), consume)
             .map_err(|error| Failure {
@@ -391,6 +424,8 @@ impl HttpClient {
                 .timeout_connect(Some(timeout))
                 .build();
         }
+        // [`HttpClient::attempt`] follows redirects itself.
+        req = req.config().max_redirects(0).build();
         for (k, v) in headers {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -517,9 +552,111 @@ pub fn parse_immutable_link(link: &str) -> Option<String> {
     None
 }
 
-/// The `Authorization` value curl would add from the netrc file: only when
-/// the request does not set one itself (an access token wins) and the file
-/// has credentials for the URL's host.
+/// `CURLOPT_MAXREDIRS`: how many redirects one transfer follows.
+const MAX_REDIRECTS: u32 = 10;
+
+/// The value of the response header `name`, if it is text.
+fn response_header(resp: &ureq::http::Response<ureq::Body>, name: &str) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
+/// Where a response sends the client on to.
+struct Redirect {
+    url: String,
+    /// The next request is a GET whatever this one was: curl turns a POST
+    /// into a GET after a 301, 302 or 303 (it keeps it after 307 and 308).
+    as_get: bool,
+}
+
+impl Redirect {
+    /// The redirect `resp` (the answer to a request of `url`) asks for:
+    /// a 3xx status curl follows with a `Location`. Any other response
+    /// is the transfer's result.
+    fn of(url: &str, resp: &ureq::http::Response<ureq::Body>) -> Option<Redirect> {
+        let status = resp.status().as_u16();
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return None;
+        }
+        let location = response_header(resp, "location")?;
+        Some(Redirect {
+            url: resolve_location(url, &location)?,
+            as_get: matches!(status, 301..=303),
+        })
+    }
+}
+
+/// `location` (a `Location` header) as an absolute URL, relative to the
+/// HTTP(S) URL `base` it answered: an absolute URL is itself, `//host/…`
+/// keeps the scheme, `/path` the host as well, and anything else replaces
+/// the last segment of the path. `.` and `..` segments are left for the
+/// server to resolve.
+fn resolve_location(base: &str, location: &str) -> Option<String> {
+    let location = location.trim();
+    if location.is_empty() {
+        return None;
+    }
+    let is_scheme = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    };
+    if location
+        .split_once("://")
+        .is_some_and(|(scheme, _)| is_scheme(scheme))
+    {
+        return Some(location.to_owned());
+    }
+    let scheme_end = base.find("://")?;
+    if let Some(rest) = location.strip_prefix("//") {
+        return Some(format!("{}://{rest}", &base[..scheme_end]));
+    }
+    let authority = scheme_end + "://".len();
+    let path_start = base[authority..]
+        .find(['/', '?', '#'])
+        .map_or(base.len(), |i| authority + i);
+    let origin = &base[..path_start];
+    if location.starts_with('/') {
+        return Some(format!("{origin}{location}"));
+    }
+    let path_end = base[path_start..]
+        .find(['?', '#'])
+        .map_or(base.len(), |i| path_start + i);
+    let directory = match base[path_start..path_end].rfind('/') {
+        Some(i) => &base[path_start..=path_start + i],
+        None => "/",
+    };
+    Some(format!("{origin}{directory}{location}"))
+}
+
+/// Whether two URLs name the same scheme, host and port, which is when
+/// curl sends a request's own `Authorization` header to a redirect's
+/// target. URLs that cannot be parsed are not the same.
+fn same_origin(a: &str, b: &str) -> bool {
+    let origin = |url: &str| {
+        let parsed = parse_url(url, true, &|_| {}).ok()?;
+        let authority = parsed.authority?;
+        let scheme = parsed.scheme.to_ascii_lowercase();
+        let port = authority.port.or(match scheme.as_str() {
+            "https" => Some(443),
+            "http" => Some(80),
+            _ => None,
+        });
+        Some((scheme, authority.host.to_ascii_lowercase(), port))
+    };
+    match (origin(a), origin(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The `Authorization` value for a request of `url` that does not set one
+/// itself (an access token wins): the netrc file's `machine` entry for
+/// the URL's host, as curl's optional netrc adds it for Nix; else the
+/// [`FetchSettings::host_credentials`] for that host; else the netrc
+/// file's `default` entry.
 fn netrc_authorization(
     url: &str,
     headers: &[(String, String)],
@@ -531,12 +668,28 @@ fn netrc_authorization(
     {
         return None;
     }
-    let path = settings.netrc_file.as_deref()?;
-    let netrc = Netrc::load(path)?;
     // curl matches the host it parses itself; a URL it cannot parse has no
     // netrc entry, and parsing is not where Nix warns.
     let host = parse_url(url, true, &|_| {}).ok()?.authority?.host;
-    netrc.basic_auth_header(&host)
+    let netrc = settings.netrc_file.as_deref().and_then(Netrc::load);
+    let netrc = netrc.as_ref();
+    if let Some(credentials) = netrc.and_then(|netrc| netrc.machine(&host)) {
+        return Some(credentials.basic_auth_header());
+    }
+    if let Some((_, auth)) = settings
+        .host_credentials
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(&host))
+    {
+        let credentials = Credentials {
+            login: auth.login.clone(),
+            password: auth.password.clone(),
+        };
+        return Some(credentials.basic_auth_header());
+    }
+    netrc
+        .and_then(Netrc::default_entry)
+        .map(Credentials::basic_auth_header)
 }
 
 /// `connect-timeout` as a duration; `None` for 0, which is no limit.
@@ -862,6 +1015,332 @@ mod tests {
             download_retry_delay_ms: 1,
             ..FetchSettings::default()
         }
+    }
+
+    /// The requests a test server saw: each one's request line and
+    /// `Authorization` header.
+    type Requests = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    /// A server on localhost that answers every request with what
+    /// `respond` makes of its request line and `Authorization` header
+    /// (status, extra header lines, body), and records both. Returns its
+    /// port.
+    fn serve_recording(
+        respond: impl Fn(&str, Option<&str>) -> (u16, String, &'static str) + Send + 'static,
+    ) -> (u16, Requests) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let record = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let mut reader = BufReader::new(stream);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let request = request.trim_end().to_owned();
+                let mut authorization = None;
+                let mut length = 0;
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("authorization") {
+                            authorization = Some(value.trim().to_owned());
+                        }
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    line.clear();
+                }
+                std::io::Read::read_exact(&mut reader, &mut vec![0; length]).unwrap();
+                let (status, headers, body) = respond(&request, authorization.as_deref());
+                record.lock().unwrap().push((request, authorization));
+                let mut stream = reader.into_inner();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (port, requests)
+    }
+
+    fn basic(login: &str, password: &str) -> String {
+        Credentials {
+            login: login.to_owned(),
+            password: password.to_owned(),
+        }
+        .basic_auth_header()
+    }
+
+    /// `127.0.0.1` and `localhost` are two hosts to a client, and one
+    /// server: `/start` on the first redirects to `/file` on the second.
+    fn serve_redirect_across_hosts() -> (u16, Requests) {
+        let port = Arc::new(OnceLock::new());
+        let own_port = port.clone();
+        let (bound, requests) = serve_recording(move |request, _| {
+            if request.starts_with("GET /start ") {
+                let port: &u16 = own_port.get().unwrap();
+                let location = format!("Location: http://localhost:{port}/file\r\n");
+                (302, location, "")
+            } else {
+                (200, String::new(), "ok")
+            }
+        });
+        port.set(bound).unwrap();
+        (bound, requests)
+    }
+
+    #[test]
+    fn each_host_of_a_redirect_chain_gets_its_own_credentials() {
+        let (port, requests) = serve_redirect_across_hosts();
+        let dir = tempfile::tempdir().unwrap();
+        let netrc = dir.path().join("netrc");
+        std::fs::write(
+            &netrc,
+            "machine 127.0.0.1 login first password one\nmachine localhost login second password two\n",
+        )
+        .unwrap();
+        let settings = FetchSettings {
+            netrc_file: Some(netrc),
+            ..FetchSettings::default()
+        };
+        let got = HttpClient::new()
+            .download(&format!("http://127.0.0.1:{port}/start"), &[], &settings)
+            .unwrap();
+        assert_eq!(got.data, b"ok");
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                (
+                    "GET /start HTTP/1.1".to_owned(),
+                    Some(basic("first", "one"))
+                ),
+                (
+                    "GET /file HTTP/1.1".to_owned(),
+                    Some(basic("second", "two"))
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_request_s_own_authorization_stays_with_its_host() {
+        let (port, requests) = serve_redirect_across_hosts();
+        let headers = [("Authorization".to_owned(), "Bearer token".to_owned())];
+        // No netrc: the redirect's target gets nothing.
+        HttpClient::new()
+            .download(
+                &format!("http://127.0.0.1:{port}/start"),
+                &headers,
+                &FetchSettings::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                (
+                    "GET /start HTTP/1.1".to_owned(),
+                    Some("Bearer token".to_owned())
+                ),
+                ("GET /file HTTP/1.1".to_owned(), None),
+            ]
+        );
+
+        // A redirect within the host keeps it.
+        let (port, requests) = serve_recording(|request, _| {
+            if request.starts_with("GET /a/start?") {
+                (301, "Location: file?x=1\r\n".to_owned(), "")
+            } else {
+                (200, String::new(), "ok")
+            }
+        });
+        HttpClient::new()
+            .download(
+                &format!("http://127.0.0.1:{port}/a/start?y=2"),
+                &headers,
+                &FetchSettings::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                (
+                    "GET /a/start?y=2 HTTP/1.1".to_owned(),
+                    Some("Bearer token".to_owned())
+                ),
+                (
+                    "GET /a/file?x=1 HTTP/1.1".to_owned(),
+                    Some("Bearer token".to_owned())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn host_credentials_fill_in_for_hosts_the_netrc_does_not_name() {
+        let (port, requests) = serve_redirect_across_hosts();
+        let dir = tempfile::tempdir().unwrap();
+        let netrc = dir.path().join("netrc");
+        std::fs::write(
+            &netrc,
+            "machine 127.0.0.1 login netrc password wins\ndefault login anyone password else\n",
+        )
+        .unwrap();
+        let held = |password: &str| crate::BasicAuth {
+            login: "flakehub".to_owned(),
+            password: password.to_owned(),
+        };
+        let settings = FetchSettings {
+            netrc_file: Some(netrc),
+            host_credentials: [
+                ("127.0.0.1".to_owned(), held("unused")),
+                ("LocalHost".to_owned(), held("hunter2")),
+            ]
+            .into(),
+            ..FetchSettings::default()
+        };
+        HttpClient::new()
+            .download(&format!("http://127.0.0.1:{port}/start"), &[], &settings)
+            .unwrap();
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                // The netrc's `machine` entry comes first,
+                (
+                    "GET /start HTTP/1.1".to_owned(),
+                    Some(basic("netrc", "wins"))
+                ),
+                // and its `default` entry last.
+                (
+                    "GET /file HTTP/1.1".to_owned(),
+                    Some(basic("flakehub", "hunter2"))
+                ),
+            ]
+        );
+        // Printing the settings does not give the password away.
+        assert!(!format!("{settings:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn redirects_are_limited_and_keep_the_last_immutable_link() {
+        // Ten redirects are followed; the `Link` of one of them stands
+        // when the final response has none.
+        let (port, requests) = serve_recording(|request, _| {
+            let n: u32 = request
+                .trim_start_matches("GET /")
+                .trim_end_matches(" HTTP/1.1")
+                .parse()
+                .unwrap();
+            match n {
+                0 => (200, String::new(), "done"),
+                5 => (
+                    307,
+                    "Location: /4\r\nLink: <http://example.org/pinned>; rel=\"immutable\"\r\n"
+                        .to_owned(),
+                    "",
+                ),
+                n => (302, format!("Location: /{}\r\n", n - 1), ""),
+            }
+        });
+        let client = HttpClient::new();
+        let settings = FetchSettings::default();
+        let got = client
+            .download(&format!("http://127.0.0.1:{port}/10"), &[], &settings)
+            .unwrap();
+        assert_eq!(got.data, b"done");
+        assert_eq!(
+            got.immutable_url.as_deref(),
+            Some("http://example.org/pinned")
+        );
+        assert_eq!(requests.lock().unwrap().len(), 11);
+
+        // An eleventh is one too many, and trying again would not help.
+        requests.lock().unwrap().clear();
+        let url = format!("http://127.0.0.1:{port}/11");
+        let err = client.download(&url, &[], &settings).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("unable to download '{url}': too many redirects")
+        );
+        assert_eq!(requests.lock().unwrap().len(), 11);
+    }
+
+    #[test]
+    fn a_redirected_post_becomes_a_get_unless_the_status_keeps_it() {
+        let (port, requests) = serve_recording(|request, _| match request {
+            "POST /moved HTTP/1.1" => (303, "Location: /result\r\n".to_owned(), ""),
+            "POST /kept HTTP/1.1" => (307, "Location: /result\r\n".to_owned(), ""),
+            _ => (200, String::new(), "ok"),
+        });
+        let client = HttpClient::new();
+        let settings = FetchSettings::default();
+        for path in ["moved", "kept"] {
+            let url = format!("http://127.0.0.1:{port}/{path}");
+            assert_eq!(
+                client.upload(&url, &[], b"body", &settings).unwrap().data,
+                b"ok"
+            );
+        }
+        let requests: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.0.clone())
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                "POST /moved HTTP/1.1",
+                "GET /result HTTP/1.1",
+                "POST /kept HTTP/1.1",
+                "POST /result HTTP/1.1",
+            ]
+        );
+    }
+
+    #[test]
+    fn locations_resolve_against_the_url_they_answer() {
+        let base = "https://host.example:8443/a/b/c?q=1#frag";
+        for (location, expected) in [
+            ("https://other.example/x", "https://other.example/x"),
+            ("HTTP://other.example/x", "HTTP://other.example/x"),
+            ("//other.example/x?y", "https://other.example/x?y"),
+            ("/x/y", "https://host.example:8443/x/y"),
+            ("d?z=2", "https://host.example:8443/a/b/d?z=2"),
+            (" /padded ", "https://host.example:8443/padded"),
+            // A path that merely contains `://` is not absolute.
+            (
+                "/go?to=http://elsewhere",
+                "https://host.example:8443/go?to=http://elsewhere",
+            ),
+        ] {
+            assert_eq!(
+                resolve_location(base, location).as_deref(),
+                Some(expected),
+                "{location}"
+            );
+        }
+        assert_eq!(
+            resolve_location("http://host.example", "x").as_deref(),
+            Some("http://host.example/x")
+        );
+        assert_eq!(resolve_location(base, "  "), None);
+
+        assert!(same_origin(
+            "https://a.example/x",
+            "HTTPS://A.example:443/y"
+        ));
+        assert!(same_origin("http://a.example:80/", "http://a.example/"));
+        assert!(!same_origin("https://a.example/", "http://a.example/"));
+        assert!(!same_origin(
+            "https://a.example/",
+            "https://a.example:8443/"
+        ));
+        assert!(!same_origin("https://a.example/", "https://b.example/"));
     }
 
     #[test]

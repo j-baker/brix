@@ -40,7 +40,7 @@ pub use flake::{
 };
 pub use flakeref::{parse_flake_ref, parse_flake_ref_with_fragment, FlakeRef, ParseOptions};
 pub use hashes::{GitRev, NarHash};
-pub use input::{ArchiveWatch, FetchSettings, Input, Scheme, Warn};
+pub use input::{ArchiveWatch, BasicAuth, FetchSettings, Input, Scheme, Warn};
 pub use lockfile::{Edge, InputAttrPath, LockFile, LockedNode, Node, NodeId};
 #[cfg(feature = "native")]
 pub use native::{reuse_from_store, FetchCache, NativeFetcher};

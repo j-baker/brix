@@ -1,8 +1,24 @@
-# Cargo builds preserve the workspace's fat LTO profile and build the
-# in-process training driver alongside the CLI. Each expensive stage is a
-# separate derivation, so profiles and intermediate binaries can be cached.
+# The CLI optimised with PGO and BOLT, built the way the regular package
+# is: by crate2nix's Cargo.nix, where every crate is a derivation that
+# runs rustc itself (nixpkgs' buildRustCrate). No cargo is involved, not
+# even as a build input. Each expensive stage is a derivation of its own
+# (per crate, for the two compilations), so profiles and intermediate
+# binaries are cached.
+#
+# The stages:
+#   1. `instrumented`: the workspace compiled with -Cprofile-generate;
+#   2. `profiles`: scripts/pgo-train.sh run on those binaries, and the raw
+#      profiles merged;
+#   3. `pgo`: the workspace compiled again with -Cprofile-use;
+#   4. `unwrapped`: BOLT instruments that CLI, the training runs again,
+#      and BOLT lays the CLI out anew from what it recorded.
 {
   pkgs,
+  # Cargo.nix imported with the given `buildRustCrateForPkgs` (and the
+  # arguments every build of the workspace shares).
+  cargoNixWith,
+  # The crate overrides of the regular package (nix/package.nix).
+  crateOverrides,
   trainingEnv,
   delegateNix,
 }:
@@ -11,14 +27,6 @@ let
   system = pkgs.stdenv.hostPlatform.system;
   llvm = pkgs.rustc.llvm;
   bolt = pkgs."llvmPackages_${lib.versions.major llvm.version}".bolt;
-  src = lib.fileset.toSource {
-    root = ../.;
-    fileset = lib.fileset.unions [
-      ../Cargo.toml
-      ../Cargo.lock
-      ../crates
-    ];
-  };
   trainingSrc = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
@@ -36,44 +44,105 @@ let
       "aarch64-linux"
     ];
   };
-  build =
-    name: flags:
-    pkgs.rustPlatform.buildRustPackage {
-      pname = "brix-${name}";
-      inherit version src;
-      cargoLock.lockFile = ../Cargo.lock;
-      # Keep both passes identical apart from the profile flag. In particular,
-      # retain symbols and relocations until BOLT has rewritten the executable.
-      # brix-gc requires POPCNT on x86-64; RUSTFLAGS replaces the flags in
-      # .cargo/config.toml.
-      RUSTFLAGS =
-        "-Clink-arg=-Wl,--emit-relocs "
-        + lib.optionalString pkgs.stdenv.hostPlatform.isx86_64 "-Ctarget-feature=+popcnt "
-        + flags;
-      cargoBuildFlags = [
-        "--locked"
-        "-p"
-        "brix-cli"
-        "--bin"
-        "brix"
-        "-p"
-        "brix-eval"
-        "--example"
-        "eval_nixpkgs"
-      ];
-      auditable = false;
-      dontStrip = true;
-      dontFixup = true;
-      doCheck = false;
-      installPhase = ''
-        runHook preInstall
-        mkdir -p $out/bin
-        cp target/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/release/brix $out/bin/
-        cp target/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/release/examples/eval_nixpkgs $out/bin/
-        runHook postInstall
-      '';
+
+  # The workspace members whose binaries a stage consists of: the CLI, and
+  # the driver that trains the evaluator in process (brix-eval's
+  # `eval_nixpkgs` example, which crate2nix can build as brix-eval-driver's
+  # binary).
+  binaries = {
+    brix-cli = "brix";
+    brix-eval-driver = "eval_nixpkgs";
+  };
+
+  # What cargo's release profile (Cargo.toml) adds for a binary, which
+  # buildRustCrate does not read: fat LTO, over the bitcode rustc keeps in
+  # every rlib. (The profile's `codegen-units = 1` is buildRustCrate's
+  # default, and its debug information would not survive BOLT.) And the
+  # relocations BOLT needs to move code; they do not change the code.
+  binaryRustcOpts = [
+    "-Clto=fat"
+    "-Clink-arg=-Wl,--emit-relocs"
+  ];
+
+  # buildRustCrate lists cargo as a build input for one thing, finding a
+  # crate's directory in a source tree when Cargo.nix does not say where
+  # it is; Cargo.nix always says. An empty directory in cargo's place
+  # keeps cargo out of these builds altogether.
+  noCargo = pkgs.emptyDirectory;
+
+  # `build` (a buildRustCrate) passing more options to rustc:
+  # - `everywhere` to every compilation, build scripts and procedural
+  #   macros included. Instrumentation goes here: an instrumented rlib
+  #   calls into the profiling runtime, which rustc links in only when the
+  #   program (a build script) or library (a procedural macro) it becomes
+  #   part of is compiled with the flag too.
+  # - `target` to the code that ends up in the binaries: libraries and
+  #   binaries, not build scripts or procedural macros. This is where
+  #   cargo applies RUSTFLAGS when it is given a `--target`.
+  # Crates keep their names in both stages, whatever the options: the
+  # `-C metadata` buildRustCrate derives symbol names from depends on a
+  # crate's name, version, features and dependencies only, so a profile
+  # from one stage names the functions of the other.
+  withRustcOpts =
+    {
+      everywhere ? [ ],
+      target ? [ ],
+    }@opts:
+    build: {
+      __functor =
+        _: crate:
+        let
+          isBinary = binaries ? ${crate.crateName};
+          own = crate.extraRustcOpts or [ ];
+        in
+        build (
+          crate
+          // {
+            extraRustcOptsForBuildRs = (crate.extraRustcOptsForBuildRs or [ ]) ++ everywhere;
+            # For a procedural macro, buildRustCrate takes this in place of
+            # `extraRustcOpts`.
+            extraRustcOptsForProcMacro = own ++ everywhere;
+            extraRustcOpts = own ++ everywhere ++ target ++ lib.optionals isBinary binaryRustcOpts;
+          }
+          // lib.optionalAttrs isBinary {
+            # BOLT needs the symbols too.
+            dontStrip = true;
+          }
+        );
+      # Cargo.nix overrides the crate overrides of the function it is given.
+      override = args: withRustcOpts opts (build.override args);
     };
-  instrumented = build "pgo-instrumented" "-Cprofile-generate";
+
+  # The binaries of the workspace compiled with `opts` ([`withRustcOpts`]),
+  # in one bin/ directory.
+  stage =
+    name: opts:
+    let
+      cargoNix = cargoNixWith (
+        pkgs: withRustcOpts opts (pkgs.buildRustCrate.override { cargo = noCargo; })
+      );
+      member =
+        crate:
+        cargoNix.workspaceMembers.${crate}.build.override {
+          inherit crateOverrides;
+          # What `cargo build` enables: the release package's features.
+          features = [ "default" ];
+        };
+    in
+    pkgs.runCommand "brix-${name}-${version}"
+      {
+        passthru.crates = lib.mapAttrs (crate: _: member crate) binaries;
+      }
+      ''
+        mkdir -p $out/bin
+        ${lib.concatStrings (
+          lib.mapAttrsToList (crate: binary: ''
+            ln -s ${member crate}/bin/${binary} $out/bin/${binary}
+          '') binaries
+        )}
+      '';
+
+  instrumented = stage "pgo-instrumented" { everywhere = [ "-Cprofile-generate" ]; };
   train = bins: ''
     bash ${trainingSrc}/scripts/pgo-train.sh ${bins} ${lib.escapeShellArg system}
   '';
@@ -92,7 +161,7 @@ let
         llvm-profdata merge profiles/*.profraw -o $out/merged.profdata
         test -s $out/merged.profdata
       '';
-  pgo = build "pgo" "-Cprofile-use=${profiles}/merged.profdata";
+  pgo = stage "pgo" { target = [ "-Cprofile-use=${profiles}/merged.profdata" ]; };
   unwrapped =
     pkgs.runCommand "brix-pgo-bolt-unwrapped-${version}"
       (
@@ -104,7 +173,10 @@ let
           ];
           # BOLT's rewritten ELF must not be subsequently patched or stripped.
           dontFixup = true;
-          disallowedReferences = [ pgo ];
+          disallowedReferences = [
+            pgo
+            pgo.crates.brix-cli
+          ];
           passthru = { inherit instrumented profiles pgo; };
         }
       )

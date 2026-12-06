@@ -103,6 +103,16 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
+    "brix-eval-driver" = rec {
+      packageId = "brix-eval-driver";
+      build = internal.buildRustCrateWithFeatures {
+        packageId = "brix-eval-driver";
+      };
+
+      # Debug support which might change between releases.
+      # File a bug if you depend on any for non-debug work!
+      debug = internal.debugCrate { inherit packageId; };
+    };
     "brix-eval-parallel" = rec {
       packageId = "brix-eval-parallel";
       build = internal.buildRustCrateWithFeatures {
@@ -921,6 +931,12 @@ rec {
             packageId = "bstr";
           }
           {
+            name = "jiff";
+            packageId = "jiff";
+            usesDefaultFeatures = false;
+            features = [ "std" "tz-system" "tzdb-zoneinfo" ];
+          }
+          {
             name = "libc";
             packageId = "libc";
           }
@@ -938,7 +954,7 @@ rec {
             name = "rustix";
             packageId = "rustix";
             usesDefaultFeatures = false;
-            features = [ "std" "fs" "termios" ];
+            features = [ "std" "fs" "termios" "system" ];
           }
           {
             name = "serde";
@@ -1017,6 +1033,12 @@ rec {
             packageId = "bstr";
           }
           {
+            name = "jiff";
+            packageId = "jiff";
+            usesDefaultFeatures = false;
+            features = [ "std" "tz-system" "tzdb-zoneinfo" ];
+          }
+          {
             name = "libc";
             packageId = "libc";
           }
@@ -1034,7 +1056,7 @@ rec {
             name = "rustix";
             packageId = "rustix";
             usesDefaultFeatures = false;
-            features = [ "std" "fs" "termios" ];
+            features = [ "std" "fs" "termios" "system" ];
           }
           {
             name = "serde";
@@ -1244,6 +1266,30 @@ rec {
           "profiling" = [ "dep:pprof" "work-counters" ];
         };
         resolvedDefaultFeatures = [ "profiling" "work-counters" ];
+      };
+      "brix-eval-driver" = rec {
+        crateName = "brix-eval-driver";
+        version = "0.1.0";
+        edition = "2021";
+        src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/brix-eval-driver; };
+        license = "LGPL-2.1-or-later";
+        dependencies = [
+          {
+            name = "brix-alloc";
+            packageId = "brix-alloc";
+          }
+          {
+            name = "brix-eval";
+            packageId = "brix-eval";
+          }
+          {
+            name = "brix-store";
+            packageId = "brix-store";
+            usesDefaultFeatures = false;
+            features = [ "std-fs" ];
+          }
+        ];
+
       };
       "brix-eval-parallel" = rec {
         crateName = "brix-eval-parallel";
@@ -7257,7 +7303,7 @@ rec {
           "default" = [ "std" "general" "errno" ];
           "rustc-dep-of-std" = [ "core" "no_std" ];
         };
-        resolvedDefaultFeatures = [ "auxvec" "elf" "errno" "general" "ioctl" "no_std" "prctl" ];
+        resolvedDefaultFeatures = [ "auxvec" "elf" "errno" "general" "ioctl" "no_std" "prctl" "system" ];
       };
       "lock_api" = rec {
         crateName = "lock_api";
@@ -9332,7 +9378,7 @@ rec {
           "thread" = [ "linux-raw-sys/prctl" ];
           "use-libc" = [ "libc_errno" "libc" ];
         };
-        resolvedDefaultFeatures = [ "alloc" "default" "fs" "param" "process" "std" "termios" ];
+        resolvedDefaultFeatures = [ "alloc" "default" "fs" "param" "process" "std" "system" "termios" ];
       };
       "rustls" = rec {
         crateName = "rustls";

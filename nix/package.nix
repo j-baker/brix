@@ -66,6 +66,26 @@ let
     brix-parallel = _attrs: parallelSource "brix-parallel" "brix" "brix_parallel" "lib.rs";
     brix-cli-parallel =
       _attrs: parallelSource "brix-cli-parallel" "brix-cli" "brix_cli_parallel" "main.rs";
+    # Its binary is brix-eval's `eval_nixpkgs` example, compiled from
+    # there. crate2nix leaves a binary whose source is outside its crate's
+    # directory out of Cargo.nix, so it is named here.
+    brix-eval-driver = _attrs: {
+      crateBin = [
+        {
+          name = "eval_nixpkgs";
+          path = "../brix-eval/examples/eval_nixpkgs.rs";
+        }
+      ];
+      src = lib.fileset.toSource {
+        root = ../crates;
+        fileset = lib.fileset.unions [
+          ../crates/brix-eval-driver
+          ../crates/brix-eval/examples/eval_nixpkgs.rs
+          ../crates/brix-eval/examples/support
+        ];
+      };
+      workspace_member = "brix-eval-driver";
+    };
   };
 
   # Extra cargo features for a member's test build. brix-eval's image tests
@@ -127,6 +147,9 @@ let
   unwrapped = memberBuild "brix-cli" false;
 in
 {
+  # For the other builds of the workspace (nix/pgo-bolt.nix).
+  inherit crateOverrides;
+
   # The CLI, wrapped to name the Nix it hands commands to. A
   # BRIX_DELEGATE_NIX already in the environment wins.
   brix =

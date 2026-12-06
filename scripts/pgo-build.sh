@@ -10,7 +10,9 @@
 #   bolt      plain release build, then BOLT (reference only)
 #
 # The result is DIR/brix and DIR/eval_nixpkgs (default DIR: target/pgo/out).
-# For a sandboxed Nix build of the CLI, use `nix build .#brix-pgo-bolt`.
+# This is the local, cargo-driven pipeline. For a sandboxed Nix build of the
+# CLI, which compiles with crate2nix and needs no cargo, use
+# `nix build .#brix-pgo-bolt` (nix/pgo-bolt.nix).
 #
 # Requirements, all provided by `nix develop`:
 #   - cargo/rustc, and llvm-profdata from the LLVM rustc was built with

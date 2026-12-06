@@ -31,6 +31,10 @@ pub struct FetchConfig {
     /// `netrc-file`: credentials sent as basic authentication to the hosts
     /// it names (private FlakeHub inputs, for instance). `None` sends none.
     pub netrc_file: Option<PathBuf>,
+    /// Credentials brix holds itself, by host, for the hosts the netrc file
+    /// does not name (see `brix_flake::FetchSettings::host_credentials`):
+    /// the FlakeHub token of `brix flakehub login`.
+    pub host_credentials: BTreeMap<String, brix_flake::BasicAuth>,
     /// `allow-dirty`: whether a Git working tree with uncommitted changes
     /// may be used at all.
     pub allow_dirty: bool,
@@ -90,6 +94,7 @@ impl Default for FetchConfig {
             tarball_ttl: 3600,
             ssl_cert_file: brix_flake::native::http::default_ssl_cert_file(),
             netrc_file: None,
+            host_credentials: BTreeMap::new(),
             allow_dirty: true,
             warn_dirty: true,
             allow_dirty_locks: false,

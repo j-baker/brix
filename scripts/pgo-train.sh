@@ -8,9 +8,12 @@ system=${2:-$(uname -m)-linux}
 repo=$(cd "$(dirname "$0")/.." && pwd)
 nixpkgs=${BRIX_NIXPKGS:?BRIX_NIXPKGS must point at a nixpkgs tree}
 lang=${BRIX_NIX_SRC:?BRIX_NIX_SRC must point at the Nix source}/tests/functional/lang
-[ -f "$nixpkgs/flake.nix" ]
-[ -d "$lang" ]
-[ -x "$bin/brix" ] && [ -x "$bin/eval_nixpkgs" ]
+fail() { echo "error: $*" >&2; exit 1; }
+[ -f "$nixpkgs/flake.nix" ] || fail "$nixpkgs is not a nixpkgs tree"
+[ -d "$lang" ] || fail "$lang does not exist"
+for program in brix eval_nixpkgs; do
+  [ -x "$bin/$program" ] || fail "$bin/$program is not an executable"
+done
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

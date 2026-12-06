@@ -160,6 +160,37 @@ You can override `programs.brix.package` with another package providing
 `x86_64-linux` and `aarch64-linux`, and the regular build on Darwin and when
 cross compiling. Both use the host's package set; no overlay is required.
 
+## FlakeHub
+
+brix fetches flakes from [FlakeHub](https://flakehub.com) as Nix does: a
+`https://flakehub.com/f/…` reference is a tarball input, locked to the
+pinned URL FlakeHub answers with. Private flakes need a token. Where
+`determinate-nixd` (or `fh login`) already maintains a netrc file that
+`netrc-file` points at, brix uses it exactly as Nix does and nothing more
+is needed. Elsewhere, brix keeps the token itself:
+
+```sh
+brix flakehub login                    # says where to make a token, then asks for it
+brix flakehub login --token-file FILE  # for scripts; or pipe the token in
+brix flakehub status                   # whose token it is and when it expires
+brix flakehub logout                   # forget it
+```
+
+`login` has FlakeHub confirm the token before storing it in
+`$XDG_CONFIG_HOME/flakehub/auth` (by default `~/.config/flakehub/auth`,
+mode 0600), which is where `fh` keeps its token too, so `fh status` and
+`brix flakehub status` agree. Every fetch brix makes then sends the token
+to `flakehub.com` and `api.flakehub.com` the way the netrc file would
+(basic authentication with the login `flakehub`); `nix.conf` is not
+touched. A netrc `machine` entry for one of those hosts wins over the
+stored token. A token past its own expiry is not sent, and brix warns:
+public flakes keep working, and `brix flakehub login` replaces it.
+
+These commands are a brix extension. The token is used by brix's own
+fetches only: the commands brix hands to Nix do not see it, and the
+FlakeHub binary cache (which the Nix daemon would have to be configured
+for) is not supported.
+
 ## Developing
 
 Build the optimized CLI with `nix build .#brix-pgo-bolt`, then run
@@ -167,9 +198,11 @@ Build the optimized CLI with `nix build .#brix-pgo-bolt`, then run
 `aarch64-linux` builds, and as `pkgs.brix-pgo-bolt` through the overlay.
 The ordinary `brix` and default outputs remain the faster-to-build packages.
 
-The optimized build uses the workspace's fat LTO release profile, trains
-LLVM PGO on the locked nixpkgs and Nix language corpus, then instruments
-and rewrites the CLI with BOLT. Training also covers compiled inputs,
+The optimized build compiles the workspace as the ordinary package does,
+from `Cargo.nix` (crate2nix: one derivation per crate, each running rustc
+itself, with no cargo among its inputs), adding the release profile's fat
+LTO to the binaries. It trains LLVM PGO on the locked nixpkgs and Nix
+language corpus, then instruments and rewrites the CLI with BOLT. Training also covers compiled inputs,
 local flake commands, and garbage collection: extra CLI evaluations use a
 16 MiB startup / 8 MiB steady nursery and must collect at least twice per run.
 It runs offline inside the Nix sandbox, without a
@@ -182,8 +215,11 @@ The wrapper preserves the ordinary package's Nix delegation behavior.
 output (also included in CI and `nix flake check`). BOLT statistics are in
 `result/share/brix-optimization/bolt.log`. The package exposes
 `instrumented`, `profiles`, `pgo`, and `unwrapped` passthru attributes for
-inspecting intermediate stages. The local script below shares the same
-training workload and also supports PGO-only and BOLT-only experiments.
+inspecting intermediate stages. The in-process training driver is
+brix-eval's `eval_nixpkgs` example, which the `brix-eval-driver` crate
+builds as a binary (crate2nix does not build examples). The local script
+below builds with cargo instead; it shares the same training workload and
+also supports PGO-only and BOLT-only experiments.
 
 ```
 nix develop             # rustc, cargo, crate2nix, the reference nix, …
@@ -218,6 +254,7 @@ as `checks.<system>.tests`, and the daemon- and store-gated ones as
 | `BRIX_TIMINGS` | the `brix` CLI, brix-eval's `eval_nixpkgs` and `profile` examples | `1` prints the evaluator's phase timings and counters to stderr when the evaluation ends, and notes about compiled images; `0` or unset, nothing. Any other value is an error. The per-operation work counters need brix-eval's `work-counters` cargo feature. The library does not read the variable: front ends set `brix_eval::Config::timings` from it. |
 | `BRIX_GC_THRESHOLD_BYTES` | the `brix` CLI | Set a fixed nursery collection threshold in positive bytes. Without overrides, the nursery starts at 4 GiB and switches to 512 MiB after its first collection. `BRIX_TIMINGS=1` reports each collection and total GC costs. These are collection triggers, not total-memory limits. |
 | `BRIX_GC_STEADY_THRESHOLD_BYTES` | the `brix` CLI | Set the nursery threshold after the first successful collection, in positive bytes. Can be combined with `BRIX_GC_THRESHOLD_BYTES` to set both phases; otherwise the initial threshold remains 4 GiB. |
+| `FH_FRONTEND_ADDR`, `FH_API_ADDR` | the `brix` CLI | `fh`'s variables: the addresses of FlakeHub's website and API, by default `https://flakehub.com` and `https://api.flakehub.com`. The stored FlakeHub token is sent to their hosts, and `brix flakehub login` and `status` ask the API about it. Anything but an `http://` or `https://` URL is an error. |
 | `BRIX_FETCH_CACHE_VERIFY` | the `brix` CLI | `1` rehashes cached fetched trees whenever they are used; `0` or unset, they are trusted. Any other value is an error. Library users set `FetchConfig::verify_cache`. |
 | `BRIX_HAVE_INTERNET` | the `brix` CLI | Whether the machine has an Internet connection, in place of the check Nix makes before a command (an interface address other than loopback and link-local, or a lower-case proxy variable): `1` yes; `0` no, so brix warns that there is no Internet access and runs as with `--offline`. Unset, brix checks as Nix does. Any other value is an error. For tests: the package's test run sets `1`, since its build sandbox has no network. |
 | `BRIX_PREFAULT` | `brix_alloc::init()`: the `brix` binary, brix-eval's examples | The pre-faulting policy: `off`, `sync` or `background`. Unset, `background` where the kernel supports it, else `off` with a warning. Any other value, or a policy the kernel cannot do, is an error. |

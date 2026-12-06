@@ -237,6 +237,7 @@ dependencies = [
  "brix-syntax",
  "brix-testutil",
  "bstr",
+ "jiff",
  "libc",
  "nix 0.31.3",
  "regex",
@@ -260,6 +261,7 @@ dependencies = [
  "brix-syntax",
  "brix-testutil",
  "bstr",
+ "jiff",
  "libc",
  "nix 0.31.3",
  "regex",
@@ -312,6 +314,15 @@ dependencies = [
  "toml",
  "unicode-width",
  "xxhash-rust",
+]
+
+[[package]]
+name = "brix-eval-driver"
+version = "0.1.0"
+dependencies = [
+ "brix-alloc",
+ "brix-eval",
+ "brix-store",
 ]
 
 [[package]]

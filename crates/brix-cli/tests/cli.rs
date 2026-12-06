@@ -155,6 +155,9 @@ fn command_tree_matches_nix() {
         .as_object_mut()
         .unwrap();
     assert!(flake_commands.remove("compile").is_some());
+    // So are the commands for brix's FlakeHub token.
+    let commands = ours["args"]["commands"].as_object_mut().unwrap();
+    assert!(commands.remove("flakehub").is_some());
     fn strip(v: &serde_json::Value) -> serde_json::Value {
         match v {
             serde_json::Value::Object(m) => serde_json::Value::Object(
@@ -250,13 +253,17 @@ fn help_works_for_every_command() {
         cmd.args(&path).arg("--help");
         let out = run(&mut cmd);
         assert_eq!(out.status, 0, "--help failed for {path:?}:\n{}", out.stderr);
-        // brix's own command and flags aside, the page has Nix's outline.
-        if path.iter().any(|p| p == "compile") {
+        // brix's own commands and flags aside, the page has Nix's outline.
+        if path.iter().any(|p| p == "compile" || p == "flakehub") {
             continue;
         }
         let ours: Vec<String> = help_outline(&out.stdout, "brix")
             .into_iter()
-            .filter(|l| !l.contains("compiled-input") && l != "subcommand compile")
+            .filter(|l| {
+                !l.contains("compiled-input")
+                    && l != "subcommand compile"
+                    && l != "subcommand flakehub"
+            })
             .collect();
         let mut args: Vec<&str> = path.iter().map(String::as_str).collect();
         args.push("--help");
@@ -278,7 +285,7 @@ fn help_and_version() {
         let theirs = help_outline(&ok(nix(args)), "nix");
         let ours: Vec<String> = ours
             .into_iter()
-            .filter(|l| !l.contains("compiled-input"))
+            .filter(|l| !l.contains("compiled-input") && l != "subcommand flakehub")
             .collect();
         assert_eq!(ours, theirs, "{args:?}");
     }

@@ -1,0 +1,23 @@
+[package]
+name = "brix-eval-driver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "brix-eval's eval_nixpkgs example as a binary: what the PGO build trains the evaluator with in process"
+
+# The same source as `cargo run -p brix-eval --example eval_nixpkgs`.
+# crate2nix builds a crate's library and binaries but not its examples, so
+# the Nix PGO build (nix/pgo-bolt.nix), which uses no cargo, gets the
+# training driver from here.
+[[bin]]
+name = "eval_nixpkgs"
+path = "../brix-eval/examples/eval_nixpkgs.rs"
+test = false
+bench = false
+
+[dependencies]
+brix-eval.workspace = true
+brix-store = { workspace = true, features = ["std-fs"] }
+brix-alloc.workspace = true

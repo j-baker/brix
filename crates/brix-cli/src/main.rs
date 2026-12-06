@@ -13,6 +13,7 @@ use bstr::BString;
 mod args;
 mod commands;
 mod descriptions;
+mod flakehub;
 mod installable;
 mod internet;
 mod output;

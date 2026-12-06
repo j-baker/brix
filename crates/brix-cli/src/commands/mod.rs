@@ -25,6 +25,7 @@ pub mod derivation;
 pub mod develop;
 pub mod eval;
 pub mod flake;
+pub mod flakehub;
 pub mod formatter;
 pub mod hash;
 pub mod help;
@@ -193,6 +194,21 @@ impl<'r> Ctx<'r> {
         config.fetch.infos = self.verbosity() >= LVL_INFO;
         config.fetch.access_tokens = conf.access_tokens();
         config.fetch.netrc_file = Some(conf.netrc_file());
+        // The token of `brix flakehub login`, for FlakeHub's hosts. The
+        // `flakehub` commands look at the token themselves.
+        if self
+            .inv
+            .path
+            .first()
+            .is_none_or(|command| command != "flakehub")
+        {
+            let warn = |message: &str| {
+                if self.verbosity() >= LVL_WARN {
+                    brix::log::stderr(&format!("warning: {message}"));
+                }
+            };
+            config.fetch.host_credentials = crate::flakehub::host_credentials(&warn)?;
+        }
         // `Setting<std::optional<AbsolutePath>>`: empty is none, and a
         // relative path is refused. Unset, it keeps Nix's default.
         match conf.get("ssl-cert-file") {
@@ -862,6 +878,9 @@ fn handler(path: &str) -> Option<Handler> {
         "flake prefetch" => flake::prefetch,
         "flake prefetch-inputs" => flake::prefetch_inputs,
         "flake compile" => flake::compile,
+        "flakehub login" => flakehub::login,
+        "flakehub logout" => flakehub::logout,
+        "flakehub status" => flakehub::status,
         "flake init" => |ctx| flake::init(ctx, false),
         "flake new" => |ctx| flake::init(ctx, true),
         "derivation show" => derivation::show,
@@ -1164,6 +1183,8 @@ mod tests {
             "eval",
             "flake show",
             "flake compile",
+            "flakehub login",
+            "flakehub",
             "hash to-sri",
             "__dump-cli",
             "flake",

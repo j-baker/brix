@@ -152,6 +152,7 @@ impl NativeHost {
             experimental_features: config.eval.experimental_features.clone(),
             tarball_ttl: config.fetch.tarball_ttl,
             netrc_file: config.fetch.netrc_file.clone(),
+            host_credentials: config.fetch.host_credentials.clone(),
             allow_dirty: config.fetch.allow_dirty,
             warn_dirty: config.fetch.warn_dirty,
             allow_dirty_locks: config.fetch.allow_dirty_locks,

@@ -5,6 +5,7 @@ members = [
   "crates/brix-store",
   "crates/brix-eval",
   "crates/brix-eval-parallel",
+  "crates/brix-eval-driver",
   "crates/brix-flake",
   "crates/brix-daemon",
   "crates/brix-alloc",

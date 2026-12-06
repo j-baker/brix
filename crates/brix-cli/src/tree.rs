@@ -39,9 +39,10 @@ pub fn build() -> Command {
 /// rejects them, so the commands brix hands to Nix refuse them.
 pub const BRIX_ONLY_FLAGS: [&str; 2] = ["compiled-input", "no-compiled-inputs"];
 
-/// The command and flags brix adds to `nix`'s tree, for compiled
-/// flake-input images (`brix_eval::image`): `flake compile` and the
-/// [`BRIX_ONLY_FLAGS`]. They are marked as brix extensions in their help
+/// The commands and flags brix adds to `nix`'s tree: for compiled
+/// flake-input images (`brix_eval::image`), `flake compile` and the
+/// [`BRIX_ONLY_FLAGS`]; for FlakeHub credentials ([`crate::flakehub`]),
+/// the `flakehub` commands. They are marked as brix extensions in their help
 /// and the inventory test lists them explicitly. The only other departure
 /// from the inventory is the hidden development aid `__parse` (see
 /// [`build`]), which `__dump-cli` leaves out as it does Nix's hidden
@@ -98,6 +99,48 @@ fn add_brix_extensions(root: &mut Command) {
     compile.flags.sort_by(|a, b| a.long.cmp(&b.long));
     flake.commands.push(compile);
     flake.commands.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let subcommand = |name: &str, flags: Vec<Flag>| {
+        let path = format!("flakehub {name}");
+        Command {
+            name: name.to_owned(),
+            description: descriptions::command(&path).to_owned(),
+            hidden: false,
+            experimental: None,
+            category: Category {
+                id: 0,
+                description: category_name(0, &path),
+            },
+            flags,
+            args: Vec::new(),
+            commands: Vec::new(),
+        }
+    };
+    root.commands.push(Command {
+        name: "flakehub".to_owned(),
+        description: descriptions::command("flakehub").to_owned(),
+        hidden: false,
+        experimental: None,
+        // With `nix`'s `registry` and `config`.
+        category: Category {
+            id: 100,
+            description: category_name(100, "flakehub"),
+        },
+        flags: Vec::new(),
+        args: Vec::new(),
+        commands: vec![
+            subcommand(
+                "login",
+                vec![
+                    flag("flakehub login", "skip-status", &[], 0),
+                    flag("flakehub login", "token-file", &["path"], 1),
+                ],
+            ),
+            subcommand("logout", Vec::new()),
+            subcommand("status", vec![flag("flakehub status", "json", &[], 0)]),
+        ],
+    });
+    root.commands.sort_by(|a, b| a.name.cmp(&b.name));
 }
 
 /// `nix`'s top-level aliases (`main.cc`): old command names that are

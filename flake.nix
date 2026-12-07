@@ -10,7 +10,8 @@
     # in tests/functional/lang runs against brix, and src/libexpr is the
     # reference when the manual is silent) and its package is the oracle
     # binary the differential tests compare against. Both come from the same
-    # revision, and the binary is substituted from the FlakeHub cache.
+    # revision. It builds against its own locked nixpkgs, the one it is
+    # tested with, not ours.
     nix-src.url = "github:DeterminateSystems/nix-src/v3.24.1";
   };
 
@@ -35,7 +36,19 @@
         };
       # The `nix` binary of the reference Nix: the oracle of the differential
       # tests. Only the tests and the devshell use it; no package does.
-      referenceNix = pkgs: pkgs.lib.getExe nix-src.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      referenceNix = pkgs: pkgs.lib.getExe (referenceNixPackage pkgs.stdenv.hostPlatform.system);
+      # What `nix-src.packages.<system>.default` is, from a package set we
+      # import ourselves so that it can take an overlay: tzdata's test suite
+      # fails in that nixpkgs revision, so it is skipped.
+      referenceNixPackage =
+        system:
+        (import nix-src.inputs.nixpkgs {
+          localSystem = { inherit system; };
+          overlays = [
+            (_final: prev: { tzdata = prev.tzdata.overrideAttrs { doCheck = false; }; })
+            nix-src.overlays.internal
+          ];
+        }).nixComponents2.nix-everything;
       # The Nix brix hands the commands it does not implement to: the
       # package set's own, so that a brix package brings in no other Nix.
       delegateNix = pkgs: pkgs.lib.getExe' pkgs.nix "nix";
@@ -139,7 +152,7 @@
           gated-tests = import ./nix/tests/gated.nix {
             pkgs = pkgsFor system;
             testEnv = testEnv (pkgsFor system);
-            referenceNix = nix-src.packages.${system}.default;
+            referenceNix = referenceNixPackage system;
             delegateNix = delegateNix (pkgsFor system);
           };
           modules = import ./nix/tests/modules.nix {

@@ -86,7 +86,6 @@ let
       };
       workspace_member = "brix-eval-driver";
     };
-    wasmtime = _attrs: { nativeBuildInputs = [ pkgs.pkg-config ]; };
   };
 
   # Extra cargo features for a member's test build. brix-eval's image tests

@@ -2,7 +2,7 @@
   description = "brix — a bug-for-bug compatible Nix evaluator in Rust";
 
   inputs = {
-    nixpkgs.url = "github:nixos/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-26.11";
     crate2nix.url = "github:nix-community/crate2nix";
     crate2nix.inputs.nixpkgs.follows = "nixpkgs";
     # The Nix brix is compatible with: Determinate Nix, pinned to a release

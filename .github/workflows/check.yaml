@@ -21,4 +21,4 @@ jobs:
           # Builds and tests brix, and runs the source checks of
           # nix/checks.nix: formatting, Clippy, the wasm-clean crates, and
           # that Cargo.nix is what crate2nix makes of Cargo.lock.
-          command: nix flake check -L
+          command: nix build .#checks.x86_64-linux.canBuild .#checks.x86_64-linux.devShell

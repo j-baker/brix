@@ -511,7 +511,34 @@ pub fn exec_program(
 /// `PATH` candidate in turn (glibc's default path without a `PATH`, `.`
 /// for an empty entry) until one starts. The error is the last one that
 /// says something, or "permission denied" if any candidate said that.
+///
+/// The program starts with the default SIGPIPE disposition, as one Nix
+/// starts does. Rust's runtime ignores SIGPIPE before `main`, and an
+/// ignored signal stays ignored across `execve` and in every process the
+/// program starts: a pipeline's writer would then see `EPIPE` where it
+/// expects to be killed, and loop or fail instead of ending quietly.
+/// (`std::process::Command` resets it the same way for the children it
+/// spawns.) Whether brix itself was started with SIGPIPE ignored is lost
+/// by then, so the default it is.
 fn execvpe(
+    program: &OsStr,
+    arg0: &OsStr,
+    args: &[impl AsRef<OsStr>],
+    env: &Environment,
+) -> std::io::Error {
+    // SAFETY: setting a disposition to SIG_DFL or back to the previous
+    // one installs no handler; nothing here depends on other threads.
+    let previous = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    let error = execvpe_search(program, arg0, args, env);
+    // Still brix: reporting the failure must not kill it on a closed pipe.
+    if previous != libc::SIG_ERR {
+        // SAFETY: as above.
+        unsafe { libc::signal(libc::SIGPIPE, previous) };
+    }
+    error
+}
+
+fn execvpe_search(
     program: &OsStr,
     arg0: &OsStr,
     args: &[impl AsRef<OsStr>],
@@ -655,6 +682,43 @@ mod tests {
         // The test harness prints a prelude before the process is replaced.
         let expected = format!("ZB=1\nAB=2\nPATH={}\n", dir.path().display());
         assert!(output.stdout.ends_with(expected.as_bytes()), "{output:?}");
+    }
+
+    /// The Rust runtime's ignored SIGPIPE must not reach the program:
+    /// `nix run` starts it with the default disposition.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_restores_the_default_sigpipe_disposition() {
+        const CHILD: &str = "BRIX_TEST_EXEC_SIGPIPE";
+        if std::env::var_os(CHILD).is_some() {
+            let mut env = Environment::default();
+            env.set("PATH", std::env::var_os("PATH").unwrap());
+            let error = execvpe(
+                OsStr::new("grep"),
+                OsStr::new("grep"),
+                &["^SigIgn:", "/proc/self/status"],
+                &env,
+            );
+            panic!("exec failed: {error}");
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "commands::realise::tests::exec_restores_the_default_sigpipe_disposition",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mask = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("SigIgn:"))
+            .unwrap_or_else(|| panic!("no SigIgn line: {output:?}"));
+        let ignored = u64::from_str_radix(mask.trim(), 16).unwrap();
+        assert_eq!(ignored & (1 << (libc::SIGPIPE - 1)), 0, "{output:?}");
     }
 
     #[test]

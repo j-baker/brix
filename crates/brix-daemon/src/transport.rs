@@ -34,6 +34,21 @@ pub(crate) enum WriteHalf {
     Closed,
 }
 
+impl WriteHalf {
+    /// The other side reads an end of file after what was sent.
+    pub fn close(&mut self) -> io::Result<()> {
+        match self {
+            WriteHalf::Socket(s) => s.shutdown(Shutdown::Write),
+            // Closing the pipe is all `SSHStore::Connection::closeWrite` does.
+            WriteHalf::Pipe(_) => {
+                *self = WriteHalf::Closed;
+                Ok(())
+            }
+            WriteHalf::Closed => Ok(()),
+        }
+    }
+}
+
 impl Read for ReadHalf {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
@@ -211,15 +226,7 @@ impl Connection {
     /// done without dropping the read side.
     pub fn close_write(&mut self) -> io::Result<()> {
         self.writer.flush()?;
-        match self.writer.get_mut() {
-            WriteHalf::Socket(s) => s.shutdown(Shutdown::Write),
-            // Closing the pipe is all `SSHStore::Connection::closeWrite` does.
-            half @ WriteHalf::Pipe(_) => {
-                *half = WriteHalf::Closed;
-                Ok(())
-            }
-            WriteHalf::Closed => Ok(()),
-        }
+        self.writer.get_mut().close()
     }
 
     #[cfg(test)]

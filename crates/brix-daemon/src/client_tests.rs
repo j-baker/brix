@@ -1923,6 +1923,217 @@ fn failing_add_to_store_source_terminates_the_frame() {
     assert_eq!(o.ops, [19, 7]);
 }
 
+/// A client connected to `script`, which plays the daemon from the first
+/// operation on. Either side waiting for the other fails the test instead
+/// of hanging it.
+fn scripted(
+    options: ClientOptions,
+    script: impl FnOnce(&mut ScriptReader, &mut ScriptWriter) + Send + 'static,
+) -> (DaemonClient, JoinHandle<()>) {
+    let (a, b) = UnixStream::pair().unwrap();
+    let timeout = Some(std::time::Duration::from_secs(10));
+    for socket in [&a, &b] {
+        socket.set_read_timeout(timeout).unwrap();
+        socket.set_write_timeout(timeout).unwrap();
+    }
+    let daemon = thread::spawn(move || {
+        let mut r = BufReader::new(b.try_clone().unwrap());
+        let mut w = BufWriter::new(b);
+        r.read_u64().unwrap(); // magic
+        r.read_u64().unwrap(); // version
+        greet(&mut r, &mut w, ProtocolVersion::new(1, 37), 1);
+        w.write_u64(protocol::STDERR_LAST).unwrap();
+        w.flush().unwrap();
+        assert_eq!(r.read_u64().unwrap(), 19); // SetOptions
+        for _ in 0..12 {
+            r.read_u64().unwrap();
+        }
+        r.read_string_map().unwrap();
+        w.write_u64(protocol::STDERR_LAST).unwrap();
+        w.flush().unwrap();
+        script(&mut r, &mut w);
+    });
+    let conn = Connection::from_unix_stream(a).unwrap();
+    let client = DaemonClient::from_connection(conn, &fake_uri(), options).unwrap();
+    (client, daemon)
+}
+
+/// Reads an `AddMultipleToStore` request up to its framed stream.
+fn read_add_multiple(r: &mut ScriptReader) {
+    assert_eq!(r.read_u64().unwrap(), 44);
+    r.read_bool().unwrap(); // repair
+    r.read_bool().unwrap(); // dontCheckSigs
+}
+
+fn say(w: &mut ScriptWriter, message: &str) {
+    w.write_u64(protocol::STDERR_NEXT).unwrap();
+    w.write_str(message).unwrap();
+}
+
+fn refuse(w: &mut ScriptWriter, message: &str) {
+    w.write_u64(protocol::STDERR_ERROR).unwrap();
+    w.write_str("Error").unwrap();
+    w.write_u64(0).unwrap(); // level
+    w.write_str("Error").unwrap(); // removed name field
+    w.write_str(message).unwrap();
+    w.write_u64(0).unwrap(); // no position
+    w.write_u64(0).unwrap(); // no traces
+    w.flush().unwrap();
+}
+
+/// A path whose NAR of `size` bytes is what `nar` writes.
+fn upload<'a>(
+    size: u64,
+    nar: impl FnOnce(&mut dyn Write) -> std::io::Result<()> + 'a,
+) -> std::io::Result<PathToAdd<'a>> {
+    Ok(PathToAdd {
+        info: ValidPathInfo {
+            path: hello(),
+            info: PathInfo {
+                deriver: None,
+                nar_hash: Hash::of(HashAlgo::Sha256, b""),
+                references: BTreeSet::new(),
+                registration_time: 0,
+                nar_size: size,
+                ultimate: false,
+                sigs: BTreeSet::new(),
+                ca: None,
+            },
+        },
+        nar: Box::new(nar),
+    })
+}
+
+/// 64 MiB, far more than a connection buffers, noting how much was taken.
+const ENDLESS: u64 = 64 << 20;
+fn endless(taken: &mut u64) -> impl FnOnce(&mut dyn Write) -> std::io::Result<()> + '_ {
+    move |w| {
+        let chunk = [0; 1 << 16];
+        while *taken < ENDLESS {
+            w.write_all(&chunk)?;
+            *taken += chunk.len() as u64;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn messages_are_shown_during_an_upload() {
+    let (options, log) = with_logger();
+    let (mut c, daemon) = scripted(options, |r, w| {
+        read_add_multiple(r);
+        say(w, "receiving");
+        w.flush().unwrap();
+        std::io::copy(&mut FramedReader::new(r), &mut std::io::sink()).unwrap();
+        w.write_u64(protocol::STDERR_LAST).unwrap();
+        w.flush().unwrap();
+    });
+    // The NAR is not complete before the message has been seen.
+    let mut paths = std::iter::once(upload(8, |w| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !log
+            .lock()
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m == "receiving")
+        {
+            if std::time::Instant::now() > deadline {
+                return Err(std::io::Error::other("the message was not shown"));
+            }
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        w.write_all(&[0; 8])
+    }));
+    c.add_multiple_to_store(1, &mut paths, false).unwrap();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn a_talkative_daemon_does_not_block_an_upload() {
+    let (options, log) = with_logger();
+    let (mut c, daemon) = scripted(options, |r, w| {
+        read_add_multiple(r);
+        // Not a byte of the stream is read before all of this is sent.
+        for _ in 0..1000 {
+            say(w, &"x".repeat(10_000));
+        }
+        w.flush().unwrap();
+        std::io::copy(&mut FramedReader::new(r), &mut std::io::sink()).unwrap();
+        w.write_u64(protocol::STDERR_LAST).unwrap();
+        w.flush().unwrap();
+    });
+    let mut taken = 0;
+    let mut paths = std::iter::once(upload(ENDLESS, endless(&mut taken)));
+    c.add_multiple_to_store(1, &mut paths, false).unwrap();
+    daemon.join().unwrap();
+    assert_eq!(log.lock().unwrap().messages.len(), 1000);
+}
+
+#[test]
+fn an_error_ends_an_upload() {
+    let (mut c, daemon) = scripted(ClientOptions::default(), |r, w| {
+        read_add_multiple(r);
+        refuse(w, "not allowed");
+        std::io::copy(&mut FramedReader::new(r), &mut std::io::sink()).unwrap();
+        // The connection is in step for the next operation.
+        assert_eq!(r.read_u64().unwrap(), 1);
+        r.read_string().unwrap();
+        w.write_u64(protocol::STDERR_LAST).unwrap();
+        w.write_bool(true).unwrap();
+        w.flush().unwrap();
+    });
+    // Written slowly, so that the error arrives long before the end.
+    let mut written = 0;
+    let mut paths = std::iter::once(upload(10_000, |w| {
+        while written < 10_000 {
+            w.write_all(&[0])?;
+            written += 1;
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(())
+    }));
+    let err = c.add_multiple_to_store(1, &mut paths, false).unwrap_err();
+    drop(paths);
+    assert!(matches!(err, DaemonError::Remote(_)), "{err:?}");
+    assert_eq!(err.to_string(), "not allowed");
+    assert!(written < 10_000);
+    assert!(c.is_valid_path(&hello()).unwrap());
+    daemon.join().unwrap();
+}
+
+#[test]
+fn a_daemon_that_hangs_up_on_an_upload_is_quoted() {
+    let (mut c, daemon) = scripted(ClientOptions::default(), |r, w| {
+        read_add_multiple(r);
+        refuse(w, "not allowed");
+    });
+    let mut taken = 0;
+    let mut paths = std::iter::once(upload(ENDLESS, endless(&mut taken)));
+    let err = c.add_multiple_to_store(1, &mut paths, false).unwrap_err();
+    drop(paths);
+    assert_eq!(err.to_string(), "not allowed");
+    assert!(taken < ENDLESS);
+    assert!(c.is_valid_path(&hello()).is_err());
+    daemon.join().unwrap();
+}
+
+#[test]
+fn a_panic_during_an_upload_does_not_hang() {
+    let (mut c, daemon) = scripted(ClientOptions::default(), |r, _| {
+        read_add_multiple(r);
+        // The stream is cut off.
+        std::io::copy(&mut FramedReader::new(r), &mut std::io::sink()).unwrap_err();
+    });
+    let mut paths = std::iter::once(upload(8, |_| panic!("the source panicked")));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        c.add_multiple_to_store(1, &mut paths, false)
+    }));
+    let panic = result.unwrap_err();
+    assert_eq!(panic.downcast_ref(), Some(&"the source panicked"));
+    daemon.join().unwrap();
+}
+
 #[test]
 fn daemon_errors_render_with_their_traces() {
     let mut h = Harness::start(

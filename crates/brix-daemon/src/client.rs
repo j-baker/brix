@@ -13,14 +13,15 @@
 //! operations ([`DaemonClient::op`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bstr::BString;
 
 use crate::error::{chomp_bytes, DaemonError, RemoteError};
 use crate::logger::{Activity, ActivityKind, ActivityType, Field, Logger, NullLogger, ResultType};
 use crate::protocol::{self, feature, BuildMode, Op, ProtocolVersion, Trust, Verbosity};
-use crate::transport::Connection;
+use crate::transport::{Connection, WriteHalf};
 use brix_store::{
     ContentAddress, ContentAddressMethod, Derivation, DerivationOutput, DerivedPath, Hash,
     HashAlgo, HashFormat, MemoryAccessor, StoreDir, StorePath, XpSettings,
@@ -324,86 +325,86 @@ impl DaemonClient {
             .collect()
     }
 
-    /// Forward the daemon's log stream until the operation's reply is ready
-    /// (`processStderr`). Returns the daemon's error for `STDERR_ERROR`.
-    ///
-    /// None of the operations brix sends stream data through the log
-    /// channel, so, as in Nix when no sink or source is given, a
-    /// `STDERR_WRITE` or `STDERR_READ` is an error.
+    /// Sends what is buffered of the request, then forwards the daemon's
+    /// log stream until the reply is ready ([`read_log`]).
     fn process_stderr(&mut self) -> Result<()> {
         self.conn.writer.flush()?;
-        loop {
-            let msg = self.conn.reader.read_u64()?;
-            match msg {
-                protocol::STDERR_WRITE => return Err(DaemonError::protocol("no sink")),
-                protocol::STDERR_READ => return Err(DaemonError::protocol("no source")),
-                protocol::STDERR_ERROR => {
-                    // protocol >= 1.26: a structured error (`readError`).
-                    return Err(DaemonError::Remote(read_error(&mut self.conn.reader)?));
+        read_log(&mut self.conn.reader, &mut *self.logger)
+    }
+
+    /// Sends the framed stream `data` writes, then waits until the
+    /// operation's reply is ready, as [`DaemonClient::process_stderr`]
+    /// does. The log is read on another thread meanwhile, so that
+    ///
+    /// * messages are shown as they come, not after an upload of minutes;
+    /// * a daemon that has more to say than the connection buffers goes on
+    ///   reading, where both sides would wait for the other to read;
+    /// * an error ends the upload: `data`'s next write fails.
+    ///
+    /// Nix (`withFramedSink`) looks for messages between two chunks
+    /// instead, which does not help a write that is already waiting.
+    ///
+    /// If `data` fails, the frame is still terminated (as `FramedSink`'s
+    /// destructor does) so the daemon stops reading, and the connection
+    /// becomes unusable.
+    fn with_framed_sink(
+        &mut self,
+        data: impl FnOnce(&mut UploadWriter<'_>) -> Result<()>,
+    ) -> Result<()> {
+        self.conn.writer.flush()?;
+        let Connection { reader, writer, .. } = &mut self.conn;
+        let logger = &mut *self.logger;
+        let refused = AtomicBool::new(false);
+        let (sent, end, reply) = std::thread::scope(|scope| {
+            let log = scope.spawn(|| {
+                let reply = read_log(reader, logger);
+                if reply.is_err() {
+                    refused.store(true, Ordering::Relaxed);
                 }
-                protocol::STDERR_NEXT => {
-                    let s = self.conn.reader.read_bytes()?;
-                    // `printError(chomp(…))`, the bytes as they are.
-                    self.logger.log(chomp_bytes(&s));
-                }
-                // An activity's text, its name and keys and its string
-                // fields are bytes, as everything in the log stream is.
-                protocol::STDERR_START_ACTIVITY => {
-                    let r = &mut self.conn.reader;
-                    let id = r.read_u64()?;
-                    let level = Verbosity::from_wire(r.read_u64()?);
-                    let kind = ActivityType::from_wire(r.read_u64()?);
-                    let text = BString::from(r.read_bytes()?);
-                    let fields = read_fields(r)?;
-                    let parent = r.read_u64()?;
-                    self.logger.start_activity(&Activity {
-                        id,
-                        level,
-                        kind: ActivityKind::Typed { kind, fields },
-                        text,
-                        parent,
-                    });
-                }
-                protocol::STDERR_START_ACTIVITY_STRINGLY => {
-                    let r = &mut self.conn.reader;
-                    let id = r.read_u64()?;
-                    let level = Verbosity::from_wire(r.read_u64()?);
-                    let name = BString::from(r.read_bytes()?);
-                    let text = BString::from(r.read_bytes()?);
-                    let n = r.read_count()?;
-                    let mut metadata = BTreeMap::new();
-                    for _ in 0..n {
-                        let key = BString::from(r.read_bytes()?);
-                        let value = read_field(r)?;
-                        metadata.insert(key, value);
-                    }
-                    let parent = r.read_u64()?;
-                    self.logger.start_activity(&Activity {
-                        id,
-                        level,
-                        kind: ActivityKind::Named { name, metadata },
-                        text,
-                        parent,
-                    });
-                }
-                protocol::STDERR_STOP_ACTIVITY => {
-                    let id = self.conn.reader.read_u64()?;
-                    self.logger.stop_activity(id);
-                }
-                protocol::STDERR_RESULT => {
-                    let r = &mut self.conn.reader;
-                    let id = r.read_u64()?;
-                    let kind = ResultType::from_wire(r.read_u64()?);
-                    let fields = read_fields(r)?;
-                    self.logger.result(id, kind, &fields);
-                }
-                protocol::STDERR_LAST => return Ok(()),
-                other => {
-                    return Err(DaemonError::protocol(format!(
-                        "got unknown message type {other:x} from Nix daemon"
-                    )))
-                }
+                reply
+            });
+            // Closes the connection for writing when dropped, by a panic
+            // too, unless the whole request was sent: the daemon then has
+            // nothing to wait for, so the log ends.
+            let mut sending = CloseUnlessSent {
+                writer,
+                sent: false,
+            };
+            let mut upload = UploadWriter {
+                framed: FramedWriter::new(sending.writer),
+                refused: &refused,
+                end: UploadEnd::Open,
+            };
+            let mut sent = data(&mut upload);
+            let UploadWriter {
+                framed, mut end, ..
+            } = upload;
+            if let Err(e) = framed.finish() {
+                end = UploadEnd::Broken;
+                sent = sent.and(Err(e.into()));
             }
+            // After an error of the daemon's a terminated frame leaves the
+            // connection in step.
+            sending.sent = match end {
+                UploadEnd::Open => sent.is_ok(),
+                UploadEnd::Refused => true,
+                UploadEnd::Broken => false,
+            };
+            drop(sending);
+            let reply = log
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            (sent, end, reply)
+        });
+        match (end, reply) {
+            (UploadEnd::Open, reply) => sent.and(reply),
+            (UploadEnd::Refused, reply) => reply,
+            // Why the daemon hung up, if it said.
+            (UploadEnd::Broken, Err(e @ DaemonError::Remote(_))) => {
+                self.poisoned = true;
+                Err(e)
+            }
+            (UploadEnd::Broken, _) => sent,
         }
     }
 
@@ -558,13 +559,7 @@ impl DaemonClient {
             if c.has_feature(feature::PROVENANCE) {
                 c.conn.writer.write_str("")?;
             }
-            c.conn.writer.flush()?;
-            let mut framed = FramedWriter::new(&mut c.conn.writer);
-            let sent = data(&mut framed);
-            let finished = framed.finish();
-            sent?;
-            finished?;
-            c.process_stderr()?;
+            c.with_framed_sink(|w| Ok(data(w)?))?;
             c.read_valid_path_info()
         })
     }
@@ -593,15 +588,14 @@ impl DaemonClient {
             // `dontCheckSigs`, which only a trusted client may ask for.
             c.conn.writer.write_bool(false)?;
             let store_dir = c.store_dir.clone();
-            let mut framed = FramedWriter::new(&mut c.conn.writer);
-            let sent = (|| -> Result<()> {
+            c.with_framed_sink(|framed| {
                 framed.write_u64(count as u64)?;
                 let mut written = 0;
                 for path in paths {
                     let PathToAdd { info, nar } = path?;
-                    write_valid_path_info(&mut framed, &store_dir, &info)?;
+                    write_valid_path_info(framed, &store_dir, &info)?;
                     let mut counter = CountingWriter {
-                        inner: &mut framed,
+                        inner: framed,
                         written: 0,
                     };
                     nar(&mut counter)?;
@@ -621,11 +615,7 @@ impl DaemonClient {
                     ))));
                 }
                 Ok(())
-            })();
-            let finished = framed.finish();
-            sent?;
-            finished?;
-            c.process_stderr()
+            })
         })
     }
 
@@ -964,6 +954,140 @@ impl DaemonClient {
             c.process_stderr()?;
             Ok(brix_store::nar::parse(&mut c.conn.reader)?)
         })
+    }
+}
+
+/// Forward the daemon's log stream until the operation's reply is ready
+/// (`processStderr`). Returns the daemon's error for `STDERR_ERROR`.
+///
+/// None of the operations brix sends stream data through the log
+/// channel, so, as in Nix when no sink or source is given, a
+/// `STDERR_WRITE` or `STDERR_READ` is an error.
+fn read_log(r: &mut impl Read, logger: &mut dyn Logger) -> Result<()> {
+    loop {
+        let msg = r.read_u64()?;
+        match msg {
+            protocol::STDERR_WRITE => return Err(DaemonError::protocol("no sink")),
+            protocol::STDERR_READ => return Err(DaemonError::protocol("no source")),
+            protocol::STDERR_ERROR => {
+                // protocol >= 1.26: a structured error (`readError`).
+                return Err(DaemonError::Remote(read_error(r)?));
+            }
+            protocol::STDERR_NEXT => {
+                let s = r.read_bytes()?;
+                // `printError(chomp(…))`, the bytes as they are.
+                logger.log(chomp_bytes(&s));
+            }
+            // An activity's text, its name and keys and its string
+            // fields are bytes, as everything in the log stream is.
+            protocol::STDERR_START_ACTIVITY => {
+                let id = r.read_u64()?;
+                let level = Verbosity::from_wire(r.read_u64()?);
+                let kind = ActivityType::from_wire(r.read_u64()?);
+                let text = BString::from(r.read_bytes()?);
+                let fields = read_fields(r)?;
+                let parent = r.read_u64()?;
+                logger.start_activity(&Activity {
+                    id,
+                    level,
+                    kind: ActivityKind::Typed { kind, fields },
+                    text,
+                    parent,
+                });
+            }
+            protocol::STDERR_START_ACTIVITY_STRINGLY => {
+                let id = r.read_u64()?;
+                let level = Verbosity::from_wire(r.read_u64()?);
+                let name = BString::from(r.read_bytes()?);
+                let text = BString::from(r.read_bytes()?);
+                let n = r.read_count()?;
+                let mut metadata = BTreeMap::new();
+                for _ in 0..n {
+                    let key = BString::from(r.read_bytes()?);
+                    let value = read_field(r)?;
+                    metadata.insert(key, value);
+                }
+                let parent = r.read_u64()?;
+                logger.start_activity(&Activity {
+                    id,
+                    level,
+                    kind: ActivityKind::Named { name, metadata },
+                    text,
+                    parent,
+                });
+            }
+            protocol::STDERR_STOP_ACTIVITY => {
+                let id = r.read_u64()?;
+                logger.stop_activity(id);
+            }
+            protocol::STDERR_RESULT => {
+                let id = r.read_u64()?;
+                let kind = ResultType::from_wire(r.read_u64()?);
+                let fields = read_fields(r)?;
+                logger.result(id, kind, &fields);
+            }
+            protocol::STDERR_LAST => return Ok(()),
+            other => {
+                return Err(DaemonError::protocol(format!(
+                    "got unknown message type {other:x} from Nix daemon"
+                )))
+            }
+        }
+    }
+}
+
+/// Why an upload stopped taking data.
+#[derive(Clone, Copy)]
+enum UploadEnd {
+    /// It did not.
+    Open,
+    /// The daemon answered with an error, or not as the protocol says.
+    Refused,
+    /// The connection could not be written to.
+    Broken,
+}
+
+/// The framed stream of [`DaemonClient::with_framed_sink`].
+struct UploadWriter<'a> {
+    framed: FramedWriter<'a, BufWriter<WriteHalf>>,
+    /// Set by the thread that reads the log.
+    refused: &'a AtomicBool,
+    end: UploadEnd,
+}
+
+impl UploadWriter<'_> {
+    fn broken(&mut self, e: io::Error) -> io::Error {
+        self.end = UploadEnd::Broken;
+        e
+    }
+}
+
+impl Write for UploadWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.refused.load(Ordering::Relaxed) {
+            self.end = UploadEnd::Refused;
+            return Err(io::Error::other("the Nix daemon refused the upload"));
+        }
+        self.framed.write(buf).map_err(|e| self.broken(e))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.framed.flush().map_err(|e| self.broken(e))
+    }
+}
+
+/// See [`DaemonClient::with_framed_sink`].
+struct CloseUnlessSent<'a> {
+    writer: &'a mut BufWriter<WriteHalf>,
+    sent: bool,
+}
+
+impl Drop for CloseUnlessSent<'_> {
+    fn drop(&mut self) {
+        if !self.sent {
+            // The error that led here is the one to report.
+            let _ = self.writer.get_mut().close();
+        }
     }
 }
 

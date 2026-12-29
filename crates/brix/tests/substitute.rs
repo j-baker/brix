@@ -1,0 +1,247 @@
+//! Import-from-derivation read from binary caches
+//! (`Config::substituters`). The caches here are made by the tests; the
+//! store is one that cannot be reached, so that a test passes only if
+//! nothing asks it, or, in the gated tests, the machine's own daemon
+//! reached as a remote store (`ssh-ng://localhost`).
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use brix::{Config, Format, Session, StoreDir, StorePath, SubstituterConfig};
+use brix_store::hash::base64;
+use brix_store::{Hash, HashAlgo, NarInfo};
+use brix_testutil::{require_env, REAL_DAEMON};
+use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+const UNREACHABLE: &str = "unix:///nonexistent/brix-substitute-test";
+
+fn key() -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap()
+}
+
+fn public_key() -> String {
+    format!("test-1:{}", base64::encode(key().public_key().as_ref()))
+}
+
+/// A regular file's NAR.
+fn nar(contents: &str) -> Vec<u8> {
+    let mut nar = Vec::new();
+    brix_store::nar::dump_bytes(contents.as_bytes(), &mut nar).unwrap();
+    nar
+}
+
+fn store_path(name: &str) -> StorePath {
+    StorePath::new(format!("{}-{name}", "0".repeat(32 - 1) + &name[..1])).unwrap()
+}
+
+/// The cache's files for `path`, the narinfo first: a file holding
+/// `contents` that refers to `references`, signed.
+fn files(path: &StorePath, contents: &str, references: &[&StorePath]) -> [(String, Vec<u8>); 2] {
+    let nar = nar(contents);
+    let info = NarInfo {
+        path: path.clone(),
+        url: format!("nar/{}.nar", path.hash_part()),
+        compression: "none".into(),
+        nar_hash: Hash::of(HashAlgo::Sha256, &nar),
+        nar_size: nar.len() as u64,
+        references: references.iter().map(|&r| r.clone()).collect(),
+        sigs: vec![],
+        ca: None,
+    };
+    let dir = StoreDir::default();
+    let sig = base64::encode(key().sign(info.fingerprint(&dir).as_bytes()).as_ref());
+    let refs: Vec<&str> = info.references.iter().map(StorePath::as_str).collect();
+    let text = format!(
+        "StorePath: {}\nURL: {}\nCompression: none\nNarHash: {}\nNarSize: {}\nReferences: {}\nSig: test-1:{sig}\n",
+        dir.display(path), info.url, info.nar_hash, info.nar_size, refs.join(" "),
+    );
+    [
+        (format!("{}.narinfo", path.hash_part()), text.into_bytes()),
+        (info.url, nar),
+    ]
+}
+
+fn write_cache(dir: &Path, files: impl IntoIterator<Item = (String, Vec<u8>)>) -> String {
+    std::fs::create_dir_all(dir.join("nar")).unwrap();
+    std::fs::write(dir.join("nix-cache-info"), "StoreDir: /nix/store\n").unwrap();
+    for (name, contents) in files {
+        std::fs::write(dir.join(name), contents).unwrap();
+    }
+    format!("file://{}", dir.display())
+}
+
+fn session(store: &str, cache: &str) -> Session {
+    Session::new(Config {
+        daemon: Some(store.into()),
+        substituters: Some(SubstituterConfig {
+            urls: vec![cache.into()],
+            trusted_public_keys: vec![public_key()],
+            require_sigs: true,
+        }),
+        ..Config::default()
+    })
+    .unwrap()
+}
+
+/// A derivation that writes `{ answer = 42; }`.
+fn drv(name: &str) -> String {
+    format!(
+        r#"(derivation {{ name = "{name}"; system = "{}"; builder = "/bin/sh";
+            args = [ "-c" "echo '{{ answer = 42; }}' > $out" ]; }})"#,
+        brix::host_system()
+    )
+}
+
+fn out_path(drv: &str) -> StorePath {
+    let shown = Session::new(Config::default())
+        .unwrap()
+        .eval_expr_to_string(format!("{drv}.outPath"), "/", Format::Raw)
+        .unwrap();
+    StoreDir::default().parse(shown).unwrap()
+}
+
+fn import(session: &Session, drv: &str) -> Result<String, String> {
+    session
+        .eval_expr_to_string(format!("(import {drv}).answer"), "/", Format::Nix)
+        .map_err(|e| e.to_string())
+}
+
+/// An output a cache has is read from there, with its dependencies, and
+/// the store is not asked for anything. A dependency nothing reads is not
+/// downloaded: its NAR is not even there.
+#[test]
+fn a_cached_closure_needs_no_store() {
+    let drv = drv("brix-substitute-hit");
+    let (used, unused) = (store_path("1used"), store_path("2unused"));
+    let out = out_path(&drv);
+    let dir = tempfile::tempdir().unwrap();
+    let [unused_info, _] = files(&unused, "never read", &[]);
+    let url = write_cache(
+        dir.path(),
+        files(
+            &out,
+            &format!("import /nix/store/{used}"),
+            &[&out, &used, &unused],
+        )
+        .into_iter()
+        .chain(files(&used, "{ answer = 6 * 7; }", &[&unused]))
+        .chain([unused_info]),
+    );
+    assert_eq!(import(&session(UNREACHABLE, &url), &drv).unwrap(), "42");
+}
+
+/// What a cache has but cannot vouch for is not used: the store is asked
+/// to build it instead.
+#[test]
+fn untrusted_damaged_and_incomplete_closures_are_built() {
+    let drv = drv("brix-substitute-bad");
+    let out = out_path(&drv);
+    let good = files(&out, "{ answer = 1; }", &[]);
+    let edit = |from: &str, to: &str| {
+        let [(name, text), nar] = good.clone();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains(from));
+        [(name, text.replace(from, to).into_bytes()), nar]
+    };
+    let other = files(&out, "{ answer = 2; }", &[]);
+    let cases = [
+        ("unsigned", edit("Sig: ", "X: ")),
+        ("another key", edit("Sig: test-1", "Sig: test-2")),
+        ("signature of something else", {
+            let text = String::from_utf8(other[0].1.clone()).unwrap();
+            let sig = text.lines().last().unwrap().to_owned();
+            let ours = String::from_utf8(good[0].1.clone()).unwrap();
+            edit(ours.lines().last().unwrap(), &sig)
+        }),
+        ("another NAR", [good[0].clone(), other[1].clone()]),
+        (
+            "a missing reference",
+            files(&out, "{ answer = 1; }", &[&store_path("3missing")]),
+        ),
+    ];
+    for (what, files) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let url = write_cache(dir.path(), files);
+        let error = import(&session(UNREACHABLE, &url), &drv).expect_err(what);
+        assert!(
+            error.contains("cannot connect to socket"),
+            "{what}: {error}"
+        );
+    }
+}
+
+/// A binary cache on localhost serving `files`, except that the first
+/// request for each of `late` is answered with 403, as S3 answers for a
+/// missing file. Returns its URL.
+fn serve(files: HashMap<String, Vec<u8>>, late: &[String]) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let files = Arc::new(files);
+    let late = Arc::new(Mutex::new(late.to_vec()));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (files, late) = (files.clone(), late.clone());
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let Some(name) = request.split(' ').nth(1).map(|p| p[1..].to_owned()) else {
+                    return;
+                };
+                let mut late = late.lock().unwrap();
+                let withheld = late.iter().position(|l| *l == name).map(|i| late.remove(i));
+                let (status, body) = match files.get(&name) {
+                    Some(body) if withheld.is_none() => (200, body.as_slice()),
+                    _ => (403, &b""[..]),
+                };
+                let mut stream = reader.into_inner();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(body).unwrap();
+            });
+        }
+    });
+    url
+}
+
+/// The machine's daemon as a remote store.
+fn remote_store() -> String {
+    let daemon = brix_testutil::nix_bin().with_file_name("nix-daemon");
+    format!("ssh-ng://localhost?remote-program={}", daemon.display())
+}
+
+/// After a build the caches are asked again, and what they have is read
+/// rather than the store's copy (which here says something else).
+#[test]
+#[ignore = "builds through the real Nix daemon; set BRIX_TEST_REAL_DAEMON=1"]
+fn a_built_output_is_read_from_the_cache() {
+    require_env(REAL_DAEMON);
+    let drv = drv("brix-substitute-late");
+    let out = out_path(&drv);
+    let mut served: HashMap<_, _> = files(&out, "{ answer = 43; }", &[]).into();
+    served.insert("nix-cache-info".into(), b"StoreDir: /nix/store\n".to_vec());
+    let url = serve(served, &[format!("{}.narinfo", out.hash_part())]);
+    assert_eq!(import(&session(&remote_store(), &url), &drv).unwrap(), "43");
+}
+
+/// When no cache has it even then, the store's copy is read.
+#[test]
+#[ignore = "builds through the real Nix daemon; set BRIX_TEST_REAL_DAEMON=1"]
+fn a_built_output_no_cache_has_is_read_from_the_store() {
+    require_env(REAL_DAEMON);
+    let drv = drv("brix-substitute-never");
+    let dir = tempfile::tempdir().unwrap();
+    let url = write_cache(dir.path(), []);
+    assert_eq!(import(&session(&remote_store(), &url), &drv).unwrap(), "42");
+}

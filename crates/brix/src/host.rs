@@ -115,6 +115,9 @@ pub struct NativeHost {
     lazy_cache: RefCell<HashMap<Attrs, LazyTree>>,
     lazy_trees: RefCell<HashMap<brix_eval::LazyTreeId, LazyTree>>,
     pub(crate) daemon: Arc<Mutex<crate::store::DaemonState>>,
+    /// Binary caches to read built outputs from, when the store is on
+    /// another machine ([`Config::substituters`]).
+    substituters: Option<crate::substitute::Substituters>,
     overrides: RefCell<HashMap<u64, HashMap<String, Override>>>,
     next_call: Cell<u64>,
     /// `flake-registry`.
@@ -190,6 +193,19 @@ impl NativeHost {
         } else {
             None
         };
+        let substituters = config
+            .substituters
+            .as_ref()
+            .map(|substituters| {
+                crate::substitute::Substituters::new(
+                    substituters,
+                    store_dir.clone(),
+                    http_client(config),
+                    settings.clone(),
+                    config.fetch.http_connections,
+                )
+            })
+            .transpose()?;
         let daemon = Arc::new(Mutex::new(crate::store::DaemonState::new(
             config, &store_dir,
         )?));
@@ -219,6 +235,7 @@ impl NativeHost {
             lazy_cache: RefCell::new(HashMap::new()),
             lazy_trees: RefCell::new(HashMap::new()),
             daemon,
+            substituters,
             overrides: RefCell::new(HashMap::new()),
             next_call: Cell::new(1),
             flake_registry: config.fetch.flake_registry.clone(),
@@ -679,6 +696,93 @@ impl NativeHost {
     pub(crate) fn daemon_has(&self, path: &StorePath) -> Result<bool> {
         crate::store::store_has(&self.daemon, path)
     }
+
+    /// Runs `f` on the store that builds `requests`.
+    fn with_builder<R>(
+        &self,
+        requests: &[BuildRequest],
+        f: impl FnOnce(&mut brix_daemon::DaemonClient) -> Result<R>,
+    ) -> Result<R> {
+        let mut daemon = self.daemon.lock().expect("daemon state poisoned");
+        f(daemon.client(&format!(
+            "building '{}' during evaluation (import-from-derivation)",
+            requests
+                .first()
+                .map(|r| self.store_dir.display(&r.drv_path))
+                .unwrap_or_default()
+        ))?)
+    }
+
+    /// The outputs `requests` ask for, if all their paths are known before
+    /// they are built (a floating content-addressed output's is not).
+    fn known_outputs(
+        &self,
+        requests: &[BuildRequest],
+        view: &dyn EvalStoreView,
+    ) -> Option<Vec<StorePath>> {
+        let mut outputs = Vec::new();
+        for request in requests {
+            let Some(brix_store::StoreObject::Derivation(drv)) = view.object(&request.drv_path)
+            else {
+                return None;
+            };
+            for name in &request.outputs {
+                let output = drv.outputs.get(name)?;
+                outputs.push(output.path(&self.store_dir, &drv.name, name).ok()??);
+            }
+        }
+        Some(outputs)
+    }
+
+    fn mount(&self, path: &StorePath, accessor: Arc<dyn SourceAccessor>) -> Result<()> {
+        crate::store::daemon_build::mount(&self.store_dir, &self.root, &self.trees, path, accessor)
+    }
+
+    /// Mounts a closure found in binary caches; its paths.
+    fn mount_substitutes(
+        &self,
+        closure: BTreeMap<StorePath, crate::substitute::Substitute>,
+    ) -> Result<Vec<StorePath>> {
+        for (path, substitute) in &closure {
+            self.mount(path, substitute.nar.clone())?;
+        }
+        Ok(closure.into_keys().collect())
+    }
+
+    /// Mounts the closure of `outputs`, which the store has just built and
+    /// no binary cache has, to be read from the store: each path when
+    /// something looks into it, since none is on this machine.
+    fn mount_from_store(
+        &self,
+        requests: &[BuildRequest],
+        outputs: Vec<StorePath>,
+    ) -> Result<Vec<StorePath>> {
+        let shown: Vec<String> = outputs
+            .iter()
+            .map(|p| format!("'{}'", self.store_dir.display(p)))
+            .collect();
+        log_warning(&format!(
+            "no substituter has {} after building; reading from the store instead",
+            shown.join(", ")
+        ));
+        let closure = self.with_builder(requests, |client| {
+            crate::store::daemon_build::output_closure(client, &self.store_dir, outputs)
+        })?;
+        for path in &closure {
+            let (daemon, wanted) = (self.daemon.clone(), path.clone());
+            let nar = crate::substitute::LazyNar::new(move || {
+                let mut daemon = daemon.lock().expect("daemon state poisoned");
+                let client = daemon
+                    .client("reading a store path")
+                    .map_err(|e| e.to_string())?;
+                client
+                    .read_path_into_memory(&wanted)
+                    .map_err(|e| e.to_string())
+            });
+            self.mount(path, Arc::new(nar))?;
+        }
+        Ok(closure)
+    }
 }
 
 /// `--fetch-cache-dir` or brix's default cache directory.
@@ -945,6 +1049,9 @@ impl Host for NativeHost {
         })
     }
 
+    /// With [`Config::substituters`] the outputs come from binary caches:
+    /// at once when these have them, else after the store has built them
+    /// (and, as part of building them, put them there).
     fn build(
         &self,
         requests: &[BuildRequest],
@@ -956,24 +1063,35 @@ impl Host for NativeHost {
             brix_flake::ActivityKind::Other,
             "building during evaluation",
         );
-        let mut daemon = self.daemon.lock().expect("daemon state poisoned");
-        let client = daemon
-            .client(&format!(
-                "building '{}' during evaluation (import-from-derivation)",
-                requests
-                    .first()
-                    .map(|r| self.store_dir.display(&r.drv_path))
-                    .unwrap_or_default()
-            ))
+        if let Some(substituters) = &self.substituters {
+            if let Some(outputs) = self.known_outputs(requests, view) {
+                if let Some(closure) = substituters.closure(&outputs) {
+                    return self.mount_substitutes(closure).map_err(|e| e.to_string());
+                }
+            }
+        }
+        let outputs = self
+            .with_builder(requests, |client| {
+                crate::store::daemon_build::build(client, &self.store_dir, requests, view)
+            })
             .map_err(|e| e.to_string())?;
-        crate::store::daemon_build::build(
-            client,
-            &self.store_dir,
-            &self.root,
-            &self.trees,
-            requests,
-            view,
-        )
+        let Some(substituters) = &self.substituters else {
+            return self
+                .with_builder(requests, |client| {
+                    crate::store::daemon_build::read_outputs(
+                        client,
+                        &self.store_dir,
+                        &self.root,
+                        &self.trees,
+                        outputs,
+                    )
+                })
+                .map_err(|e| e.to_string());
+        };
+        match substituters.closure(&outputs) {
+            Some(closure) => self.mount_substitutes(closure),
+            None => self.mount_from_store(requests, outputs),
+        }
         .map_err(|e| e.to_string())
     }
 

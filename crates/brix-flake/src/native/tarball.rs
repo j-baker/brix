@@ -103,6 +103,23 @@ impl Compression {
     }
 }
 
+/// `data` decompressed as it is read, by the name of its compression
+/// method in a `.narinfo` file; `None` for a method brix does not know.
+pub fn decompress_method<'r>(
+    method: &str,
+    data: impl Read + 'r,
+) -> Option<std::io::Result<Box<dyn Read + 'r>>> {
+    let compression = match method {
+        "none" => Compression::None,
+        "gzip" => Compression::Gzip,
+        "bzip2" => Compression::Bzip2,
+        "xz" => Compression::Xz,
+        "zstd" => Compression::Zstd,
+        _ => return None,
+    };
+    Some(compression.reader(data))
+}
+
 /// [`unpack_archive`] of an archive that is still arriving: `data` is
 /// decompressed and unpacked as it is read, and `members` shown each
 /// regular file as it is unpacked. `None` when this cannot be done, or

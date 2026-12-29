@@ -7,7 +7,9 @@ exist, and realises them by delegating to a pre-existing Nix daemon over
 the worker protocol (unix socket or `ssh-ng`). That covers `brix build`,
 `brix run`, `brix develop`, `brix flake check` and import-from-derivation.
 What brix does not do is own a store: no store database, no garbage
-collection, no substitution logic, no `nix copy`-style store management.
+collection, no substitution into a store, no `nix copy`-style store
+management. (It can read what evaluation needs built from binary caches
+into memory: see *Import-from-derivation with a remote store*.)
 The `nix` commands of that kind are handed to Nix itself (see *brix
 (library) and brix-cli*).
 
@@ -459,6 +461,38 @@ connection pool and no ssh master connection (`max-connections` is only
 validated), and a connection on which an operation failed other than by
 an error the daemon reported is refused from then on rather than
 replaced.
+
+### Import-from-derivation with a remote store
+
+When both the store and the eval store (`--eval-store`, by default the
+store) are `ssh-ng://`, what an import-from-derivation builds is read from
+the substituters, not from the store (`brix/src/substitute.rs`,
+`Config::substituters`). No Nix daemon is needed on the machine.
+
+1. If the output paths are known before the build, the substituters are
+   asked for them first. When these have the whole closure, nothing is
+   uploaded or built and the store is not contacted.
+2. Otherwise the derivation is built in the store, and the substituters
+   are asked again. What was missing is never remembered, so what the
+   build put there is found. If it is still not there, brix warns and
+   reads the store's copy.
+
+The closure's `.narinfo` files are fetched concurrently (on
+`http-connections` threads), each as soon as a path referring to it is
+known, and the outputs' NARs meanwhile. Every path of the closure is
+mounted, but a dependency's NAR is downloaded only when something reads
+it. brix makes the checks a daemon would: a signature by one of
+`trusted-public-keys` or a content address (unless `require-sigs` is off
+or the cache is `trusted`), and the NAR's hash and size. A cache that
+fails is reported and not asked again.
+
+`--eval-store auto`, or any other store on this machine, and
+`--no-substitute` turn this off.
+
+`s3://` caches (`brix/src/s3.rs`) are read over HTTPS with requests signed
+by `aws-sigv4`. A `credential_process` is run through `/bin/sh`, in every
+build of brix (it is not behind `external-programs`), once until its
+credentials are about to expire.
 
 ### brix-alloc
 

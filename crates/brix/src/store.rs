@@ -385,11 +385,10 @@ pub(crate) mod daemon_build {
     use crate::host::Tree;
     use crate::root_fs::HostRoot;
 
+    /// Builds `requests`; the paths of the outputs asked for.
     pub(crate) fn build(
         client: &mut DaemonClient,
         store_dir: &StoreDir,
-        root: &HostRoot,
-        trees: &RefCell<HashMap<StorePath, Tree>>,
         requests: &[BuildRequest],
         view: &dyn EvalStoreView,
     ) -> Result<Vec<StorePath>> {
@@ -437,38 +436,60 @@ pub(crate) mod daemon_build {
                 }
             }
         }
+        Ok(outputs)
+    }
+
+    /// Reads `outputs` from the store and mounts them; the closure of all
+    /// of them.
+    pub(crate) fn read_outputs(
+        client: &mut DaemonClient,
+        store_dir: &StoreDir,
+        root: &HostRoot,
+        trees: &RefCell<HashMap<StorePath, Tree>>,
+        outputs: Vec<StorePath>,
+    ) -> Result<Vec<StorePath>> {
         for out in &outputs {
             let mem = client.read_path_into_memory(out)?;
-            let accessor: Arc<dyn SourceAccessor> = Arc::new(mem);
-            let display = store_dir.display(out);
-            let at = CanonPath::new(&display)?;
-            root.mount(at, accessor.clone());
-            let input = Input::from_attrs(
-                &brix_flake::FetchSettings::default(),
-                [
-                    ("type".to_owned(), brix_flake::Attr::String("path".into())),
-                    ("path".to_owned(), brix_flake::Attr::String(display)),
-                ]
-                .into_iter()
-                .collect(),
-            )?;
-            trees.borrow_mut().insert(
-                out.clone(),
-                Tree {
-                    accessor,
-                    input,
-                    store_path: out.clone(),
-                    nar_hash: None,
-                    from_store: false,
-                },
-            );
+            mount(store_dir, root, trees, out, Arc::new(mem))?;
         }
         output_closure(client, store_dir, outputs)
     }
 
+    /// Mounts the store object `path` under the store directory.
+    pub(crate) fn mount(
+        store_dir: &StoreDir,
+        root: &HostRoot,
+        trees: &RefCell<HashMap<StorePath, Tree>>,
+        path: &StorePath,
+        accessor: Arc<dyn SourceAccessor>,
+    ) -> Result<()> {
+        let display = store_dir.display(path);
+        root.mount(CanonPath::new(&display)?, accessor.clone());
+        let input = Input::from_attrs(
+            &brix_flake::FetchSettings::default(),
+            [
+                ("type".to_owned(), brix_flake::Attr::String("path".into())),
+                ("path".to_owned(), brix_flake::Attr::String(display)),
+            ]
+            .into_iter()
+            .collect(),
+        )?;
+        trees.borrow_mut().insert(
+            path.clone(),
+            Tree {
+                accessor,
+                input,
+                store_path: path.clone(),
+                nar_hash: None,
+                from_store: false,
+            },
+        );
+        Ok(())
+    }
+
     /// `computeFSClosure` of `outputs`: the outputs and, recursively, what
     /// they refer to, as the daemon records it (`QueryPathInfo`).
-    fn output_closure(
+    pub(crate) fn output_closure(
         client: &mut DaemonClient,
         store_dir: &StoreDir,
         outputs: Vec<StorePath>,

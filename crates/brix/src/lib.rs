@@ -43,9 +43,11 @@ mod host;
 pub mod log;
 pub mod nixconf;
 mod root_fs;
+mod s3;
 pub mod schemas;
 mod session;
 pub mod store;
+mod substitute;
 mod value_slots;
 
 pub use brix_eval::cpus::performance_threads;
@@ -55,7 +57,10 @@ pub use brix_eval::{best_suggestions, format_suggestions, scored_suggestions};
 pub use brix_flake::{FlakeRef, LockFlags, LockedFlake};
 pub use brix_store::{Derivation, DerivationOutput, StoreDir, StoreObject, StorePath};
 pub use compiled::CompiledImage;
-pub use config::{host_system, BuildLogMode, CompiledInputsConfig, Config, FetchConfig, Teardown};
+pub use config::{
+    host_system, BuildLogMode, CompiledInputsConfig, Config, FetchConfig, SubstituterConfig,
+    Teardown,
+};
 pub use cursor::{attr_path_to_string, parse_attr_path, ContextElem, Cursor};
 pub use error::{Error, Result};
 pub use flake::{TreeHandle, TreeRoot};

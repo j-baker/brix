@@ -327,6 +327,26 @@ name that cannot be parsed at all gives Nix's "Cannot parse Nix store
   'ssh-ng://localhost': Nix daemon disconnected unexpectedly (maybe it
   crashed?)".
 
+### The eval store
+
+brix has no eval store: derivations and sources stay in memory until a
+build needs them. `--eval-store` only decides where brix reads what an
+import-from-derivation built. When it and the store are both `ssh-ng://`
+(it defaults to the store), brix reads the binary caches in
+`substituters` itself, before building and again after, where Nix reads
+the remote store. Unlike Nix's daemon it reads only `http://`, `https://`,
+`s3://` and `file://` caches, warns about one that fails and goes on
+without it whatever `fallback` says, and keeps no cache of narinfos on
+disk.
+
+For `s3://` caches brix takes AWS credentials from the environment, or from
+a profile with keys or a `credential_process`. It has none of the AWS
+library's other sources (SSO, assumed roles, web identity, container and
+instance metadata). A profile the URL names is the one used, and an error if
+it has no such credentials. Nix prefers `AWS_ACCESS_KEY_ID` to it, and goes on
+without credentials when it finds none. brix reads the environment and
+`~/.aws` of the user who runs it, not of root's daemon.
+
 ### Evaluating with an unreachable store
 
 brix reads a local flake in place and asks the store only when

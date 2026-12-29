@@ -160,6 +160,10 @@ impl HttpClient {
             let config = ureq::Agent::config_builder()
                 .http_status_as_error(false)
                 .max_redirects(10)
+                // Enough for `http-connections` transfers from one host (a
+                // binary cache) to keep their connections between requests.
+                .max_idle_connections(64)
+                .max_idle_connections_per_host(32)
                 .user_agent("brix")
                 .tls_config(TlsConfig::builder().root_certs(roots).build())
                 .build();
@@ -225,6 +229,36 @@ impl HttpClient {
             });
         }
         self.with_retries(url, headers, None, settings, None)
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`HttpClient::download`] of a file that need not be there: `None`
+    /// when it is not. As in Nix's `HttpBinaryCacheStore`, HTTP 403 says
+    /// so too: it is what S3 answers for a missing file in a bucket the
+    /// client may not list.
+    pub fn download_if_exists(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        settings: &FetchSettings,
+    ) -> Result<Option<Download>> {
+        if url.starts_with("file:") {
+            return match self.download(url, headers, settings) {
+                Ok(download) => Ok(Some(download)),
+                Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(None)
+                }
+                Err(e) => Err(e),
+            };
+        }
+        match self.with_retries(url, headers, None, settings, None) {
+            Ok(download) => Ok(Some(download)),
+            Err(Failure {
+                status: Some(403 | 404),
+                ..
+            }) => Ok(None),
+            Err(failure) => Err(failure.error),
+        }
     }
 
     /// [`HttpClient::download`] of an HTTP(S) URL, showing `consume` the
@@ -245,6 +279,7 @@ impl HttpClient {
             return self.download(url, headers, settings);
         }
         self.with_retries(url, headers, None, settings, Some(consume))
+            .map_err(|failure| failure.error)
     }
 
     /// POST `body` to `url` with extra `headers` (Nix's
@@ -267,6 +302,7 @@ impl HttpClient {
                 .trace(format!("during upload of '{url}'")));
         }
         self.with_retries(url, headers, Some(body), settings, None)
+            .map_err(|failure| failure.error)
     }
 
     /// Transfers `url` (a POST of `body`, if given, else a GET), trying a
@@ -278,7 +314,7 @@ impl HttpClient {
         body: Option<&[u8]>,
         settings: &FetchSettings,
         mut consume: Option<&mut Consume<'_>>,
-    ) -> Result<Download> {
+    ) -> std::result::Result<Download, Failure> {
         let mut attempt = 0;
         loop {
             let failure = match self.attempt(url, headers, body, settings, consume.as_deref_mut()) {
@@ -287,7 +323,7 @@ impl HttpClient {
             };
             attempt += 1;
             if !failure.transient || attempt >= settings.download_attempts {
-                return Err(failure.error);
+                return Err(failure);
             }
             let base_ms = match failure.status {
                 Some(429 | 503) => RATE_LIMITED_DELAY_MS,
@@ -366,11 +402,14 @@ impl HttpClient {
             }
             redirects += 1;
             // curl sends a request's own `Authorization` header on to
-            // the host it was written for only.
+            // the host it was written for only. The session token of
+            // temporary AWS credentials is as secret.
             if !same_origin(&target, &redirect.url) {
-                headers
-                    .to_mut()
-                    .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+                headers.to_mut().retain(|(name, _)| {
+                    !["authorization", "x-amz-security-token"]
+                        .iter()
+                        .any(|secret| name.eq_ignore_ascii_case(secret))
+                });
             }
             if redirect.as_get {
                 body = None;

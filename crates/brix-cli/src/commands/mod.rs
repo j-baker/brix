@@ -183,6 +183,8 @@ impl<'r> Ctx<'r> {
         if let Some(dir) = store.store_dir {
             config.eval.store_dir = dir;
         }
+        config.substituters =
+            substituter_config(&conf, self.inv.flag_value("eval-store")).map_err(CliError::Brix)?;
         config.build_log = if s.print_build_logs {
             brix::BuildLogMode::Logs
         } else if s.verbosity < 0 {
@@ -730,6 +732,7 @@ fn disable_net(conf: &NixConf, config: &mut Config) {
         config
             .daemon_settings
             .insert("substitute".to_owned(), "false".to_owned());
+        config.substituters = None;
     }
     if !conf.is_overridden("tarball-ttl") {
         config.fetch.tarball_ttl = u32::MAX.into();
@@ -796,6 +799,36 @@ fn store_config(conf: &NixConf) -> Result<StoreConfig> {
         settings,
         store_dir,
     })
+}
+
+/// Whether brix reads what evaluation needs built from the substituters
+/// itself, and from which: when both the store and the store evaluation
+/// uses are on another machine. `eval_store` is `--eval-store`, which
+/// defaults to the store, as in Nix. With a store on this machine for
+/// either, everything is read through the store.
+fn substituter_config(
+    conf: &NixConf,
+    eval_store: Option<&str>,
+) -> brix::Result<Option<brix::SubstituterConfig>> {
+    let remote = |store: &str| store.starts_with("ssh-ng://");
+    let store = conf.get("store").unwrap_or("auto");
+    if !remote(store) || !remote(eval_store.unwrap_or(store)) {
+        return Ok(None);
+    }
+    if conf.get_bool("substitute")? == Some(false) {
+        return Ok(None);
+    }
+    let list = |name| {
+        conf.get_list(name)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    Ok(Some(brix::SubstituterConfig {
+        urls: list("substituters"),
+        trusted_public_keys: list("trusted-public-keys"),
+        require_sigs: conf.get_bool("require-sigs")?.unwrap_or(true),
+    }))
 }
 
 /// The store directory a daemon's URI sets (`?store=`): as for
@@ -1099,6 +1132,32 @@ mod tests {
             daemon_config(&conf(vec![user])).1,
             map(&[("max-jobs", "4"), ("substituters", "a b")])
         );
+    }
+
+    /// The substituters are brix's to read only when neither the store nor
+    /// the eval store, which defaults to it, is on this machine.
+    #[test]
+    fn substituters_are_read_for_a_remote_eval_store() {
+        let urls = |text: &str, eval_store: Option<&str>| {
+            let mut conf = NixConf::default();
+            conf.apply_text(text, Path::new("nix.conf")).unwrap();
+            substituter_config(&conf, eval_store)
+                .unwrap()
+                .map(|config| config.urls)
+        };
+        let remote = "store = ssh-ng://host\nextra-substituters = https://a\n";
+        let expected = Some(vec![
+            "https://cache.nixos.org/".to_owned(),
+            "https://a".to_owned(),
+        ]);
+        assert_eq!(urls(remote, None), expected);
+        assert_eq!(urls(remote, Some("ssh-ng://host")), expected);
+        for local in ["auto", "daemon", "local", "unix:///run/x.sock"] {
+            assert_eq!(urls(remote, Some(local)), None, "{local}");
+        }
+        assert_eq!(urls(&format!("{remote}substitute = false\n"), None), None);
+        assert_eq!(urls("", None), None);
+        assert_eq!(urls("", Some("ssh-ng://host")), None);
     }
 
     #[test]

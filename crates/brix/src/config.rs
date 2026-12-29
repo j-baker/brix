@@ -144,6 +144,19 @@ impl Default for CompiledInputsConfig {
     }
 }
 
+/// The binary caches brix reads store paths from itself.
+#[derive(Clone, Debug)]
+pub struct SubstituterConfig {
+    /// `substituters`: `http://`, `https://` or `file://` URLs. Others are
+    /// skipped with a warning.
+    pub urls: Vec<String>,
+    /// `trusted-public-keys`: `name:base64`.
+    pub trusted_public_keys: Vec<String>,
+    /// `require-sigs`: refuse paths that no trusted key signed and that
+    /// are not content-addressed.
+    pub require_sigs: bool,
+}
+
 /// Everything a [`crate::Session`] needs. `Default` is a hermetic
 /// evaluator: fetching on, no daemon, no paths outside the store.
 #[derive(Clone, Debug)]
@@ -157,6 +170,11 @@ pub struct Config {
     /// all (`dummy://`): evaluation works, anything needing a build or a
     /// store query fails loudly. The connection is made on first use.
     pub daemon: Option<String>,
+    /// Read what import-from-derivation needs from these binary caches,
+    /// asking them before building and again after, rather than from the
+    /// store. For a store on another machine; `None` reads everything
+    /// from the store.
+    pub substituters: Option<SubstituterConfig>,
     /// What to print while the daemon builds.
     pub build_log: BuildLogMode,
     /// Optional terminal renderer for structured daemon activities.
@@ -196,6 +214,7 @@ impl Default for Config {
                 ..Default::default()
             },
             daemon: None,
+            substituters: None,
             build_log: BuildLogMode::default(),
             build_progress: None,
             daemon_settings: BTreeMap::new(),

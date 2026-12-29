@@ -339,6 +339,15 @@ impl NixConf {
         }
     }
 
+    /// A list setting's entries, or its default's ([`APPENDABLE`]).
+    pub fn get_list(&self, name: &str) -> Vec<&str> {
+        let default = APPENDABLE
+            .iter()
+            .find(|(setting, _)| *setting == name)
+            .map_or("", |(_, default)| default);
+        tokenize(self.get(name).unwrap_or(default)).collect()
+    }
+
     /// `netrc-file`, defaulting to `$NIX_CONF_DIR/netrc` as Nix does.
     pub fn netrc_file(&self) -> PathBuf {
         match self.get("netrc-file") {

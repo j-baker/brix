@@ -30,6 +30,7 @@ pub mod experimental;
 pub mod hash;
 pub mod json;
 pub mod nar;
+pub mod nar_info;
 pub mod os_path;
 pub mod setting;
 pub mod shell;
@@ -59,6 +60,7 @@ pub use derived_path::{
 };
 pub use experimental::{MissingExperimentalFeature, Xp, XpSettings};
 pub use hash::{Hash, HashAlgo, HashError, HashFormat, Hasher};
+pub use nar_info::{NarInfo, NarInfoError};
 pub use setting::SettingError;
 pub use store_path::{StoreDir, StorePath, StorePathError};
 pub use virtual_store::{

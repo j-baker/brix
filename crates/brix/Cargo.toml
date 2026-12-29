@@ -27,6 +27,15 @@ memmap2.workspace = true
 self_cell.workspace = true
 # The thread pool inputs are fetched on in the background (`fetching.rs`).
 rayon = "1"
+# Ed25519: the signatures of binary caches (`substitute.rs`). rustls's
+# provider, so already built.
+ring = "0.17"
+# Signing requests to binary caches in S3 (`s3.rs`): the AWS SDK's own
+# signer, without the rest of the SDK (and its async runtime).
+aws-sigv4 = { version = "1.6", default-features = false, features = ["sign-http", "http1"] }
+aws-credential-types = "1.3"
+# When temporary credentials expire.
+jiff.workspace = true
 serde_json.workspace = true
 bstr.workspace = true
 thiserror.workspace = true

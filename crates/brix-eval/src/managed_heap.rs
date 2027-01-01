@@ -29,6 +29,8 @@ pub(crate) mod managed_bindings;
 #[cfg(brix_parallel)]
 #[path = "parallel/heap.rs"]
 mod parallel_heap;
+#[path = "managed_heap/shared_bytes.rs"]
+mod shared_bytes;
 #[path = "managed_heap/weak_seen.rs"]
 mod weak_seen;
 use brix_gc::roots::{self as raw_roots, RootDescriptor, RootKind, RootRegistry};
@@ -36,6 +38,7 @@ use brix_gc::{Config, Error, Result, Stats};
 use brix_store::AccessorId;
 use identity::Epoch;
 pub(crate) use identity::Identity;
+use shared_bytes::{SharedBytes, MIN_SHARED_BYTES};
 use smallvec::SmallVec;
 pub(crate) use weak_seen::{Address, WeakSeen};
 
@@ -66,7 +69,8 @@ root_kind!(AttrsKind, RawSlice<RawAttr>, 7);
 root_kind!(NodesKind, RawSlice<NonNull<RawNode>>, 8);
 
 unsafe fn trace_value(pointer: NonNull<u8>, tracer: &mut Tracer<'_>) {
-    // RawCell is repr(C) with RawValue as its sole field at offset zero.
+    // A RawCell has its value's tag and pointer where a RawValue has them, and
+    // trace_cell touches nothing else.
     unsafe { (DESCRIPTORS[CELL].trace)(pointer, size_of::<RawValue>(), tracer) };
 }
 unsafe fn trace_pointer(pointer: NonNull<u8>, tracer: &mut Tracer<'_>) {
@@ -274,6 +278,9 @@ pub(crate) struct Heap<'h> {
     weak_seen: WeakSeen,
     #[cfg(not(brix_parallel))]
     visited: Vec<Weak<RefCell<HashSet<Address>>>>,
+    /// The parallel build's table is in `Shared`, so that workers share too.
+    #[cfg(not(brix_parallel))]
+    shared_bytes: SharedBytes,
     empty_attrs: RefCell<Option<Lease<'h, BindingsKind>>>,
     empty_string: Option<Lease<'h, ValueKind>>,
     empty_list: Option<Lease<'h, ValueKind>>,
@@ -316,6 +323,7 @@ unsafe fn new_for_brand<'h>(config: Config) -> Result<Heap<'h>> {
         registry,
         weak_seen: WeakSeen::default(),
         visited: Vec::new(),
+        shared_bytes: SharedBytes::default(),
         empty_attrs: RefCell::new(None),
         empty_string: None,
         empty_list: None,
@@ -422,10 +430,10 @@ impl<'h> Heap<'h> {
     }
     #[cfg(not(brix_parallel))]
     fn collect_generation(&mut self, major: bool) -> Result<()> {
-        let mut seen = self
-            .weak_seen
-            .prepare(major || self.raw.minor_collects_old());
         // Reserve every destination set before the collector mutates roots.
+        let collects_old = major || self.raw.minor_collects_old();
+        let mut seen = self.weak_seen.prepare(collects_old);
+        let mut blocks = self.shared_bytes.prepare(collects_old);
         self.visited.retain(|set| set.strong_count() != 0);
         let mut visits: Vec<_> = self
             .visited
@@ -442,8 +450,10 @@ impl<'h> Heap<'h> {
         let result = unsafe {
             let trace = |tracer: &mut Tracer<'_>| registry.trace_roots(tracer);
             let weak_seen = &self.weak_seen;
+            let shared_bytes = &self.shared_bytes;
             let update = |relocation: &brix_gc::raw::Relocation<'_>| {
                 weak_seen.relocate(&mut seen, relocation);
+                shared_bytes.relocate(&mut blocks, relocation);
                 for (set, updated) in &mut visits {
                     for &address in set.borrow().iter() {
                         if let Some(pointer) = relocation.lookup(weak_seen::pointer(address)) {
@@ -460,6 +470,7 @@ impl<'h> Heap<'h> {
         };
         if result.is_ok() {
             self.weak_seen.commit(seen);
+            self.shared_bytes.commit(blocks);
             for (set, updated) in visits {
                 *set.borrow_mut() = updated;
             }
@@ -722,9 +733,52 @@ impl<'h> Heap<'h> {
         if bytes.is_empty() {
             return Ok(roots.push::<BytesKind>(RawSlice::empty()));
         }
+        if bytes.len() >= MIN_SHARED_BYTES {
+            return self.large_bytes(roots, bytes);
+        }
         let pointer = self.reserve(BYTES, bytes.len())?;
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.as_ptr(), bytes.len()) };
         Ok(roots.push::<BytesKind>(RawSlice::new(pointer, bytes.len())))
+    }
+    /// `bytes` for contents long enough to share an equal block.
+    #[inline(never)]
+    fn large_bytes<'r>(
+        &mut self,
+        roots: &Roots<'r, 'h>,
+        bytes: &[u8],
+    ) -> Result<BytesRoot<'r, 'h>> {
+        let hash = shared_bytes::hash([bytes]);
+        if let Some(block) = self.with_shared_bytes(|table| table.candidate(hash)) {
+            // SAFETY: nothing has collected since the table gave this block.
+            if unsafe { shared_bytes::same_bytes(block, [bytes]) } {
+                return Ok(roots.push::<BytesKind>(block));
+            }
+        }
+        let pointer = self.reserve(BYTES, bytes.len())?;
+        // SAFETY: the reservation has room for exactly these bytes, and a fresh
+        // block cannot overlap the caller's.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.as_ptr(), bytes.len()) };
+        let block = RawSlice::new(pointer, bytes.len());
+        self.with_shared_bytes(|table| table.insert(hash, block));
+        Ok(roots.push::<BytesKind>(block))
+    }
+    /// Use the table of large byte blocks. `use_table` must only look up or
+    /// insert: the parallel build holds the lock for as long as it runs, and a
+    /// worker that reached a safepoint with the lock would block the collector.
+    /// The lock also orders a block's bytes, which are written before its entry
+    /// is inserted, before any read by a worker that finds the entry.
+    fn with_shared_bytes<R>(&mut self, use_table: impl FnOnce(&mut SharedBytes) -> R) -> R {
+        #[cfg(not(brix_parallel))]
+        let table = &mut self.shared_bytes;
+        #[cfg(brix_parallel)]
+        let mut guard = self
+            .shared
+            .shared_bytes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        #[cfg(brix_parallel)]
+        let table = &mut *guard;
+        use_table(table)
     }
     /// Copy rooted string parts directly into one final byte allocation. Every
     /// source is reread after reserve, which may relocate the entire input graph.
@@ -754,6 +808,31 @@ impl<'h> Heap<'h> {
         Ok(total)
     }
 
+    /// The bytes of a part `concat_byte_length` has validated.
+    fn concat_part<'v>(&'v self, part: ValueRoot<'_, 'h>) -> &'v [u8] {
+        let ValueView::String(string) = self.view(part) else {
+            unreachable!("validated string part")
+        };
+        string.bytes()
+    }
+
+    fn concat_hash(&self, parts: &[ValueRoot<'_, 'h>]) -> u64 {
+        shared_bytes::hash(parts.iter().map(|&part| self.concat_part(part)))
+    }
+
+    /// An existing block that holds exactly the concatenation of the parts.
+    /// The caller must root or publish it before anything that can collect.
+    fn find_concatenated(
+        &mut self,
+        hash: u64,
+        parts: &[ValueRoot<'_, 'h>],
+    ) -> Option<RawSlice<u8>> {
+        let block = self.with_shared_bytes(|table| table.candidate(hash))?;
+        let parts = parts.iter().map(|&part| self.concat_part(part));
+        // SAFETY: nothing has collected since the table gave this block.
+        unsafe { shared_bytes::same_bytes(block, parts) }.then_some(block)
+    }
+
     // SAFETY: pointer must have room for the validated total byte length and
     // must not overlap any source. No collection occurs inside this helper.
     unsafe fn fill_concat_bytes(&self, parts: &[ValueRoot<'_, 'h>], pointer: NonNull<u8>) {
@@ -761,10 +840,7 @@ impl<'h> Heap<'h> {
         // No allocation or callback occurs until the bytes are initialized and
         // registered. Fresh output storage cannot overlap any source allocation.
         for &part in parts {
-            let ValueView::String(string) = self.view(part) else {
-                unreachable!("validated string part")
-            };
-            let bytes = string.bytes();
+            let bytes = self.concat_part(part);
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),
@@ -815,8 +891,14 @@ impl<'h> Heap<'h> {
         // From here until publication, all pointer-bearing scratch is private
         // and no call can collect. Reload source edges after the preflight GC.
         self.fill_context_segments(segments, &mut context);
+        // A block found in the table may have no other reference left. It stays
+        // valid until a collection, so until this string is published.
+        let hash = (total >= MIN_SHARED_BYTES).then(|| self.concat_hash(parts));
+        let shared = hash.and_then(|hash| self.find_concatenated(hash, parts));
         let bytes = if total == 0 {
             RawSlice::empty()
+        } else if let Some(block) = shared {
+            block
         } else {
             #[cfg(test)]
             concat_allocation_checkpoint()?;
@@ -827,7 +909,13 @@ impl<'h> Heap<'h> {
                 }
             };
             unsafe { self.fill_concat_bytes(parts, pointer) };
-            RawSlice::new(pointer, total)
+            let block = RawSlice::new(pointer, total);
+            if let Some(hash) = hash {
+                // If an allocation below fails, the entry names a filled block
+                // without an owner, which the next collection removes.
+                self.with_shared_bytes(|table| table.insert(hash, block));
+            }
+            block
         };
         let context = unsafe { self.allocate_contexts_uncollected(&context)? };
         #[cfg(test)]

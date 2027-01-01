@@ -15,12 +15,14 @@ one size class per fixed kind, four classes per size doubling for variable
 objects, limiting rounding slack to 25%. Old payloads need no nursery prefix.
 Slabs are at most 64 KiB unless one object needs more. A byte per old slot
 records occupancy, marking and remembered state; variable slots also record
-logical length. A pre-reserved address-to-slab table maps virtual-address
-ranges to owners without binary searches on each old edge; it supports
-unaligned slabs, shared granules and large allocations. Size-class slack is
-included in capacity statistics. Virgin old slots use a bump cursor, so
-reserving promotion capacity does not write to every potential destination;
-swept slots are reused through an intrusive free list.
+their logical length, in two bytes. An object that has a slab to itself can
+exceed 64 KiB, so its length is a word in the slab's record instead. A
+pre-reserved address-to-slab table maps virtual-address ranges to owners
+without binary searches on each old edge; it supports unaligned slabs, shared
+granules and large allocations. Size-class slack is included in capacity
+statistics. Virgin old slots use a bump cursor, so reserving promotion
+capacity does not write to every potential destination; swept slots are
+reused through an intrusive free list.
 
 Minor collections trace roots, modified old objects, and nursery survivors.
 They do not trace or move the rest of the old graph. The evaluator records

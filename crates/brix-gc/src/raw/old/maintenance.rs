@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct View {
     pointer: Pointer,
     flags: *mut u8,
-    lengths: *mut usize,
+    lengths: RawLengths,
     fixed: Option<usize>,
     extent: Option<usize>,
     prefix: usize,
@@ -30,8 +30,9 @@ impl View {
     }
     fn bytes(&self, slot: usize) -> usize {
         self.fixed.unwrap_or_else(|| {
-            // SAFETY: only initialized live/source slots have their length read.
-            unsafe { self.lengths.add(slot).read() }
+            // SAFETY: only initialized live/source slots have their length read,
+            // by the job that owns the page. Pages stay in place until `finish`.
+            unsafe { self.lengths.read(slot) }
         })
     }
     fn extent(&self, bytes: usize) -> usize {
@@ -109,7 +110,7 @@ impl Maintenance {
             self.pages.push(View {
                 pointer: page.chunk.pointer,
                 flags: page.flags.as_mut_ptr(),
-                lengths: page.lengths.as_mut_ptr(),
+                lengths: RawLengths::new(page),
                 fixed: space.fixed_size,
                 extent: space.fixed_extent,
                 prefix: space.prefix,
@@ -357,10 +358,8 @@ impl Compact<'_> {
                 }
                 page.set_flag(slot, 0);
                 destination.set_flag(target_slot, LIVE);
-                if destination.fixed.is_none() {
-                    // SAFETY: exclusive target size class and initialized logical length.
-                    unsafe { destination.lengths.add(target_slot).write(bytes) };
-                }
+                // SAFETY: exclusive target size class, and the slot is in bounds.
+                unsafe { destination.lengths.write(target_slot, bytes) };
                 target_slot += 1;
             }
             index = self.heap.next[index];

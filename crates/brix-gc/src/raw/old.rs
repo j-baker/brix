@@ -2,7 +2,9 @@
 //! kinds use four size classes per doubling. Reclaimed slots store their own
 //! next index; never-used slots are allocated with a bump cursor.
 //! A byte per slot holds liveness, marking and remembered-set bits; only
-//! variable kinds need a separate logical length per slot.
+//! variable kinds need a separate logical length per slot. Two bytes hold it
+//! in a slab of several slots; the object of a single-slot slab has no upper
+//! bound, so its length is one word in the page record.
 
 use super::*;
 
@@ -24,6 +26,11 @@ const CLASSES: usize = usize::BITS as usize * 4;
 // unaligned or span many granules; each overlap gets a table entry. Lookup
 // validates the allocation range, including collisions and shared granules.
 const GRANULE_SHIFT: u32 = 16;
+// A slab is larger than this only when a single object needs more, so an
+// object that shares its slab occupies at most half of it. That is what lets
+// the lengths of shared slabs be stored in 16 bits.
+const SLAB_LIMIT: usize = 64 * 1024;
+const _: () = assert!(SLAB_LIMIT / 2 <= u16::MAX as usize);
 
 // Most environments, attribute leaves and pointer arrays are small. Cache
 // their class arithmetic; alignment has already rounded sizes to a word.
@@ -103,7 +110,13 @@ struct Page {
     stride: usize,
     reciprocal: u64,
     flags: Vec<u8>,
-    lengths: Vec<usize>,
+    // Objects of this kind differ in size, so their logical lengths are
+    // recorded in one of the two fields below. Fixed kinds use neither.
+    variable: bool,
+    // One length per slot of a variable slab with two or more slots.
+    lengths: Vec<u16>,
+    // The length of the only object of a single-slot variable slab.
+    single_length: usize,
     free: usize,
     // Untouched suffix: free slots here need no payload links or page faults.
     bump: usize,
@@ -120,9 +133,95 @@ impl Page {
     }
 
     fn bytes(&self, slot: usize, descriptors: &[Descriptor]) -> usize {
-        descriptors[self.kind]
-            .fixed_size
-            .unwrap_or_else(|| self.lengths[slot])
+        descriptors[self.kind].fixed_size.unwrap_or_else(|| {
+            if self.flags.len() == 1 {
+                self.single_length
+            } else {
+                usize::from(self.lengths[slot])
+            }
+        })
+    }
+
+    /// Record the logical length of an object of a variable kind.
+    fn set_bytes(&mut self, slot: usize, bytes: usize) {
+        debug_assert!(self.variable);
+        if self.flags.len() == 1 {
+            debug_assert_eq!(slot, 0);
+            self.single_length = bytes;
+        } else {
+            self.lengths[slot] = shared_slab_length(bytes);
+        }
+    }
+}
+
+/// The stored length of an object in a slab of two or more slots. A truncated
+/// length would hide part of the object from tracing and copying.
+#[inline]
+fn shared_slab_length(bytes: usize) -> u16 {
+    u16::try_from(bytes).expect("an object sharing its slab is at most half a slab long")
+}
+
+/// Raw access to the logical lengths of one page, for worker phases that must
+/// not form a reference to the `Page`. It stays valid while the page is
+/// neither moved nor dropped; `single_length` lies in the page record itself.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy)]
+enum RawLengths {
+    Fixed,
+    Single(*mut usize),
+    Shared(*mut u16),
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl RawLengths {
+    fn new(page: &mut Page) -> Self {
+        if !page.variable {
+            Self::Fixed
+        } else if page.flags.len() == 1 {
+            Self::Single(&raw mut page.single_length)
+        } else {
+            debug_assert_eq!(page.lengths.len(), page.flags.len());
+            Self::Shared(page.lengths.as_mut_ptr())
+        }
+    }
+
+    /// # Safety
+    /// The page must be valid as described above, `slot` must be in its
+    /// bounds, and no other thread may be writing this slot's length.
+    #[inline]
+    unsafe fn read(self, slot: usize) -> usize {
+        match self {
+            Self::Fixed => unreachable!("the descriptor gives the size of a fixed kind"),
+            Self::Single(length) => {
+                debug_assert_eq!(slot, 0);
+                // SAFETY: forwarded caller contract.
+                unsafe { length.read() }
+            }
+            // SAFETY: there is one length per slot, and the slot is in bounds.
+            Self::Shared(lengths) => usize::from(unsafe { lengths.add(slot).read() }),
+        }
+    }
+
+    /// Record the length of an object, which fixed kinds do not need.
+    ///
+    /// # Safety
+    /// As for `read`, and no other thread may be reading this slot's length.
+    #[inline]
+    unsafe fn write(self, slot: usize, bytes: usize) {
+        match self {
+            Self::Fixed => {}
+            Self::Single(length) => {
+                debug_assert_eq!(slot, 0);
+                // SAFETY: forwarded caller contract.
+                unsafe { length.write(bytes) };
+            }
+            // SAFETY: there is one length per slot, and the slot is in bounds.
+            // Neighbouring lengths are distinct memory locations, so other
+            // workers may write those at the same time.
+            Self::Shared(lengths) => unsafe {
+                lengths.add(slot).write(shared_slab_length(bytes));
+            },
+        }
     }
 }
 
@@ -176,7 +275,7 @@ impl OldHeap {
             } else {
                 Self::class_stride(bin % CLASSES)?
             };
-            let lease = (chunk_bytes.clamp(64, 64 * 1024) / stride).clamp(1, parallel::LAB);
+            let lease = (chunk_bytes.clamp(64, SLAB_LIMIT) / stride).clamp(1, parallel::LAB);
             // Large single-slot slabs have no partial lease, hence no slack.
             *demand = demand
                 .checked_add(workers * (lease - 1))
@@ -214,7 +313,7 @@ impl OldHeap {
             lookup: Vec::new(),
             bins,
             dirty: END,
-            slot_bits: (chunk_bytes.clamp(64, 64 * 1024) / size_of::<usize>())
+            slot_bits: (chunk_bytes.clamp(64, SLAB_LIMIT) / size_of::<usize>())
                 .next_power_of_two()
                 .trailing_zeros(),
             used: 0,
@@ -384,7 +483,7 @@ impl OldHeap {
             };
             // Bound slab size so compaction can return empty pages even when
             // only a handful of a formerly large graph remains alive.
-            let slots = (chunk_bytes.clamp(64, 64 * 1024) / stride).max(1);
+            let slots = (chunk_bytes.clamp(64, SLAB_LIMIT) / stride).max(1);
             let page_count = needed.div_ceil(slots);
             #[cfg(test)]
             reservation_checkpoint()?;
@@ -398,10 +497,10 @@ impl OldHeap {
                     .map_err(|_| Error::AllocationTooLarge)?;
                 let mut flags = reserved(slots)?;
                 flags.resize(slots, 0);
-                let mut lengths = reserved(if space.fixed_size.is_none() { slots } else { 0 })?;
-                if space.fixed_size.is_none() {
-                    lengths.resize(slots, 0);
-                }
+                let variable = space.fixed_size.is_none();
+                let shared_lengths = if variable && slots > 1 { slots } else { 0 };
+                let mut lengths = reserved(shared_lengths)?;
+                lengths.resize(shared_lengths, 0);
                 #[cfg(test)]
                 reservation_checkpoint()?;
                 // SAFETY: layout is nonempty and validated.
@@ -418,7 +517,9 @@ impl OldHeap {
                     stride,
                     reciprocal: slot_reciprocal(stride, bytes),
                     flags,
+                    variable,
                     lengths,
+                    single_length: 0,
                     free: END,
                     bump: 0,
                     free_count: slots,
@@ -501,8 +602,8 @@ impl OldHeap {
             }
         }
         page.flags[slot] = LIVE | if major { MARK } else { 0 };
-        if fixed_stride.is_none() && !page.lengths.is_empty() {
-            page.lengths[slot] = bytes;
+        if fixed_stride.is_none() && page.variable {
+            page.set_bytes(slot, bytes);
         }
         self.used += nursery_extent;
         self.count += 1;
@@ -856,8 +957,8 @@ impl OldHeap {
                     self.locate(target).expect("reserved compaction target");
                 let page = &mut self.pages[target_page];
                 page.flags[target_slot] = LIVE;
-                if !page.lengths.is_empty() {
-                    page.lengths[target_slot] = bytes;
+                if page.variable {
+                    page.set_bytes(target_slot, bytes);
                 }
             }
         }
@@ -942,7 +1043,7 @@ impl OldHeap {
             + self
                 .pages
                 .iter()
-                .map(|p| p.flags.capacity() + p.lengths.capacity() * size_of::<usize>())
+                .map(|p| p.flags.capacity() + p.lengths.capacity() * size_of::<u16>())
                 .sum::<usize>()
     }
 
@@ -986,5 +1087,66 @@ mod tests {
                 assert!(stride >= extent && stride - extent <= extent / 4);
             }
         }
+    }
+
+    #[test]
+    fn lengths_take_two_bytes_per_shared_slot_and_none_in_single_slot_slabs() {
+        unsafe fn trace(_: Pointer, _: usize, _: &mut Tracer<'_>) {}
+        for (fixed, bytes, slots) in [
+            (true, 16, 4096),
+            (true, 65_536, 1),
+            (false, 16, 4096),
+            (false, 32_760, 2),
+            (false, 32_768, 2),
+            (false, 32_776, 1),
+            (false, 65_535, 1),
+            (false, 65_536, 1),
+            (false, (1 << 20) + 13, 1),
+        ] {
+            let descriptors = [Descriptor {
+                name: "lengths",
+                fixed_size: fixed.then_some(bytes),
+                alignment: align_of::<usize>(),
+                trace,
+                drop: None,
+            }];
+            let spaces = [Space::new(&descriptors[0]).unwrap()];
+            let mut heap = OldHeap::new(1, SLAB_LIMIT).unwrap();
+            let mut demands = heap.demands().unwrap();
+            demands[OldHeap::bin(0, &spaces[0], bytes).unwrap().0] = 1;
+            heap.reserve(&demands, &spaces, SLAB_LIMIT).unwrap();
+            assert_eq!(heap.pages.len(), 1);
+            assert_eq!(heap.pages[0].flags.len(), slots);
+            assert_eq!(heap.pages[0].variable, !fixed);
+            let slot_metadata = heap.metadata_capacity()
+                - heap.pages.capacity() * size_of::<Page>()
+                - heap.lookup.capacity() * size_of::<usize>()
+                - heap.bins.capacity() * size_of::<Bin>();
+            let per_slot = if fixed || slots == 1 { 1 } else { 3 };
+            assert_eq!(slot_metadata, slots * per_slot, "{bytes} bytes");
+
+            let (owner, _) = heap.allocate(0, &spaces[0], bytes, false);
+            // SAFETY: both addresses are within or one past the slot.
+            let (last, end) = unsafe { (owner.add(bytes - 1), owner.add(bytes)) };
+            assert_eq!(
+                heap.object(last, &descriptors),
+                Some((0, 0, owner, bytes)),
+                "{bytes} bytes"
+            );
+            assert_eq!(heap.object(end, &descriptors), None, "{bytes} bytes");
+        }
+    }
+
+    #[test]
+    fn shared_slab_lengths_are_exact_up_to_sixteen_bits() {
+        for bytes in [0, 1, SLAB_LIMIT / 2, 65_535] {
+            assert_eq!(usize::from(shared_slab_length(bytes)), bytes);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "an object sharing its slab")]
+    fn a_shared_slab_length_is_never_truncated() {
+        shared_slab_length(65_536);
     }
 }

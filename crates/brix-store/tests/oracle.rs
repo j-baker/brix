@@ -10,7 +10,8 @@ use std::sync::Arc;
 use brix_store::{
     nar, AccessorRegistry, BStr, CanonPath, ContentAddress, ContentAddressMethod, Derivation,
     DerivationOutput, FileIngestionMethod, FixedOutputInfo, FsAccessor, Hash, HashAlgo, HashFormat,
-    PathIngestion, SourcePath, StoreDir, StorePath, StoreReferences, VirtualStore, Xp, XpSettings,
+    OutputNames, PathIngestion, SourcePath, StoreDir, StorePath, StoreReferences, VirtualStore, Xp,
+    XpSettings,
 };
 use brix_testutil::{
     join_bytes, nix_src, nixpkgs, os, scratch_store, symlink_bytes, write_bytes, Oracle,
@@ -295,8 +296,7 @@ fn ad_hoc_derivation_paths_match_nix_eval() {
     b.env.insert("out".into(), "".into());
     b.env.insert("outputs".into(), "out lib".into());
     b.env.insert("system".into(), "aarch64-linux".into());
-    b.input_drvs
-        .insert(a_drv, BTreeSet::from([bstr::BString::from("out")]));
+    b.input_drvs.insert(a_drv, OutputNames::from_iter(["out"]));
     b.outputs.insert("out".into(), DerivationOutput::Deferred);
     b.outputs.insert("lib".into(), DerivationOutput::Deferred);
     store.fill_in_output_paths(&mut b).unwrap();
@@ -503,7 +503,7 @@ fn paths_under_a_non_default_store_dir_match_nix() {
     uses.env.insert("b".into(), shown(&fixed_out).into());
     for d in [&plain_drv, &fixed_drv] {
         uses.input_drvs
-            .insert(d.clone(), BTreeSet::from([bstr::BString::from("out")]));
+            .insert(d.clone(), OutputNames::from_iter(["out"]));
     }
     let (uses_drv, uses_out) = add(&mut store, uses);
     let ours = serde_json::json!([

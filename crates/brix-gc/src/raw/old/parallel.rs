@@ -126,8 +126,7 @@ struct ParallelPage {
     stride: usize,
     reciprocal: u64,
     flags: *mut u8,
-    lengths: *mut usize,
-    variable: bool,
+    lengths: RawLengths,
     slots: usize,
     next_dirty: usize,
     allocation: UnsafeCell<Allocation>,
@@ -146,7 +145,7 @@ impl ParallelPage {
         descriptors[self.kind].fixed_size.unwrap_or_else(|| {
             // SAFETY: published live slots have initialized lengths. Publication
             // of newly promoted pointers synchronizes after this length is set.
-            unsafe { self.lengths.add(slot).read() }
+            unsafe { self.lengths.read(slot) }
         })
     }
 }
@@ -175,8 +174,7 @@ impl<'a> ParallelOld<'a> {
                 stride: page.stride,
                 reciprocal: page.reciprocal,
                 flags: page.flags.as_mut_ptr(),
-                lengths: page.lengths.as_mut_ptr(),
-                variable: !page.lengths.is_empty(),
+                lengths: RawLengths::new(page),
                 slots: page.flags.len(),
                 next_dirty: page.next_dirty,
                 allocation: UnsafeCell::new(Allocation {
@@ -296,11 +294,9 @@ impl<'a> ParallelOld<'a> {
         }
         let page = &self.pages[local.page];
         let slot = local.take(page);
-        if page.variable {
-            // SAFETY: the slot belongs exclusively to this worker. No live
-            // pointer to it is published until after copying the payload.
-            unsafe { page.lengths.add(slot).write(bytes) };
-        }
+        // SAFETY: the slot belongs exclusively to this worker. No live
+        // pointer to it is published until after copying the payload.
+        unsafe { page.lengths.write(slot, bytes) };
         page.flag(slot)
             .store(LIVE | if major { MARK } else { 0 }, Ordering::Relaxed);
         (page.pointer(slot), (local.page << self.slot_bits) | slot)

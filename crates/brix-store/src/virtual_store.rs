@@ -505,7 +505,7 @@ mod tests {
     use super::*;
     use crate::accessor::MemoryAccessor;
     use crate::derivation::DerivationOutput;
-    use bstr::BString;
+    use crate::output_names::OutputNames;
     use std::sync::Arc;
 
     #[test]
@@ -594,7 +594,7 @@ mod tests {
         ));
         let mut b = mk("b");
         b.input_drvs
-            .insert(a_path.clone(), BTreeSet::from([BString::from("out")]));
+            .insert(a_path.clone(), OutputNames::from_iter(["out"]));
         store.fill_in_output_paths(&mut b).unwrap();
         let DerivationOutput::InputAddressed(b_out) = &b.outputs[b"out".as_slice()] else {
             panic!("b should be input-addressed")
@@ -623,7 +623,7 @@ mod tests {
         let mut b_again = mk("b");
         b_again
             .input_drvs
-            .insert(a_path.clone(), BTreeSet::from([BString::from("out")]));
+            .insert(a_path.clone(), OutputNames::from_iter(["out"]));
         for d in [a.clone(), b_again, fixed("https://a"), fixed("https://b")] {
             let mut general = d.clone();
             store.fill_in_output_paths(&mut general).unwrap();
@@ -651,11 +651,11 @@ mod tests {
         d.env.insert("__json".into(), "{\"k\":[1,\"\\n\"]}".into());
         d.args = vec!["-c".into(), "x\ny".into()];
         d.input_drvs
-            .insert(a_path.clone(), BTreeSet::from([BString::from("out")]));
-        d.input_drvs.insert(b_path.clone(), BTreeSet::new());
+            .insert(a_path.clone(), OutputNames::from_iter(["out"]));
+        d.input_drvs.insert(b_path.clone(), OutputNames::new());
         for p in &fixed_paths {
             d.input_drvs
-                .insert(p.clone(), BTreeSet::from([BString::from("out")]));
+                .insert(p.clone(), OutputNames::from_iter(["out"]));
         }
         d.input_srcs.insert(a_path.clone());
         d.input_srcs
@@ -676,7 +676,7 @@ mod tests {
         let mut c = mk("c");
         c.input_drvs.insert(
             StorePath::new("ffffffffffffffffffffffffffffffff-nope.drv").unwrap(),
-            BTreeSet::from([BString::from("out")]),
+            OutputNames::from_iter(["out"]),
         );
         assert!(store.fill_in_output_paths(&mut c).is_err());
     }
@@ -719,7 +719,7 @@ mod tests {
             d.outputs.insert("out".into(), DerivationOutput::Deferred);
             for input in inputs {
                 d.input_drvs
-                    .insert((*input).clone(), BTreeSet::from([BString::from("out")]));
+                    .insert((*input).clone(), OutputNames::from_iter(["out"]));
             }
             d
         };

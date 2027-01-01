@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use brix_eval::Evaluator;
-use brix_store::{Derivation, DerivationOutput, StorePath};
+use brix_store::{Derivation, DerivationOutput, OutputNames, StorePath};
 use serde_json::{Map, Value};
 
 /// `expectedJsonVersionDerivation`.
@@ -101,7 +101,7 @@ pub(crate) fn derivation_from_json<'a>(
                     .array(json.key(node, "outputs")?)?
                     .iter()
                     .map(|o| json.string(o).map(bstr::BString::from))
-                    .collect::<brix_eval::Result<BTreeSet<_>>>()?;
+                    .collect::<brix_eval::Result<OutputNames>>()?;
                 if let Some((output, _)) = json
                     .object(json.key(node, "dynamicOutputs")?)?
                     .iter()

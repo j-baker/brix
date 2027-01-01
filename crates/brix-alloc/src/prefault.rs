@@ -25,8 +25,9 @@
 //! underneath. Other targets than Linux have no `MADV_POPULATE_WRITE`, and
 //! only [`Policy::Off`] is available there.
 //!
-//! Measured on the nixpkgs workloads (release, in process, best of 3,
-//! glibc malloc without pre-faulting as the baseline): `firefox.drvPath`
+//! Measured on the nixpkgs workloads when all runtime data was in the arena
+//! and the window was 256 MiB (release, in process, best of 3, glibc malloc
+//! without pre-faulting as the baseline): `firefox.drvPath`
 //! 789 → 680 ms and 118k → 15k page faults, a NixOS `toplevel` 2170 →
 //! 1905 ms and 325k → 87k faults, `hello.drvPath` 156 → 144 ms.
 //! Populating synchronously ([`Policy::Sync`]) recovers only a third of
@@ -45,7 +46,11 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 pub const THRESHOLD: usize = 1 << 20;
 
 /// At most this much of one allocation is populated, from its top down.
-pub const WINDOW: usize = 256 << 20;
+/// The collector's nursery chunks (2 MiB) are populated whole. What the
+/// window bounds is the doubling chunks of the permanent code arena, whose
+/// last one is on average half unused: at 256 MiB a NixOS test held 99 MiB
+/// more resident memory than at 32 MiB, in the same wall time.
+pub const WINDOW: usize = 32 << 20;
 
 /// Pages are populated in slices of this size so that the top of a chunk
 /// is usable before the rest has been zeroed. A multiple of every page

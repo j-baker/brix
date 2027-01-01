@@ -41,11 +41,15 @@ callbacks can reenter their worker's evaluator, but cannot spawn a nested batch
 through `GcCallContext`. A worker blocked on a thunk does not execute another
 job on its stack.
 
-A parallel cell is 24 bytes, including a four-byte atomic publication word.
-Its states are suspended, running with a worker owner, and ready. Claiming a
+A parallel cell is also 16 bytes. Its first word is atomic and holds both the
+value's tag and the publication state, in the bytes a serial cell leaves
+unused; a four-byte code node and the eight-byte payload follow.
+The states are suspended, running with a worker owner, and ready. Claiming a
 thunk uses an acquire CAS; its owner publishes an initialized immutable payload
-with release ordering. Readers acquire the ready state before accessing the
-payload. Failed evaluation is memoized too, but consumers receive separate
+with release ordering, changing the tag and the state together. Readers
+acquire the ready state before accessing the payload. A running cell reads as
+a blackhole but keeps its suspension in place, which the collector still
+traces. Failed evaluation is memoized too, but consumers receive separate
 error snapshots before adding propagation traces. Cancellation and panic restore
 the original suspension and wake waiters instead of memoizing an interruption.
 
@@ -74,7 +78,9 @@ view or unrooted pointer crosses a parking boundary. Once everyone is stopped,
 the collector transfers nursery chunks without moving their payloads, replays
 remembered writes, and traces every worker's temporary roots and the common
 persistent roots. The existing collector then promotes/compacts and repairs
-roots and weak identities. The nursery chunks it emptied go to a pool every
+roots, weak identities and the weak table of large string blocks
+(`managed_heap/shared_bytes.rs`), which all workers share behind a mutex held
+only for a lookup or an insertion. The nursery chunks it emptied go to a pool every
 worker's nursery refills from, so they are not returned to the allocator
 and faulted in again. All workers reload pointers after resuming.
 

@@ -12,14 +12,29 @@ use crate::parallel::{
 };
 use std::cell::{Cell as LocalCell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Keeps a value on cache lines of its own (processors fetch them in pairs).
+#[repr(align(128))]
+struct OwnLine<T>(T);
+
 struct Budget {
-    allocated: AtomicUsize,
+    /// Every worker keeps adding to this. The other fields hardly ever change
+    /// and are read all the time, so they must not share its cache line.
+    allocated: OwnLine<AtomicUsize>,
     threshold: AtomicUsize,
     stress: bool,
+    /// Whether a collection may have promoted anything. Until then no store
+    /// can create an old-to-young edge, so mutators log none. Only the
+    /// coordinator's heap owns old objects: a worker cannot tell from its own.
+    old_exists: AtomicBool,
 }
+
+/// Owners a worker's barrier log keeps room for across collections (1 MiB).
+/// The start-up nursery is much larger than the steady one, so its log would
+/// otherwise stay allocated, mostly unused, for the rest of the run.
+const RETAINED_BARRIERS: usize = 1 << 17;
 
 pub(crate) struct LocalRaw {
     heap: RawHeap,
@@ -48,8 +63,14 @@ impl LocalRaw {
     // owners here (from `publish` and the shared `env_set`/`env_set_up`); the
     // rendezvous in `Shared::collect` replays them into the coordinator's
     // RawHeap before any tracing. No other code records or replays edges.
+    // Before the first promotion every owner is young, and a collection traces
+    // all reachable young objects, so there is nothing to record. The flag is
+    // set at a rendezvous, which every worker leaves through the world's
+    // mutex, and no caller reaches a safepoint between barrier and store.
     pub fn write_barrier(&mut self, owner: NonNull<u8>) {
-        self.dirty.push(owner);
+        if self.budget.old_exists.load(Ordering::Relaxed) {
+            self.dirty.push(owner);
+        }
     }
     /// Called when a nursery space needs another chunk. The common budget
     /// counts the bytes workers have allocated, as the serial collector's
@@ -64,10 +85,11 @@ impl LocalRaw {
             .checked_sub(previous)
             .expect("nursery accounting resets at GC");
         let total = if extra == 0 {
-            self.budget.allocated.load(Ordering::Relaxed)
+            self.budget.allocated.0.load(Ordering::Relaxed)
         } else {
             self.budget
                 .allocated
+                .0
                 .fetch_add(extra, Ordering::Relaxed)
                 .saturating_add(extra)
         };
@@ -99,6 +121,10 @@ pub(super) struct Shared<'h> {
     locals: Mutex<Vec<Option<Arc<Storage<'h>>>>>,
     pub roots: raw_roots::shared::Registry<'h>,
     budget: Arc<Budget>,
+    /// Large byte blocks by content, whichever worker built them. Locked only
+    /// for a lookup or an insertion, never across a safepoint, so the collector
+    /// never waits for a stopped worker to release it.
+    pub(super) shared_bytes: Mutex<SharedBytes>,
     config: Config,
     collections: AtomicUsize,
     /// Every worker's nursery takes its chunks from this pool, which the
@@ -125,10 +151,12 @@ pub(super) unsafe fn new<'h>(config: Config, workers: usize) -> Result<Heap<'h>>
         locals: Mutex::new((0..workers).map(|_| None).collect()),
         roots: unsafe { raw_roots::shared::Registry::new(&ROOT_DESCRIPTORS) },
         budget: Arc::new(Budget {
-            allocated: AtomicUsize::new(0),
+            allocated: OwnLine(AtomicUsize::new(0)),
             threshold: AtomicUsize::new(config.threshold_bytes),
             stress: config.stress,
+            old_exists: AtomicBool::new(false),
         }),
+        shared_bytes: Mutex::default(),
         config,
         collections: AtomicUsize::new(0),
         spare: brix_gc::raw::SpareChunkPool::new(&config),
@@ -295,12 +323,14 @@ impl<'h> Heap<'h> {
         );
     }
     pub fn store_blackhole(&mut self, cell: CellRoot<'_, 'h>) {
-        // The owner keeps the suspension rooted; readers see the Running tag.
-        // barrier-audit: Blackhole is edgeless, so no barrier is required.
-        let pointer = cell.raw.read();
-        let value = unsafe { pointer.as_ref() };
-        assert_eq!(value.publication.state(), State::Running(self.worker()));
-        unsafe { value.value.get().write(RawValue::Blackhole) };
+        // Claiming the cell already blackholed it: readers see the Running
+        // state and never the suspension. Overwriting that would gain nothing
+        // (the owner keeps the suspension rooted to restore it), and the tag
+        // shares a word with the state, which waiters change meanwhile.
+        // barrier-audit: nothing is stored, so no barrier is required.
+        // SAFETY: the root names a live cell, and nothing here can collect.
+        let state = unsafe { cell.raw.read().as_ref().publication.state() };
+        assert_eq!(state, State::Running(self.worker()));
     }
     // barrier-audit: the only mutator-side overwrite of a published cell in
     // the parallel build (store/store_thunk/app_cell route here). The edge
@@ -323,12 +353,8 @@ impl<'h> Heap<'h> {
         match current.publication.state() {
             State::Running(owner) => {
                 assert_eq!(owner, self.worker());
-                unsafe { current.value.get().write(value) };
-                let awaited = if matches!(value, RawValue::Thunk { .. } | RawValue::App(_)) {
-                    current.publication.abandon(owner)
-                } else {
-                    current.publication.finish(owner)
-                };
+                // SAFETY: this worker is the owner, and the barrier is above.
+                let awaited = unsafe { current.publish_owned(owner, value) };
                 if awaited {
                     self.shared.waits.notify(owner);
                 }
@@ -365,7 +391,7 @@ impl Shared<'_> {
                 worker.raw.observed.set(occupied);
                 allocated = allocated.saturating_add(occupied);
             }
-            self.budget.allocated.store(allocated, Ordering::Relaxed);
+            self.budget.allocated.0.store(allocated, Ordering::Relaxed);
             return Err(error);
         }
         // barrier-audit: not mutation sites — these replay every deferred
@@ -374,11 +400,16 @@ impl Shared<'_> {
         for pointer in first.raw.dirty.drain(..) {
             first.raw.heap.write_barrier(pointer);
         }
+        first.raw.dirty.shrink_to(RETAINED_BARRIERS);
         for worker in others.iter_mut() {
             for pointer in worker.raw.dirty.drain(..) {
                 first.raw.heap.write_barrier(pointer);
             }
+            worker.raw.dirty.shrink_to(RETAINED_BARRIERS);
         }
+        // From here on survivors may be promoted. Conservative if this
+        // collection fails: the next interval then logs without need.
+        self.budget.old_exists.store(true, Ordering::Relaxed);
         // Prepare weak-identity replacement sets before any pointer mutation.
         let collects_old = major || first.raw.heap.minor_collects_old();
         let mut replacements = Vec::new();
@@ -395,6 +426,8 @@ impl Shared<'_> {
                 .collect();
             replacements.push((worker.weak_seen.prepare(collects_old), visits));
         }
+        let mut shared_bytes = self.shared_bytes.lock().unwrap_or_else(|p| p.into_inner());
+        let mut blocks = shared_bytes.prepare(collects_old);
         // Split the collector and root metadata into disjoint field borrows.
         // The callbacks must never borrow the enclosing Local containing the
         // RawHeap that collect mutably borrows.
@@ -410,6 +443,7 @@ impl Shared<'_> {
                 }
             };
             let update = |relocation: &brix_gc::raw::Relocation<'_>| {
+                shared_bytes.relocate(&mut blocks, relocation);
                 for ((_, previous), (seen, visits)) in inputs.iter().zip(&mut replacements) {
                     previous.relocate(seen, relocation);
                     for (set, updated) in visits {
@@ -430,6 +464,7 @@ impl Shared<'_> {
         let stats = raw.stats().clone();
         if result.is_ok() {
             self.collections.fetch_add(1, Ordering::Relaxed);
+            shared_bytes.commit(blocks);
             for (worker, (seen, visits)) in workers.iter_mut().zip(replacements) {
                 worker.weak_seen.commit(seen);
                 for (set, updated) in visits {
@@ -450,7 +485,7 @@ impl Shared<'_> {
             worker.raw.stats = stats.clone();
             allocated = allocated.saturating_add(occupied);
         }
-        self.budget.allocated.store(allocated, Ordering::Relaxed);
+        self.budget.allocated.0.store(allocated, Ordering::Relaxed);
         result
     }
 }

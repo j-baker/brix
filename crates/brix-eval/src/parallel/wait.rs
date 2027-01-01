@@ -344,7 +344,7 @@ mod tests {
         let registry = WaitRegistry::new(2);
         let barrier = Barrier::new(2);
         // Reuse the OS threads to exercise both sides of the registration race.
-        let cell = Publication::suspended();
+        let cell = Publication::suspended(0);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 for _ in 0..2000 {
@@ -359,7 +359,7 @@ mod tests {
             for _ in 0..2000 {
                 assert_eq!(cell.claim(a), Claim::Acquired);
                 barrier.wait();
-                if cell.abandon(a) {
+                if cell.abandon(a, 0) {
                     registry.notify(a);
                 }
                 barrier.wait();

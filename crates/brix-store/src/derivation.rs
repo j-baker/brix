@@ -26,6 +26,7 @@ use crate::content_address::{
 };
 use crate::experimental::{MissingExperimentalFeature, Xp, XpSettings};
 use crate::hash::{base16, Hash, HashAlgo, HashError, HashFormat, Hasher};
+use crate::output_names::OutputNames;
 use crate::store_path::{output_path_name, StoreDir, StorePath, StorePathError};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -184,7 +185,7 @@ pub struct Derivation {
     /// Input store paths that are not derivations.
     pub input_srcs: BTreeSet<StorePath>,
     /// Input derivations and which of their outputs (bytes) are used.
-    pub input_drvs: BTreeMap<StorePath, BTreeSet<BString>>,
+    pub input_drvs: BTreeMap<StorePath, OutputNames>,
     /// The platform, builder, arguments and environment are bytes, as
     /// every Nix string is: an attribute of `derivation` need not be
     /// UTF-8, and its bytes are what the `.drv` file and its hash hold.
@@ -206,8 +207,8 @@ const SUBSTITUTE_BUILDER: &str = "builtin:substitute";
 
 impl Derivation {
     /// `outputNames`.
-    pub fn output_names(&self) -> BTreeSet<BString> {
-        self.outputs.keys().cloned().collect()
+    pub fn output_names(&self) -> OutputNames {
+        self.outputs.keys().map(|name| name.as_slice()).collect()
     }
 
     /// `outputsAndOptPaths`, paths only.
@@ -1248,11 +1249,11 @@ impl<'a> AtermParser<'a> {
 
     /// `parseStrings(str, false)`: a list of output names, bytes, into a
     /// set.
-    fn output_names(&mut self) -> Result<BTreeSet<BString>, DerivationError> {
+    fn output_names(&mut self) -> Result<OutputNames, DerivationError> {
         self.expect("[")?;
-        let mut res = BTreeSet::new();
+        let mut res = OutputNames::new();
         while !self.end_of_list() {
-            res.insert(BString::from(self.string_bytes()?));
+            res.insert(self.string_bytes()?);
         }
         Ok(res)
     }
@@ -2106,7 +2107,7 @@ mod tests {
         let mut dep_drv = Derivation::parse(&store, dep, "dep", ca).unwrap();
         assert_eq!(
             dep_drv.input_drvs[&drv_path],
-            BTreeSet::from([BString::from(&b"\xff"[..])])
+            OutputNames::from_iter([b"\xff"])
         );
         assert_eq!(dep_drv.to_aterm(&store).unwrap(), dep);
         assert_eq!(

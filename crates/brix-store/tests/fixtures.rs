@@ -9,8 +9,8 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use brix_store::{
-    downstream_placeholder, Derivation, DerivationOutput, DrvHashModulo, StoreDir, StorePath,
-    VirtualStore, Xp, XpSettings,
+    downstream_placeholder, Derivation, DerivationOutput, DrvHashModulo, OutputNames, StoreDir,
+    StorePath, VirtualStore, Xp, XpSettings,
 };
 use bstr::BString;
 
@@ -199,7 +199,7 @@ fn fixtures_agree_with_nix_derivation_show() {
                     .iter()
                     .map(|s| BString::from(s.as_str().unwrap()))
                     .collect();
-                assert_eq!(drv.input_drvs[&StorePath::new(d).unwrap()], expected);
+                assert_eq!(*drv.input_drvs[&StorePath::new(d).unwrap()], expected);
             }
         }
     }
@@ -370,14 +370,12 @@ fn derivation_depending_on_ca_outputs_is_deferred() {
         store.store_dir().display(&plain_out).into(),
     );
     drv.env.insert("system".into(), "x86_64-linux".into());
-    drv.input_drvs.insert(
-        ca,
-        BTreeSet::from([BString::from("dev"), BString::from("out")]),
-    );
     drv.input_drvs
-        .insert(ca_flat, BTreeSet::from([BString::from("out")]));
+        .insert(ca, OutputNames::from_iter(["dev", "out"]));
     drv.input_drvs
-        .insert(plain, BTreeSet::from([BString::from("out")]));
+        .insert(ca_flat, OutputNames::from_iter(["out"]));
+    drv.input_drvs
+        .insert(plain, OutputNames::from_iter(["out"]));
     drv.outputs.insert("out".into(), DerivationOutput::Deferred);
     let unfilled = drv.clone();
     store.fill_in_output_paths(&mut drv).unwrap();

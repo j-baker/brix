@@ -461,3 +461,63 @@ fn stream_stops_admission_and_survives_panicking_callbacks() {
         }
     }
 }
+
+/// Mutators log no write barriers until something has been promoted. Workers
+/// that attach after that must log: here each stores a freshly allocated list
+/// into a cell of the old generation, and minor collections, which trace only
+/// logged old owners, follow.
+#[test]
+fn late_workers_record_young_values_stored_into_old_cells() {
+    let arena = Arena::new();
+    let host = NullHost;
+    let evaluator = Evaluator::new(
+        &arena,
+        Config {
+            eval_cores: 2,
+            ..Config::default()
+        },
+        &host,
+    );
+    let mut ev = GcEvaluator::new(
+        evaluator,
+        GcConfig {
+            // The first threshold also sets the major budget, which this
+            // test must not reach: a major would trace the cells anyway.
+            threshold_bytes: 4 << 20,
+            steady_threshold_bytes: Some(4096),
+            chunk_bytes: 4096,
+            ..GcConfig::default()
+        },
+    )
+    .unwrap();
+    let values = elements(
+        &mut ev,
+        b"let f = n: builtins.genList (x: [ (x + n) ]) 40; in [ (f 1) (f 2) ]",
+    );
+    // Promotes the two suspended cells.
+    ev.collect().unwrap();
+    let (minors, majors) = {
+        let stats = ev.gc_stats();
+        (stats.minor_collections, stats.major_collections)
+    };
+    let barrier = Barrier::new(2);
+    for result in ev.evaluate_many(2, |cx, index| {
+        barrier.wait();
+        cx.force(&values[index])?;
+        for _ in 0..400 {
+            cx.string(&[b'x'; 512])?;
+        }
+        Ok(())
+    }) {
+        result.unwrap();
+    }
+    assert!(ev.gc_stats().minor_collections > minors);
+    assert_eq!(ev.gc_stats().major_collections, majors);
+    for (value, n) in values.iter().zip(1..) {
+        let expected: Vec<String> = (0..40).map(|x| format!("[{}]", x + n)).collect();
+        assert_eq!(
+            ev.to_json(value).unwrap(),
+            format!("[{}]", expected.join(",")).into_bytes()
+        );
+    }
+}

@@ -37,8 +37,8 @@ growth between major cycles. Explicit collection
 always runs a compacting major cycle. These triggers are not hard caps.
 
 The implementation includes exact descriptors for all runtime object layouts,
-interior string slices, scoped and persistent roots, weak identity sets that
-follow relocation, and exact-once error destruction. Expression and builtin
+interior string slices, scoped and persistent roots, weak identity sets and a
+weak table of large string blocks that follow relocation, and exact-once error destruction. Expression and builtin
 regressions collect before each allocation boundary, including the preflight
 of a bounded constructor batch. Compiler/symbol/host
 metadata remains permanent and is outside the collectible heap budget.

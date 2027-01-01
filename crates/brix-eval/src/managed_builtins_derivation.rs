@@ -248,10 +248,7 @@ fn add_context_inputs(
             ContextElem::DrvDeep(d) => add_drv_closure(ev, drv, d)?,
             ContextElem::Built { drv: d, output } => {
                 let d = ev.store_path_of(d)?;
-                drv.input_drvs
-                    .entry(d)
-                    .or_default()
-                    .insert(BString::from(output));
+                drv.input_drvs.entry(d).or_default().insert(output);
             }
             ContextElem::Opaque(p) => {
                 drv.input_srcs.insert(ev.store_path_of(p)?);

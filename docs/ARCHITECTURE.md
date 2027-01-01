@@ -140,7 +140,11 @@ content addresses, `Derivation` with its ATerm serialisation
 arguments and environment they carry; the store paths in a `.drv` file
 are parsed from bytes too, with `parseStorePath`'s errors quoting them as
 they are, though a valid one is ASCII and kept as text),
-`hashDerivationModulo`, NAR serialisation, Nix's URL
+`hashDerivationModulo`, `OutputNames` (the outputs used of each input
+derivation: a `BTreeSet` behind an `Arc`, copied on write, of which the
+usual `{out}`, `{dev}`, `{bin}`, `{lib}` and the empty set exist once in
+the process, since an evaluation holds one per input of every
+derivation), NAR serialisation, Nix's URL
 grammar (`url`: `parseURL`, `ParsedURL`, `decodeQuery`, percent
 encoding), which store references, flake references and fetchers share,
 `DerivedPath` (`drv^out` on the command line, `drv!out` on the wire,
@@ -209,6 +213,8 @@ Two stages:
    single-threaded generational collection. Nursery survivors are promoted;
    major collections mark and compact the old generation in place. Scoped root slots and owning cursor
    handles are updated when objects move; borrowed views exclude collection.
+   Equal strings of at least 2 KiB share one byte block, found by content
+   through a weak table.
    Code, compiled closures, symbols and host caches remain permanent metadata.
    `Config::gc` defaults to a 4 GiB nursery threshold, with a separate
    old-generation budget based on retained size; this is not a total-memory limit. The legacy

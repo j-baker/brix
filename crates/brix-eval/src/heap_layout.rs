@@ -9,12 +9,21 @@
 #![allow(dead_code)] // The managed evaluator interface is integrated separately.
 
 use std::alloc::{Layout, LayoutError};
+#[cfg(brix_parallel)]
+use std::cell::UnsafeCell;
+#[cfg(brix_parallel)]
+use std::mem::MaybeUninit;
 use std::mem::{align_of, size_of};
-use std::ptr::{addr_of_mut, NonNull};
+use std::ptr::{addr_of_mut, from_mut, NonNull};
 
 use brix_gc::raw::{Descriptor, Tracer};
 use brix_store::AccessorId;
 
+#[cfg(brix_parallel)]
+use crate::parallel::{
+    publication::{Publication, State},
+    WorkerId,
+};
 use crate::symbol::Symbol;
 use crate::value::{GlobalNode, SrcPos};
 
@@ -53,6 +62,11 @@ impl<T> RawSlice<T> {
     }
 }
 
+/// The parallel build needs a defined layout, because its [`RawCell`] stores a
+/// value as separate words: the tag is byte 0, a boolean is byte 1, a node is
+/// bytes 4 to 8, and every other payload is the word at 8. `node` is declared
+/// before `env` to take that place; the other order would need 24 bytes.
+#[cfg_attr(brix_parallel, repr(u8))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RawValue {
     Int(i64),
@@ -64,15 +78,15 @@ pub(crate) enum RawValue {
     Attrs(NonNull<RawBindings>),
     List(NonNull<RawList>),
     Lambda {
-        env: NonNull<RawEnv>,
         node: GlobalNode,
+        env: NonNull<RawEnv>,
     },
     /// Permanent, evaluator-owned primop metadata. Never traced.
     PrimOp(usize),
     PrimOpApp(NonNull<RawApp>),
     Thunk {
-        env: NonNull<RawEnv>,
         node: GlobalNode,
+        env: NonNull<RawEnv>,
     },
     App(NonNull<RawApp>),
     Blackhole,
@@ -101,82 +115,182 @@ impl RawCell {
     }
 }
 
-/// The value remains at offset zero for value-snapshot tracing. Only the
-/// parallel build pays for the publication word (24 bytes on 64-bit targets).
+/// A [`RawValue`] split into the words a parallel cell stores. The parts a
+/// variant does not use are its padding, hence uninitialized.
+#[cfg(brix_parallel)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ValueWords {
+    head: MaybeUninit<u32>,
+    node: MaybeUninit<u32>,
+    payload: MaybeUninit<u64>,
+}
+
+#[cfg(brix_parallel)]
+impl ValueWords {
+    /// The words of `value` and its head as an integer: the tag in the low
+    /// byte and, above it, a boolean's bit. Padding never reaches the integer.
+    #[inline(always)]
+    const fn split(value: RawValue) -> (u32, Self) {
+        // SAFETY: a repr(u8) enum starts with its initialized tag byte.
+        let tag = unsafe { (&raw const value).cast::<u8>().read() };
+        let boolean = match value {
+            RawValue::Bool(boolean) => boolean as u32,
+            _ => 0,
+        };
+        // SAFETY: both types have the same size (the transmute checks it), and
+        // every byte pattern, initialized or not, is a valid ValueWords.
+        let words = unsafe { std::mem::transmute::<RawValue, ValueWords>(value) };
+        ((tag as u32) | (boolean << 8), words)
+    }
+
+    /// # Safety
+    /// `head`, `node` and `payload` must come from one call of `split`, whose
+    /// managed pointer may have been relocated since.
+    #[inline(always)]
+    unsafe fn join(head: u32, node: MaybeUninit<u32>, payload: MaybeUninit<u64>) -> RawValue {
+        let words = Self {
+            head: MaybeUninit::new(head),
+            node,
+            payload,
+        };
+        // SAFETY: the caller's words are a RawValue's own bytes, except for
+        // padding, which is now initialized.
+        unsafe { std::mem::transmute::<ValueWords, RawValue>(words) }
+    }
+}
+
+/// A value and its publication state in 16 bytes. The first word holds the
+/// value's head and, in the bits the head leaves free, the state. Mutators
+/// access it only atomically, except to initialize a cell nobody else can
+/// see: while the cell is running, waiters change it. The owner of a running
+/// cell may write the other two words, and everyone else may read them after
+/// acquiring a state that allows it.
+///
+/// The tag byte and the payload word are where a [`RawValue`] has them, so one
+/// tracer serves cells and rooted value snapshots.
 #[cfg(brix_parallel)]
 #[repr(C)]
 pub(crate) struct RawCell {
-    pub value: std::cell::UnsafeCell<RawValue>,
-    pub publication: crate::parallel::publication::Publication,
+    pub publication: Publication,
+    node: UnsafeCell<MaybeUninit<u32>>,
+    payload: UnsafeCell<MaybeUninit<u64>>,
 }
 
 #[cfg(brix_parallel)]
 impl RawCell {
+    #[inline]
     pub const fn new(value: RawValue) -> Self {
-        use crate::parallel::publication::Publication;
+        let (head, words) = ValueWords::split(value);
         Self {
-            value: std::cell::UnsafeCell::new(value),
             publication: match value {
-                RawValue::Thunk { .. } | RawValue::App(_) => Publication::suspended(),
-                _ => Publication::ready(),
+                RawValue::Thunk { .. } | RawValue::App(_) => Publication::suspended(head),
+                _ => Publication::ready(head),
             },
+            node: UnsafeCell::new(words.node),
+            payload: UnsafeCell::new(words.payload),
         }
+    }
+
+    /// # Safety
+    /// `head` must come from this cell's publication word, in a state which
+    /// keeps every other thread from writing the cell until this returns:
+    /// published, under inspection by this thread, or owned by it.
+    #[inline(always)]
+    unsafe fn value(&self, head: u32) -> RawValue {
+        // SAFETY: the caller excludes writers, and acquiring the state made
+        // the node and payload written with this head visible.
+        unsafe { ValueWords::join(head, self.node.get().read(), self.payload.get().read()) }
+    }
+
+    /// The whole value in one read. Assembling it from the cell's words would
+    /// have callers, which copy values whole, wait for several smaller stores.
+    ///
+    /// # Safety
+    /// The cell must have been observed as published.
+    #[inline(always)]
+    unsafe fn published_value(&self) -> RawValue {
+        // SAFETY: a published cell is immutable, so this does not race with
+        // the atomic word. Its bytes are those of a RawValue except for the
+        // state, which is in bytes 2 and 3: padding in every variant.
+        unsafe { std::ptr::from_ref(self).cast::<RawValue>().read() }
     }
 
     /// A running cell is observed as a blackhole without reading its changing
     /// payload. Only the force owner may read the original suspension.
     #[inline(always)]
     pub fn load(&self) -> RawValue {
-        if self.publication.is_published() {
-            return unsafe { self.value.get().read() };
+        match self.publication.published() {
+            // SAFETY: just observed as published.
+            Some(_) => unsafe { self.published_value() },
+            None => self.load_unpublished(),
         }
-        self.load_unpublished()
     }
 
     #[cold]
     #[inline(never)]
     fn load_unpublished(&self) -> RawValue {
-        use crate::parallel::publication::State;
         loop {
-            match self.publication.state() {
-                State::Ready => return unsafe { self.value.get().read() },
-                State::Running(_) => return RawValue::Blackhole,
-                State::Suspended => {
-                    if let Ok(value) = self
-                        .publication
-                        .inspect(|| unsafe { self.value.get().read() })
-                    {
-                        return value;
+            // SAFETY: an inspected suspension cannot be claimed meanwhile.
+            let inspected = self.publication.inspect(|head| unsafe { self.value(head) });
+            match inspected {
+                Ok(value) => return value,
+                Err(State::Running(_)) => return RawValue::Blackhole,
+                // Published since the caller looked.
+                Err(State::Ready) => {
+                    if self.publication.published().is_some() {
+                        // SAFETY: just observed as published.
+                        return unsafe { self.published_value() };
                     }
                 }
+                Err(State::Suspended) => unreachable!("a suspension is inspected"),
             }
         }
     }
 
+    /// Like `load`, but any unpublished cell reads as a blackhole: the caller
+    /// only distinguishes values in WHNF from everything else.
     #[inline(always)]
     pub fn load_for_whnf(&self) -> RawValue {
-        if self.publication.is_published() {
-            return unsafe { self.value.get().read() };
-        }
-        self.load_unpublished_for_whnf()
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn load_unpublished_for_whnf(&self) -> RawValue {
-        // Published between the two reads, or still suspended/running.
-        if self.publication.state() == crate::parallel::publication::State::Ready {
-            unsafe { self.value.get().read() }
-        } else {
-            RawValue::Blackhole
+        match self.publication.published() {
+            // SAFETY: just observed as published.
+            Some(_) => unsafe { self.published_value() },
+            None => RawValue::Blackhole,
         }
     }
 
+    /// The suspension which the calling worker `owner` has claimed.
     #[inline]
-    pub fn load_owned(&self, owner: crate::parallel::WorkerId) -> RawValue {
-        use crate::parallel::publication::State;
-        assert_eq!(self.publication.state(), State::Running(owner));
-        unsafe { self.value.get().read() }
+    pub fn load_owned(&self, owner: WorkerId) -> RawValue {
+        let head = self.publication.owned(owner);
+        // SAFETY: only the owner, which is the caller, writes a running cell.
+        unsafe { self.value(head) }
+    }
+
+    /// Replace the running cell's suspension with `value` and give up its
+    /// ownership: a suspension can be claimed again, and anything else is the
+    /// cell's final value. Returns whether to notify the wait registry.
+    ///
+    /// # Safety
+    /// The calling worker must be `owner`. Roots and the write barrier are the
+    /// caller's responsibility.
+    #[inline]
+    pub unsafe fn publish_owned(&self, owner: WorkerId, value: RawValue) -> bool {
+        // Checks the ownership before anything is written.
+        self.publication.owned(owner);
+        let (head, words) = ValueWords::split(value);
+        // SAFETY: nobody else reads or writes these words of a running cell.
+        // The first word is left to the release below, which publishes the new
+        // head and state together and keeps a concurrent waiter's mark.
+        unsafe {
+            self.node.get().write(words.node);
+            self.payload.get().write(words.payload);
+        }
+        if matches!(value, RawValue::Thunk { .. } | RawValue::App(_)) {
+            self.publication.abandon(owner, head)
+        } else {
+            self.publication.finish(owner, head)
+        }
     }
 }
 
@@ -302,12 +416,25 @@ pub(crate) struct RawError {
     pub error: crate::Error,
 }
 
+// `ValueWords::split` puts the tag in the low bits of a cell's first word, and
+// the collector reads it as the cell's first byte.
+#[cfg(all(brix_parallel, not(target_endian = "little")))]
+compile_error!("the parallel evaluator's cell layout needs a little-endian target");
+
 const _: () = {
     assert!(size_of::<RawValue>() == 16);
-    #[cfg(not(brix_parallel))]
     assert!(size_of::<RawCell>() == 16);
     #[cfg(brix_parallel)]
-    assert!(size_of::<RawCell>() == 24);
+    {
+        assert!(align_of::<RawCell>() == align_of::<RawValue>());
+        assert!(std::mem::offset_of!(RawCell, publication) == 0);
+        assert!(std::mem::offset_of!(RawCell, node) == std::mem::offset_of!(ValueWords, node));
+        assert!(
+            std::mem::offset_of!(RawCell, payload) == std::mem::offset_of!(ValueWords, payload)
+        );
+        // The only word that can hold a managed pointer is the payload.
+        assert!(size_of::<usize>() == size_of::<u64>());
+    }
     assert!(size_of::<RawAttr>() == 8 + size_of::<usize>());
     assert!(size_of::<RawTreeBindings>() == 8 + size_of::<usize>());
     assert!(size_of::<Option<NonNull<RawEnv>>>() == size_of::<usize>());
@@ -323,7 +450,7 @@ const _: () = {
 // Layouts traced through another kind's descriptor, destructured here with no
 // `..` so adding a field fails to compile until the shared tracer is extended.
 // trace_env walks RawEnvOne through its RawEnv prefix plus the slot array;
-// trace_cell reads the RawValue at offset zero of either RawCell variant.
+// trace_cell finds a RawValue's tag and pointer in either RawCell variant.
 const _: () = {
     #[allow(unused)]
     fn env_one(
@@ -340,8 +467,9 @@ const _: () = {
     #[allow(unused)]
     fn cell(
         RawCell {
-            value: _,
             publication: _,
+            node: _,
+            payload: _,
         }: &RawCell,
     ) {
     }
@@ -592,24 +720,37 @@ macro_rules! trace_fields {
     };
 }
 
+/// Also traces rooted `RawValue` snapshots, which have no publication state.
+/// So the first word is never interpreted beyond the tag, and never written:
+/// in a parallel cell it holds the state (a running or awaited cell stays so
+/// across a collection), and copying a whole RawValue need not preserve it.
+/// The edge of a running cell is its original suspension, which its owner
+/// keeps rooted anyway.
 unsafe fn trace_cell(object: NonNull<u8>, _: usize, tracer: &mut Tracer<'_>) {
-    // SAFETY: RawValue is Copy; matching a local enum examines only its active
-    // variant, including when an Int's bits resemble an allocated address.
+    // SAFETY: matching the place reads its tag and, in the active variant
+    // only, borrows the pointer field, which becomes a raw slot before any
+    // relocation; an Int's bits are not examined even when they resemble an
+    // allocated address. Mutators are stopped, so nothing changes the tag.
     // No wildcard arm: a new variant must choose its tracing here.
     unsafe {
-        let slot = object.cast::<RawValue>().as_ptr();
-        let mut value = slot.read();
-        match &mut value {
-            RawValue::String(p) => trace_in_place(p, tracer),
-            RawValue::Path(p) => trace_in_place(p, tracer),
-            RawValue::Attrs(p) => trace_in_place(p, tracer),
-            RawValue::List(p) => trace_in_place(p, tracer),
-            RawValue::Lambda { env, node: _ } | RawValue::Thunk { env, node: _ } => {
-                trace_in_place(env, tracer)
+        match *object.cast::<RawValue>().as_ptr() {
+            RawValue::String(ref mut p) => TraceField::trace_field(from_mut(p), tracer),
+            RawValue::Path(ref mut p) => TraceField::trace_field(from_mut(p), tracer),
+            RawValue::Attrs(ref mut p) => TraceField::trace_field(from_mut(p), tracer),
+            RawValue::List(ref mut p) => TraceField::trace_field(from_mut(p), tracer),
+            RawValue::Lambda {
+                ref mut env,
+                node: _,
             }
+            | RawValue::Thunk {
+                ref mut env,
+                node: _,
+            } => TraceField::trace_field(from_mut(env), tracer),
             // Both variants point to the exact start of an APP allocation.
-            RawValue::PrimOpApp(p) | RawValue::App(p) => trace_in_place(p, tracer),
-            RawValue::Failed(p) => trace_in_place(p, tracer),
+            RawValue::PrimOpApp(ref mut p) | RawValue::App(ref mut p) => {
+                TraceField::trace_field(from_mut(p), tracer)
+            }
+            RawValue::Failed(ref mut p) => TraceField::trace_field(from_mut(p), tracer),
             RawValue::Int(_)
             | RawValue::Float(_)
             | RawValue::Bool(_)
@@ -617,7 +758,6 @@ unsafe fn trace_cell(object: NonNull<u8>, _: usize, tracer: &mut Tracer<'_>) {
             | RawValue::PrimOp(_)
             | RawValue::Blackhole => {}
         }
-        slot.write(value);
     }
 }
 
@@ -1291,6 +1431,394 @@ mod tests {
             );
             drop(heap);
             assert_eq!(Rc::strong_count(&error), 1);
+        }
+    }
+}
+
+/// The parallel cell: its packed words, and its state across collections.
+#[cfg(all(test, brix_parallel))]
+mod parallel_tests {
+    use super::*;
+    use crate::parallel::{publication::Claim, wait::WaitRegistry};
+    use brix_gc::raw::RawHeap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A pointer that is stored and compared, never dereferenced.
+    fn fake<T>(address: usize) -> NonNull<T> {
+        NonNull::new(std::ptr::without_provenance_mut(address)).unwrap()
+    }
+
+    /// One value of every variant, with the extremes of scalar payloads.
+    fn every_variant() -> Vec<RawValue> {
+        // No wildcard arm: a new variant must be added to the list below.
+        #[allow(unused)]
+        fn exhaustive(value: RawValue) {
+            match value {
+                RawValue::Int(_)
+                | RawValue::Float(_)
+                | RawValue::Bool(_)
+                | RawValue::Null
+                | RawValue::String(_)
+                | RawValue::Path(_)
+                | RawValue::Attrs(_)
+                | RawValue::List(_)
+                | RawValue::Lambda { .. }
+                | RawValue::PrimOp(_)
+                | RawValue::PrimOpApp(_)
+                | RawValue::Thunk { .. }
+                | RawValue::App(_)
+                | RawValue::Blackhole
+                | RawValue::Failed(_) => {}
+            }
+        }
+        vec![
+            RawValue::Int(0),
+            RawValue::Int(-1),
+            RawValue::Int(i64::MIN),
+            RawValue::Float(-0.0),
+            RawValue::Float(f64::MAX),
+            RawValue::Bool(false),
+            RawValue::Bool(true),
+            RawValue::Null,
+            RawValue::String(fake(0x1000)),
+            RawValue::Path(fake(0x2000)),
+            RawValue::Attrs(fake(0x3000)),
+            RawValue::List(fake(0x4000)),
+            RawValue::Lambda {
+                env: fake(0x5000),
+                node: GlobalNode(u32::MAX),
+            },
+            RawValue::PrimOp(usize::MAX),
+            RawValue::PrimOpApp(fake(0x6000)),
+            RawValue::Thunk {
+                env: fake(0x7000),
+                node: GlobalNode(u32::MAX - 1),
+            },
+            RawValue::App(fake(0x8000)),
+            RawValue::Blackhole,
+            RawValue::Failed(fake(0x9000)),
+        ]
+    }
+
+    fn is_suspension(value: RawValue) -> bool {
+        matches!(value, RawValue::Thunk { .. } | RawValue::App(_))
+    }
+
+    /// The derived output names the variant and every field, including a
+    /// float's sign and a pointer's address.
+    fn shown(value: RawValue) -> String {
+        format!("{value:?}")
+    }
+
+    #[test]
+    fn every_value_survives_the_packed_cell() {
+        let a = WorkerId::from_index(0);
+        let b = WorkerId::from_index(1);
+        for value in every_variant() {
+            let cell = RawCell::new(value);
+            assert_eq!(shown(cell.load()), shown(value));
+            if !is_suspension(value) {
+                assert_eq!(cell.publication.state(), State::Ready);
+                assert_eq!(shown(cell.load_for_whnf()), shown(value));
+                assert_eq!(cell.publication.claim(a), Claim::Ready);
+                continue;
+            }
+            assert_eq!(cell.publication.state(), State::Suspended);
+            assert_eq!(shown(cell.load_for_whnf()), "Blackhole");
+            // Claiming and awaiting keep the suspension for its owner alone.
+            assert_eq!(cell.publication.claim(a), Claim::Acquired);
+            assert!(cell.publication.mark_awaited(a));
+            assert_eq!(cell.publication.claim(b), Claim::Running(a));
+            assert_eq!(shown(cell.load()), "Blackhole");
+            assert_eq!(shown(cell.load_for_whnf()), "Blackhole");
+            assert_eq!(shown(cell.load_owned(a)), shown(value));
+        }
+    }
+
+    #[test]
+    fn every_value_can_replace_either_suspension() {
+        let a = WorkerId::from_index(0);
+        let suspensions = every_variant().into_iter().filter(|&v| is_suspension(v));
+        for suspension in suspensions {
+            for value in every_variant() {
+                for awaited in [false, true] {
+                    let cell = RawCell::new(suspension);
+                    assert_eq!(cell.publication.claim(a), Claim::Acquired);
+                    if awaited {
+                        assert!(cell.publication.mark_awaited(a));
+                    }
+                    // SAFETY: this thread acts as worker `a`.
+                    assert_eq!(unsafe { cell.publish_owned(a, value) }, awaited);
+                    assert_eq!(shown(cell.load()), shown(value));
+                    let state = if is_suspension(value) {
+                        State::Suspended
+                    } else {
+                        State::Ready
+                    };
+                    assert_eq!(cell.publication.state(), state);
+                }
+            }
+        }
+    }
+
+    /// A cell shared by this module's threads.
+    struct SharedCell(RawCell);
+    // SAFETY: the publication protocol, which the test exercises, orders every
+    // access to the payload; the payloads are never dereferenced.
+    unsafe impl Sync for SharedCell {}
+    impl SharedCell {
+        fn get(&self) -> &RawCell {
+            &self.0
+        }
+    }
+
+    /// Workers take turns evaluating one cell, abandoning it with a different
+    /// suspension each time, while the others read it and sleep on it. A lost
+    /// awaited bit hangs the test; a torn cell fails `check`.
+    #[test]
+    fn contended_cell_is_never_torn_and_never_loses_a_waiter() {
+        const WORKERS: usize = 4;
+        const ROUNDS: usize = 20_000;
+        const LAST: i64 = -7;
+        // Each suspension's fields all derive from its round number, and the
+        // two kinds use different addresses.
+        fn suspension(round: usize) -> RawValue {
+            if round % 2 == 0 {
+                RawValue::Thunk {
+                    env: fake(0x10_0000 + 16 * round),
+                    node: GlobalNode(round as u32),
+                }
+            } else {
+                RawValue::App(fake(0x1000_0000 + 16 * round))
+            }
+        }
+        /// Whether the value is one that some worker published, whole.
+        fn whole(value: RawValue) -> bool {
+            match value {
+                RawValue::Thunk { env, node } => {
+                    node.0 % 2 == 0 && env == fake(0x10_0000 + 16 * node.0 as usize)
+                }
+                RawValue::App(app) => {
+                    (0x1000_0000..0x1000_0000 + 16 * ROUNDS).contains(&app.addr().get())
+                }
+                RawValue::Blackhole => true,
+                RawValue::Int(value) => value == LAST,
+                _ => false,
+            }
+        }
+        let cell = SharedCell(RawCell::new(suspension(0)));
+        let round = AtomicUsize::new(1);
+        let registry = WaitRegistry::new(WORKERS);
+        // Counted instead of asserted in the threads: a panicking owner would
+        // leave the others asleep.
+        let torn = AtomicUsize::new(0);
+        let check = |value: RawValue| {
+            if !whole(value) {
+                torn.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        std::thread::scope(|scope| {
+            for index in 0..WORKERS {
+                let (cell, round, registry) = (&cell, &round, &registry);
+                let (torn, check) = (&torn, &check);
+                scope.spawn(move || {
+                    let me = WorkerId::from_index(index);
+                    let cell = cell.get();
+                    loop {
+                        check(cell.load());
+                        match cell.publication.claim(me) {
+                            Claim::Acquired => {
+                                let original = cell.load_owned(me);
+                                check(original);
+                                if !is_suspension(original) {
+                                    torn.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let next = round.fetch_add(1, Ordering::Relaxed);
+                                if next % 8 == 0 {
+                                    // Let the others reach the running cell.
+                                    std::thread::yield_now();
+                                }
+                                let value = if next < ROUNDS {
+                                    suspension(next)
+                                } else {
+                                    RawValue::Int(LAST)
+                                };
+                                // SAFETY: this thread is worker `me`.
+                                if unsafe { cell.publish_owned(me, value) } {
+                                    registry.notify(me);
+                                }
+                            }
+                            Claim::Running(owner) => {
+                                let ticket = registry
+                                    .register(me, owner, || cell.publication.mark_awaited(owner))
+                                    .unwrap();
+                                if let Some(ticket) = ticket {
+                                    ticket.wait().unwrap();
+                                }
+                            }
+                            Claim::Ready => {
+                                check(cell.load_for_whnf());
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(torn.into_inner(), 0);
+        assert_eq!(round.into_inner(), ROUNDS + 1);
+        assert!(matches!(cell.get().load(), RawValue::Int(LAST)));
+    }
+
+    /// Copies `value` to a new object of the given kind.
+    unsafe fn put<T>(heap: &mut RawHeap, kind: usize, value: T) -> NonNull<T> {
+        // SAFETY: the caller passes the kind whose descriptor describes T.
+        unsafe {
+            let p = heap
+                .allocate_slow(kind, size_of::<T>())
+                .unwrap()
+                .cast::<T>();
+            p.as_ptr().write(value);
+            p
+        }
+    }
+
+    #[test]
+    fn collections_relocate_edges_and_keep_every_state() {
+        let a = WorkerId::from_index(0);
+        let b = WorkerId::from_index(1);
+        // Both the serial and the parallel collector copy and trace cells.
+        for workers in [1, 2] {
+            let mut heap = RawHeap::new(
+                brix_gc::Config {
+                    chunk_bytes: 256,
+                    workers,
+                    ..Default::default()
+                },
+                &DESCRIPTORS,
+            )
+            .unwrap();
+            // SAFETY: every object is initialized before the next heap call,
+            // with the kind of its type, and the allocations never collect.
+            // Only `cells` and `snapshot` are used after a collection, which
+            // relocates them as its roots.
+            unsafe {
+                // heap_layout's tracers only touch the object they are given.
+                heap.enable_parallel_tracing();
+                let env = |heap: &mut RawHeap, up| {
+                    let frame = heap
+                        .allocate_slow(ENV, RawEnv::layout(0).unwrap().size())
+                        .unwrap()
+                        .cast::<RawEnv>();
+                    frame.as_ptr().write(RawEnv { up, len: 0 });
+                    frame
+                };
+                let shared = env(&mut heap, None);
+                // Reachable only through the running thunk.
+                let captured = env(&mut heap, Some(shared));
+                let lambda = RawCell::new(RawValue::Lambda {
+                    env: shared,
+                    node: GlobalNode(1),
+                });
+                let lambda = put(&mut heap, CELL, lambda);
+                let application = RawApp {
+                    fun: lambda,
+                    arg: lambda,
+                };
+                let application = put(&mut heap, APP, application);
+                let thunk = |env, node| RawValue::Thunk {
+                    env,
+                    node: GlobalNode(node),
+                };
+                let mut cells = [lambda; 7];
+                for (slot, value) in cells[1..].iter_mut().zip([
+                    thunk(shared, 2),
+                    RawValue::App(application),
+                    thunk(captured, 3),
+                    RawValue::App(application),
+                    RawValue::Bool(true),
+                    RawValue::Blackhole,
+                ]) {
+                    *slot = put(&mut heap, CELL, RawCell::new(value));
+                }
+                let [_, _, _, running, awaited, _, _] = cells;
+                assert_eq!(running.as_ref().publication.claim(a), Claim::Acquired);
+                assert_eq!(awaited.as_ref().publication.claim(b), Claim::Acquired);
+                assert!(awaited.as_ref().publication.mark_awaited(b));
+                // A value root is traced by the same function as a cell.
+                let mut snapshot = thunk(shared, 4);
+
+                for major in [false, true, false, true] {
+                    let before = cells[0];
+                    let roots = |tracer: &mut Tracer<'_>| {
+                        for cell in &mut cells {
+                            let mut raw = cell.cast::<u8>();
+                            tracer.visit(&mut raw);
+                            *cell = raw.cast();
+                        }
+                        let value = NonNull::from(&mut snapshot).cast();
+                        (DESCRIPTORS[CELL].trace)(value, size_of::<RawValue>(), tracer);
+                    };
+                    if major {
+                        heap.collect(roots, |_| {}).unwrap();
+                    } else {
+                        heap.collect_minor(roots, |_| {}).unwrap();
+                        // Later collections may leave old objects in place.
+                        if heap.stats().collections == 1 {
+                            assert_ne!(cells[0], before);
+                        }
+                    }
+
+                    let [lambda, thunk, app, running, awaited, boolean, hole] =
+                        cells.map(|cell| cell.as_ref());
+                    let RawValue::Lambda {
+                        env: shared,
+                        node: GlobalNode(1),
+                    } = lambda.load()
+                    else {
+                        panic!("lambda")
+                    };
+                    assert_eq!(shared.as_ref().up, None);
+                    assert_eq!(thunk.publication.state(), State::Suspended);
+                    assert!(matches!(
+                        thunk.load(),
+                        RawValue::Thunk { env, node: GlobalNode(2) } if env == shared
+                    ));
+                    assert_eq!(app.publication.state(), State::Suspended);
+                    let RawValue::App(application) = app.load() else {
+                        panic!("application")
+                    };
+                    assert_eq!(application.as_ref().fun, cells[0]);
+                    assert_eq!(application.as_ref().arg, cells[0]);
+                    assert_eq!(running.publication.state(), State::Running(a));
+                    assert!(matches!(running.load(), RawValue::Blackhole));
+                    let RawValue::Thunk {
+                        env: captured,
+                        node: GlobalNode(3),
+                    } = running.load_owned(a)
+                    else {
+                        panic!("running thunk")
+                    };
+                    assert_eq!(captured.as_ref().up, Some(shared));
+                    assert_eq!(awaited.publication.state(), State::Running(b));
+                    assert!(matches!(
+                        awaited.load_owned(b),
+                        RawValue::App(p) if p == application
+                    ));
+                    assert!(matches!(boolean.load_for_whnf(), RawValue::Bool(true)));
+                    assert!(matches!(hole.load_for_whnf(), RawValue::Blackhole));
+                    assert!(matches!(
+                        snapshot,
+                        RawValue::Thunk { env, node: GlobalNode(4) } if env == shared
+                    ));
+                }
+                // The collections kept the one waiter's mark, and added none.
+                let [_, _, _, running, awaited, _, _] = cells.map(|cell| cell.as_ref());
+                assert!(!running.publish_owned(a, RawValue::Bool(false)));
+                assert!(awaited.publish_owned(b, RawValue::Int(5)));
+                assert!(matches!(running.load(), RawValue::Bool(false)));
+                assert!(matches!(awaited.load(), RawValue::Int(5)));
+            }
         }
     }
 }

@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::mem::{align_of, size_of};
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread::{self, ThreadId};
 
@@ -260,5 +261,208 @@ fn interiors_tiny_forwarding_and_thread_affine_drops() {
         drop(heap);
         assert_eq!(drops.get(), 513);
         assert_eq!(Rc::strong_count(&drops), 1);
+    }
+}
+
+/// Starts a variable object and repeats its length, so that the callbacks can
+/// check the length the collector recorded for it.
+#[repr(C)]
+struct Header {
+    bytes: usize,
+    next: Option<Pointer>,
+}
+struct Measured {
+    owner: Pointer,
+    last: Pointer,
+    bytes: usize,
+    fill: u8,
+}
+// Both sides of the largest object that shares a slab and of the 16-bit limit,
+// and one object too large for an ordinary slab.
+const SIZES: [usize; 6] = [32_760, 32_768, 32_776, 65_535, 65_536, (1 << 20) + 13];
+// Used by one test only. Callbacks must not unwind, so they count instead.
+static WRONG_LENGTHS: AtomicUsize = AtomicUsize::new(0);
+static MEASURED_DROPS: AtomicUsize = AtomicUsize::new(0);
+unsafe fn trace_measured(p: Pointer, bytes: usize, t: &mut Tracer<'_>) {
+    // SAFETY: every payload starts with an initialized Header, which this
+    // callback owns.
+    unsafe {
+        let header = &mut *p.cast::<Header>().as_ptr();
+        if header.bytes != bytes {
+            WRONG_LENGTHS.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(next) = &mut header.next {
+            t.visit(next);
+        }
+    }
+}
+unsafe fn drop_measured(p: Pointer, bytes: usize) {
+    // SAFETY: a dead payload still starts with its Header.
+    if unsafe { p.cast::<Header>().as_ref() }.bytes != bytes {
+        WRONG_LENGTHS.fetch_add(1, Ordering::Relaxed);
+    }
+    MEASURED_DROPS.fetch_add(1, Ordering::Relaxed);
+}
+static MEASURED: [Descriptor; 1] = [Descriptor {
+    name: "measured",
+    fixed_size: None,
+    alignment: align_of::<Header>(),
+    trace: trace_measured,
+    drop: Some(drop_measured),
+}];
+
+/// One object of each size, in a cycle of edges to each other's last byte.
+unsafe fn measured_round(heap: &mut RawHeap, round: usize) -> Vec<Measured> {
+    let mut objects = Vec::new();
+    // SAFETY: each payload is initialized before the next allocation, and no
+    // collection happens here.
+    unsafe {
+        for (i, &bytes) in SIZES.iter().enumerate() {
+            let owner = heap.allocate_slow(0, bytes).unwrap();
+            let fill = u8::try_from(round * SIZES.len() + i).unwrap();
+            owner.as_ptr().write_bytes(fill, bytes);
+            owner
+                .cast::<Header>()
+                .as_ptr()
+                .write(Header { bytes, next: None });
+            objects.push(Measured {
+                owner,
+                last: owner.add(bytes - 1),
+                bytes,
+                fill,
+            });
+        }
+        for (i, object) in objects.iter().enumerate() {
+            let next = objects[(i + 1) % objects.len()].last;
+            (*object.owner.cast::<Header>().as_ptr()).next = Some(next);
+        }
+    }
+    objects
+}
+unsafe fn visit_rounds(rounds: &mut [Vec<Measured>], t: &mut Tracer<'_>) {
+    for object in rounds.iter_mut().flatten() {
+        // The interior pointer comes first, so it is what finds the object.
+        // SAFETY: both slots point into a live object of the traced heap.
+        unsafe {
+            t.visit(&mut object.last);
+            t.visit(&mut object.owner);
+        }
+    }
+}
+fn owners(rounds: &[Vec<Measured>]) -> Vec<Pointer> {
+    rounds.iter().flatten().map(|object| object.owner).collect()
+}
+unsafe fn check_contents(object: &Measured) {
+    // SAFETY: the caller passes a live object.
+    unsafe {
+        assert_eq!(object.last, object.owner.add(object.bytes - 1));
+        assert_eq!(object.owner.cast::<Header>().as_ref().bytes, object.bytes);
+        let body = std::slice::from_raw_parts(
+            object.owner.add(size_of::<Header>()).as_ptr(),
+            object.bytes - size_of::<Header>(),
+        );
+        assert!(
+            body == vec![object.fill; body.len()],
+            "contents of an object of {} bytes",
+            object.bytes
+        );
+    }
+}
+unsafe fn check_rounds(rounds: &[Vec<Measured>]) {
+    for round in rounds {
+        for (i, object) in round.iter().enumerate() {
+            // SAFETY: the caller roots every object of these rounds.
+            unsafe {
+                check_contents(object);
+                assert_eq!(
+                    object.owner.cast::<Header>().as_ref().next,
+                    Some(round[(i + 1) % round.len()].last)
+                );
+            }
+        }
+    }
+    assert_eq!(WRONG_LENGTHS.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn lengths_around_the_shared_slab_limit_survive_every_kind_of_collection() {
+    for workers in [1, 4] {
+        MEASURED_DROPS.store(0, Ordering::Relaxed);
+        let mut heap = RawHeap::new(
+            Config {
+                workers,
+                threshold_bytes: 1 << 20,
+                ..Config::default()
+            },
+            &MEASURED,
+        )
+        .unwrap();
+        // SAFETY: callbacks touch only their payload and atomic counters. All
+        // live objects are rooted, or reached from a root with a barrier.
+        unsafe {
+            heap.enable_parallel_tracing();
+            let mut rounds: Vec<_> = (0..8).map(|i| measured_round(&mut heap, i)).collect();
+            heap.collect_minor(|t| visit_rounds(&mut rounds, t), |_| {})
+                .unwrap();
+            assert_eq!(heap.stats().last_collection_workers, workers);
+            assert_eq!(heap.stats().major_collections, 0);
+            check_rounds(&rounds);
+
+            // The old generation is over its budget and stays dense, so this
+            // is a major collection that sweeps in place.
+            rounds.remove(3);
+            let before = owners(&rounds);
+            heap.collect_minor(|t| visit_rounds(&mut rounds, t), |_| {})
+                .unwrap();
+            assert_eq!(heap.stats().major_collections, 1);
+            assert_eq!(heap.stats().compacted_bytes, 0);
+            assert_eq!(MEASURED_DROPS.load(Ordering::Relaxed), SIZES.len());
+            assert_eq!(owners(&rounds), before);
+            check_rounds(&rounds);
+
+            // Promote into the swept slots.
+            rounds.extend((8..10).map(|i| measured_round(&mut heap, i)));
+            heap.collect_minor(|t| visit_rounds(&mut rounds, t), |_| {})
+                .unwrap();
+            assert_eq!(heap.stats().major_collections, 1);
+            check_rounds(&rounds);
+
+            // Leave gaps, which compaction closes.
+            rounds = rounds.into_iter().step_by(3).collect();
+            heap.collect(|t| visit_rounds(&mut rounds, t), |_| {})
+                .unwrap();
+            assert_eq!(heap.stats().major_collections, 2);
+            assert_eq!(heap.stats().last_collection_workers, workers);
+            assert!(heap.stats().compacted_bytes > 0);
+            check_rounds(&rounds);
+
+            // The barrier is given an object's last byte, which it ignores if
+            // the recorded length is too short. Nothing else retains these.
+            let young = measured_round(&mut heap, 10);
+            for (old, young) in rounds[0].iter().zip(&young) {
+                heap.write_barrier(old.last);
+                (*old.owner.cast::<Header>().as_ptr()).next = Some(young.last);
+            }
+            heap.collect_minor(|t| visit_rounds(&mut rounds, t), |_| {})
+                .unwrap();
+            assert_eq!(heap.stats().major_collections, 2);
+            for (old, young) in rounds[0].iter().zip(&young) {
+                check_contents(old);
+                let last = old.owner.cast::<Header>().as_ref().next.unwrap();
+                assert_ne!(last, young.last, "the young object was promoted");
+                check_contents(&Measured {
+                    owner: last.sub(young.bytes - 1),
+                    last,
+                    ..*young
+                });
+            }
+            check_rounds(&rounds[1..]);
+
+            heap.collect(|_| {}, |_| {}).unwrap();
+            assert_eq!(heap.used_bytes(), 0);
+            assert_eq!(heap.capacity_bytes(), 0);
+        }
+        assert_eq!(WRONG_LENGTHS.load(Ordering::Relaxed), 0);
+        assert_eq!(MEASURED_DROPS.load(Ordering::Relaxed), 11 * SIZES.len());
     }
 }

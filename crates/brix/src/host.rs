@@ -329,6 +329,22 @@ impl NativeHost {
         }
     }
 
+    /// [`NativeHost::prefetch`] for inputs the store has said it lacks.
+    pub(crate) fn prefetch_missing(&self, inputs: impl IntoIterator<Item = Input>) {
+        for input in inputs {
+            if !self.fetch_cache.borrow().contains_key(&input.attrs) {
+                self.prefetcher.start_missing(input);
+            }
+        }
+    }
+
+    /// See [`Prefetcher::ready`].
+    pub(crate) fn ready_input(&self, wanted: &[&Input], wait: bool) -> Option<usize> {
+        let wanted: Vec<_> = wanted.iter().map(|input| &input.attrs).collect();
+        let _waiting = wait.then(|| Waiting::new(&*self.progress));
+        self.prefetcher.ready(&wanted, wait)
+    }
+
     /// Registers what to fetch in the background as evaluation of the
     /// `callFlake` with id `call` needs each node (by node key).
     pub(crate) fn register_prefetch_plan(&self, call: u64, plan: HashMap<String, Vec<Input>>) {

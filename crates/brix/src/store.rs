@@ -890,6 +890,17 @@ impl Session {
         })
     }
 
+    /// The paths among `paths` that are valid in the store, asked in one
+    /// request. The store does not try to substitute the others.
+    pub(crate) fn store_valid_paths(
+        &self,
+        paths: &BTreeSet<StorePath>,
+    ) -> Result<BTreeSet<StorePath>> {
+        self.with_daemon("querying store paths", |_, client| {
+            Ok(client.query_valid_paths(paths, false)?)
+        })
+    }
+
     /// Whether there is a store at all (`dummy://` is none).
     pub fn store_is_configured(&self) -> bool {
         self.with(|ctx| {

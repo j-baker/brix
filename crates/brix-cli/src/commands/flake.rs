@@ -569,7 +569,8 @@ pub fn prefetch(ctx: &Ctx<'_>) -> Result<()> {
 }
 
 /// `nix flake prefetch-inputs`: fetch every locked input, into the store
-/// too unless trees are lazy or there is no store (`dummy://`).
+/// too unless trees are lazy or there is no store (`dummy://`). When they
+/// go into the store, those it already has are not fetched.
 pub fn prefetch_inputs(ctx: &Ctx<'_>) -> Result<()> {
     let session = ctx.session()?;
     let flake_ref = ctx.flake_ref(&session)?;
@@ -599,30 +600,33 @@ pub fn prefetch_inputs(ctx: &Ctx<'_>) -> Result<()> {
             }
         }
     }
-    // All at once, as Nix's thread pool does; then each in turn.
-    let to_fetch: Vec<brix_flake::Input> = inputs.iter().map(|r| r.input.clone()).collect();
-    session.prefetch_inputs(&to_fetch);
-    let mut fetched = Vec::new();
-    let mut failed = 0;
-    for locked_ref in inputs {
-        // The activity Nix starts for each fetch, which its logger shows
-        // at `info`.
-        if ctx.verbosity() >= LVL_INFO {
+    // The activity Nix starts for each input, which its logger shows at
+    // `info`, whether or not the store turns out to have it.
+    if ctx.verbosity() >= LVL_INFO {
+        for locked_ref in &inputs {
             brix::log::stderr(&format!("fetching '{locked_ref}'..."));
         }
-        match session.fetch_input(&locked_ref.input) {
-            Ok(path) => fetched.push(path),
-            Err(e) => {
-                brix::log::stderr(&e.render(session.config().eval.show_trace));
-                failed += 1;
+    }
+    let mut failed = 0;
+    let mut report = |e: brix::Error| {
+        brix::log::stderr(&e.render(session.config().eval.show_trace));
+        failed += 1;
+    };
+    // The setting is read from nix.conf too: the Determinate installer
+    // puts it there.
+    let lazy_trees = ctx.nix_conf()?.get_bool("lazy-trees")?.unwrap_or(false);
+    let inputs: Vec<&brix_flake::Input> = inputs.iter().map(|r| &r.input).collect();
+    if !lazy_trees && session.store_is_configured() {
+        session.prefetch_into_store(&inputs, &mut report)?;
+    } else {
+        // All at once, as Nix's thread pool does; then each in turn.
+        let to_fetch: Vec<_> = inputs.iter().map(|&input| input.clone()).collect();
+        session.prefetch_inputs(&to_fetch);
+        for input in inputs {
+            if let Err(e) = session.fetch_input(input) {
+                report(e);
             }
         }
-    }
-    // Those that were fetched, whether or not others failed. The setting
-    // is read from nix.conf too: the Determinate installer puts it there.
-    let lazy_trees = ctx.nix_conf()?.get_bool("lazy-trees")?.unwrap_or(false);
-    if !lazy_trees && session.store_is_configured() {
-        session.store_upload(&fetched)?;
     }
     if failed > 0 {
         return Err(CliError::Exit(1));

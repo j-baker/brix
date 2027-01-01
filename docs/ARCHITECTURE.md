@@ -512,9 +512,14 @@ on a pool of `http-connections` threads (`brix/src/fetching.rs`):
   flakes that declare it and the node's own inputs start in the
   background (`prefetch_plan`); a flake evaluation never reaches is not
   fetched, as in Nix;
-- `flake prefetch-inputs` starts every input at once, as Nix's does, then
+- `flake prefetch-inputs` starts every input at once, as Nix's does, and
   copies them to the store unless `lazy-trees` is set or the store is
-  `dummy://`.
+  `dummy://`. When it copies, it first asks the store, in one request,
+  which of the locked `narHash`es' paths it has, and does not fetch those
+  (so they do not enter the local cache either). The others are uploaded
+  as they arrive, in whatever order that is: each upload takes all that
+  have arrived since the last, over the one connection, while the rest
+  download (`Session::prefetch_into_store`).
 
 A background result is handed to the first foreground request with the
 same attributes, so evaluation sees exactly what a foreground fetch would

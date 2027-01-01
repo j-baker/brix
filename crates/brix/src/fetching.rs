@@ -12,7 +12,8 @@
 //!   the first (`brix_flake::LockDeps::prefetch`);
 //! * evaluation starts a flake's other inputs when it first needs one of
 //!   them (`brix_flake::prefetch_plan`);
-//! * `flake prefetch-inputs` starts them all.
+//! * `flake prefetch-inputs` starts them all, and uploads each as soon as
+//!   it can ([`Prefetcher::ready`]).
 //!
 //! [`Fetching`] is the part of the host that fetches: a locked tree from
 //! the local store when it is there, else from its source. It is shared
@@ -76,6 +77,11 @@ impl Fetching {
         if let Some(tree) = self.local_store_tree(input)? {
             return Ok(tree);
         }
+        self.fetch_from_source(input)
+    }
+
+    /// [`Fetching::fetch`] for a tree the store is known to lack.
+    fn fetch_from_source(&self, input: &Input) -> Result<Tree> {
         let fetched = brix_flake::fetch_input(self.fetcher(input)?, &self.settings, input)?;
         let store_path = fetched.store_path(&self.store_dir)?;
         Ok(Tree {
@@ -101,8 +107,15 @@ impl Fetching {
                 None => false,
             })
         };
-        matches!(in_store(), Ok(true))
-            || matches!(fetcher.has_locally(&self.settings, input), Ok(true))
+        matches!(in_store(), Ok(true)) || self.has_cached(input)
+    }
+
+    /// Whether the fetcher has the tree on this machine, whatever the
+    /// store has.
+    fn has_cached(&self, input: &Input) -> bool {
+        self.fetcher
+            .as_deref()
+            .is_none_or(|f| matches!(f.has_locally(&self.settings, input), Ok(true)))
     }
 
     /// `Input::getAccessorUnchecked`'s shortcut: an input with a `narHash`
@@ -317,6 +330,24 @@ impl Drop for Permit<'_> {
     }
 }
 
+/// Counts the background jobs that have ended, for whoever waits for the
+/// next one, whichever it is.
+#[derive(Default)]
+struct Ended {
+    count: Mutex<u64>,
+    changed: Condvar,
+}
+
+/// Counts a job as ended when dropped, however it ends.
+struct EndOfJob(Arc<Ended>);
+
+impl Drop for EndOfJob {
+    fn drop(&mut self) {
+        *self.0.count.lock().expect("ended jobs poisoned") += 1;
+        self.0.changed.notify_all();
+    }
+}
+
 /// Fetches inputs in the background (see the module documentation).
 pub(crate) struct Prefetcher {
     fetching: Arc<Fetching>,
@@ -329,6 +360,7 @@ pub(crate) struct Prefetcher {
     /// Background fetches not yet handed to the foreground, by the
     /// attributes they were started with.
     slots: Mutex<HashMap<Attrs, Arc<Slot>>>,
+    ended: Arc<Ended>,
 }
 
 impl Prefetcher {
@@ -342,6 +374,7 @@ impl Prefetcher {
             permits: Arc::new(Permits::new((threads > 0).then_some(threads))),
             pool: std::sync::OnceLock::new(),
             slots: Mutex::new(HashMap::new()),
+            ended: Arc::default(),
         }
     }
 
@@ -350,11 +383,32 @@ impl Prefetcher {
     /// elsewhere (archives, tarballs, Git) and are not on this machine
     /// already are, so a run with everything cached starts no thread.
     pub fn start(&self, input: Input) {
+        self.start_job(input, false);
+    }
+
+    /// [`Prefetcher::start`] for an input the store has said it lacks. A
+    /// tree at its store path on this machine is then another store's (the
+    /// session's is remote, say) and does not stand in for fetching it.
+    /// The fetch does not ask the store again, so it need not wait for an
+    /// upload to release the connection.
+    pub fn start_missing(&self, input: Input) {
+        self.start_job(input, true);
+    }
+
+    fn start_job(&self, input: Input, store_lacks: bool) {
         if !worth_prefetching(&input) {
             return;
         }
         let mut slots = self.slots.lock().expect("prefetch slots poisoned");
-        if slots.contains_key(&input.attrs) || self.fetching.has_locally(&input) {
+        if slots.contains_key(&input.attrs) {
+            return;
+        }
+        let is_local = if store_lacks {
+            self.fetching.has_cached(&input)
+        } else {
+            self.fetching.has_locally(&input)
+        };
+        if is_local {
             return;
         }
         let Some(pool) = self.pool() else {
@@ -367,7 +421,10 @@ impl Prefetcher {
         slots.insert(input.attrs.clone(), slot.clone());
         let fetching = self.fetching.clone();
         let permits = self.permits.clone();
+        let ended = EndOfJob(self.ended.clone());
         pool.spawn_fifo(move || {
+            // Dropped last: the slot says how the job ended by then.
+            let _ended = ended;
             let queued = || {
                 matches!(
                     *slot.state.lock().expect("prefetch slot poisoned"),
@@ -406,7 +463,11 @@ impl Prefetcher {
             let ((outcome, gave_up), said) = crate::log::hold(|| {
                 throttle::speculatively(|| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        fetching.fetch(&input)
+                        if store_lacks {
+                            fetching.fetch_from_source(&input)
+                        } else {
+                            fetching.fetch(&input)
+                        }
                     }))
                 })
             });
@@ -450,6 +511,46 @@ impl Prefetcher {
         }
         let _permit = self.transfers(input).then(|| self.permits.foreground());
         self.fetching.fetch(input)
+    }
+
+    /// The position in `wanted` of an input [`Prefetcher::fetch`] need not
+    /// wait for: its background fetch has ended, or it has none. One given
+    /// up because its host is limiting requests comes after all others, as
+    /// fetching it here means waiting for the host. When all are still
+    /// being fetched, waits for one if `wait` is set, else returns `None`,
+    /// as it does when `wanted` is empty.
+    pub fn ready(&self, wanted: &[&Attrs], wait: bool) -> Option<usize> {
+        let mut ended = self.ended.count.lock().expect("ended jobs poisoned");
+        loop {
+            // Jobs that end from here on change the count.
+            let seen = *ended;
+            drop(ended);
+            let mut given_up = None;
+            let mut in_progress = false;
+            {
+                let slots = self.slots.lock().expect("prefetch slots poisoned");
+                for (i, attrs) in wanted.iter().enumerate() {
+                    let Some(slot) = slots.get(*attrs) else {
+                        return Some(i);
+                    };
+                    match *slot.state.lock().expect("prefetch slot poisoned") {
+                        SlotState::Finished(..) | SlotState::Panicked(..) => return Some(i),
+                        SlotState::Cancelled => given_up = given_up.or(Some(i)),
+                        SlotState::Queued | SlotState::Running => in_progress = true,
+                    }
+                }
+            }
+            if !in_progress {
+                return given_up;
+            }
+            if !wait {
+                return None;
+            }
+            ended = self.ended.count.lock().expect("ended jobs poisoned");
+            while *ended == seen {
+                ended = self.ended.changed.wait(ended).expect("ended jobs poisoned");
+            }
+        }
     }
 
     /// Whether fetching `input` transfers anything: it comes from
@@ -726,6 +827,59 @@ mod tests {
         assert_eq!(taken(&p, "a").as_deref(), Some("fetched 'a'"));
         assert_eq!(taken(&p, "c").as_deref(), Some("fetched 'c'"));
         assert!(rx.try_recv().is_err(), "'b' was never fetched");
+    }
+
+    /// The fetches are ready in the order they end, whatever order they
+    /// are wanted in; one that has no background fetch is ready at once.
+    #[test]
+    fn whichever_fetch_ends_first_is_ready_first() {
+        let (gate, rx) = Gate::new(&[]);
+        let (p, _) = prefetcher(&gate, 2);
+        let (a, b, c) = (input("a"), input("b"), input("c"));
+        p.start(a.clone());
+        p.start(b.clone());
+        started(&rx);
+        started(&rx);
+        let both = [&a.attrs, &b.attrs];
+        assert_eq!(p.ready(&both, false), None, "both are running");
+        assert_eq!(p.ready(&[&a.attrs, &c.attrs], false), Some(1));
+        assert_eq!(p.ready(&[], true), None);
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| p.ready(&both, true));
+            gate.open("b");
+            assert_eq!(waiting.join().unwrap(), Some(1));
+        });
+        assert_eq!(taken(&p, "b").as_deref(), Some("fetched 'b'"));
+        gate.open("a");
+        assert_eq!(p.ready(&[&a.attrs], true), Some(0));
+        assert_eq!(taken(&p, "a").as_deref(), Some("fetched 'a'"));
+    }
+
+    /// A tree at its store path on this machine is not fetched in the
+    /// background, unless the store has said that it lacks it.
+    #[test]
+    fn a_tree_another_store_has_is_fetched_when_the_store_lacks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = StoreDir::new(dir.path().to_str().unwrap());
+        let (gate, rx) = Gate::new(&[]);
+        gate.open("*");
+        let fetching = Arc::new(Fetching {
+            store_dir: store_dir.clone(),
+            settings: FetchSettings::default(),
+            fetcher: Some(gate.clone()),
+            daemon: Arc::new(Mutex::new(DaemonState::None)),
+        });
+        let p = Prefetcher::new(fetching, 1);
+        let mut a = input("a");
+        let hash = brix_flake::NarHash::from_bytes([0; 32]);
+        a.attrs
+            .insert("narHash".into(), Attr::String(hash.to_sri()));
+        let path = brix_flake::fetch::compute_store_path(&store_dir, &a).unwrap();
+        std::fs::create_dir(store_dir.display(&path)).unwrap();
+        p.start(a.clone());
+        assert!(p.take(&a.attrs).is_none(), "it is on this machine");
+        p.start_missing(a);
+        assert_eq!(started(&rx), "a");
     }
 
     /// `http-connections` threads fetch at once, and no more.

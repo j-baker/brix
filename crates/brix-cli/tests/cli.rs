@@ -1784,6 +1784,155 @@ fn flake_prefetch_inputs_copies_to_the_store() {
     );
 }
 
+/// `flake prefetch-inputs` does not fetch an input the store has: its
+/// source can be gone, as with Nix. The inputs the store lacks are still
+/// fetched.
+#[test]
+#[ignore = "runs Nix daemons on scratch stores; set BRIX_TEST_REAL_DAEMON=1"]
+fn flake_prefetch_inputs_skips_what_the_store_has() {
+    require_env(REAL_DAEMON);
+    let f = fixture();
+    let (flake, mid) = flake_to_archive(f.path());
+    let flake_ref = format!("path:{}", flake.path().display());
+    let paths = ok(run(brix().args([
+        "flake",
+        "archive",
+        "--dry-run",
+        "--json",
+        &flake_ref,
+    ])));
+    let paths: serde_json::Value = serde_json::from_str(&paths).unwrap();
+    let mid_path = paths["inputs"]["mid"]["path"].as_str().unwrap();
+    let dep_path = paths["inputs"]["mid"]["inputs"]["dep"]["path"]
+        .as_str()
+        .unwrap();
+    let store = ScratchDaemon::start();
+    let uri = store.uri();
+
+    // The store has `mid` only.
+    let mid_ref = format!("path:{}", mid.path().display());
+    ok(nix_eager(&["--store", &uri, "flake", "prefetch", &mid_ref]));
+    assert!(store.real_path(mid_path).exists());
+    assert!(!store.real_path(dep_path).exists());
+    drop(mid);
+
+    let args = ["--store", &uri, "flake", "prefetch-inputs", &flake_ref];
+    let prefetch = || {
+        run(brix_with_store()
+            .args(args)
+            .env("NIX_CONFIG", "lazy-trees = false"))
+    };
+    let ours = prefetch();
+    assert_eq!(ours.status, 0, "{}", ours.stderr);
+    assert!(store.real_path(dep_path).exists());
+
+    // Now it has both, and neither source is there.
+    drop(f);
+    let ours = prefetch();
+    assert_eq!(ours.status, 0, "{}", ours.stderr);
+    assert_eq!(ours.stderr.matches("fetching '").count(), 2);
+    // Nix reads the store's files itself, so it is told where they are.
+    let root = store.dir.path().join("root");
+    let uri = format!("{uri}?root={}", root.display());
+    let args = ["--store", &uri, "flake", "prefetch-inputs", &flake_ref];
+    ok(nix_eager(&args));
+}
+
+/// `flake prefetch-inputs` uploads an input while others are still being
+/// downloaded: the server holds one tarball back until the store has the
+/// other.
+#[test]
+#[ignore = "runs Nix daemons on scratch stores; set BRIX_TEST_REAL_DAEMON=1"]
+fn flake_prefetch_inputs_uploads_while_it_downloads() {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    require_env(REAL_DAEMON);
+    let tarball = |name: &str| {
+        let contents = format!("{name} {}", nonce());
+        brix_testutil::TarBuilder::new()
+            .dir(b"t")
+            .file(b"t/file", contents.as_bytes(), false)
+            .finish()
+    };
+    let tarballs = Arc::new([("/a-slow.tar", tarball("a")), ("/b.tar", tarball("b"))]);
+    // What must exist before `a-slow` is served.
+    let awaited: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::default();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn({
+        let awaited = awaited.clone();
+        move || {
+            for stream in listener.incoming() {
+                let (tarballs, awaited) = (tarballs.clone(), awaited.clone());
+                std::thread::spawn(move || {
+                    let mut stream = stream.unwrap();
+                    let mut request = Vec::new();
+                    let mut buffer = [0; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buffer) {
+                            Ok(n) if n > 0 => request.extend_from_slice(&buffer[..n]),
+                            _ => return,
+                        }
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    let path = request.split(' ').nth(1).unwrap();
+                    let (_, body) = tarballs.iter().find(|(name, _)| *name == path).unwrap();
+                    let awaited = awaited.lock().unwrap().clone();
+                    if let Some(awaited) = awaited.filter(|_| path == "/a-slow.tar") {
+                        let deadline = Instant::now() + Duration::from_secs(20);
+                        while !awaited.exists() {
+                            if Instant::now() > deadline {
+                                // No response: the fetch fails.
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    if !request.starts_with("HEAD") {
+                        let _ = stream.write_all(body);
+                    }
+                });
+            }
+        }
+    });
+
+    let flake = tempfile::tempdir().unwrap();
+    std::fs::write(
+        flake.path().join("flake.nix"),
+        format!(
+            "{{ inputs.a = {{ url = \"http://{address}/a-slow.tar\"; flake = false; }}; \
+             inputs.b = {{ url = \"http://{address}/b.tar\"; flake = false; }}; \
+             outputs = _: {{ }}; }}\n"
+        ),
+    )
+    .unwrap();
+    ok(nix_in(flake.path(), &["flake", "lock"]));
+    let flake_ref = format!("path:{}", flake.path().display());
+    let archive = ["flake", "archive", "--dry-run", "--json", &flake_ref];
+    let paths: serde_json::Value = serde_json::from_str(&ok(run(brix().args(archive)))).unwrap();
+    let path = |name: &str| paths["inputs"][name]["path"].as_str().unwrap().to_owned();
+
+    let store = ScratchDaemon::start();
+    *awaited.lock().unwrap() = Some(store.real_path(&path("b")));
+    let cache = tempfile::tempdir().unwrap();
+    let out = run(brix_with_store()
+        .args(["--store", &store.uri(), "flake", "prefetch-inputs"])
+        .arg(&flake_ref)
+        .env("NIX_CONFIG", "lazy-trees = false\ndownload-attempts = 1")
+        .env("XDG_CACHE_HOME", cache.path()));
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    for name in ["a", "b"] {
+        assert!(store.real_path(&path(name)).exists(), "{name}");
+    }
+}
+
 /// Only a daemon's store is brix's to write; Nix copies to the others.
 #[test]
 fn flake_archive_to_a_binary_cache_runs_nix() {

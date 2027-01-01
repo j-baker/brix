@@ -891,6 +891,61 @@ impl Session {
         self.with(|ctx| ctx.host.prefetch(inputs.iter().cloned()))
     }
 
+    /// Puts locked inputs in the store (for `nix flake prefetch-inputs`).
+    /// Those it has are not fetched: as in `Input::getAccessorUnchecked`,
+    /// a final input's `narHash` names its store path. The others are
+    /// fetched in the background and uploaded as they arrive, while the
+    /// rest are still on their way. `failed` is told of each one that
+    /// cannot be fetched, which does not keep the others out.
+    pub fn prefetch_into_store(
+        &self,
+        inputs: &[&brix_flake::Input],
+        failed: &mut dyn FnMut(Error),
+    ) -> Result<()> {
+        let mut located = Vec::new();
+        for &input in inputs {
+            let is_named = input.is_final() && input.nar_hash().map_err(Error::Flake)?.is_some();
+            let path = is_named
+                .then(|| brix_flake::fetch::compute_store_path(self.config.store_dir(), input))
+                .transpose()
+                .map_err(Error::Flake)?;
+            located.push((input, path));
+        }
+        let paths = located.iter().filter_map(|(_, path)| path.clone());
+        let valid = self.store_valid_paths(&paths.collect())?;
+        located.retain(|(_, path)| !path.as_ref().is_some_and(|path| valid.contains(path)));
+        let (missing, unknown): (Vec<_>, Vec<_>) =
+            located.iter().partition(|(_, path)| path.is_some());
+        let owned = |inputs: Vec<&(&brix_flake::Input, _)>| -> Vec<brix_flake::Input> {
+            inputs
+                .into_iter()
+                .map(|&(input, _)| input.clone())
+                .collect()
+        };
+        self.with(|ctx| {
+            ctx.host.prefetch_missing(owned(missing));
+            ctx.host.prefetch(owned(unknown));
+        });
+
+        let mut pending: Vec<_> = located.iter().map(|&(input, _)| input).collect();
+        let mut fetched = Vec::new();
+        while !(pending.is_empty() && fetched.is_empty()) {
+            // Wait for an input only when there is none to upload.
+            let wait = fetched.is_empty();
+            match self.with(|ctx| ctx.host.ready_input(&pending, wait)) {
+                Some(i) => match self.fetch_input(pending.remove(i)) {
+                    Ok(path) => fetched.push(path),
+                    Err(e) => failed(e),
+                },
+                None => {
+                    self.store_upload(&fetched)?;
+                    fetched.clear();
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Fetches a locked input (for `nix flake prefetch-inputs`).
     pub fn fetch_input(&self, input: &brix_flake::Input) -> Result<StorePath> {
         self.with(|ctx| {

@@ -7,7 +7,7 @@ use brix_eval::managed_api::{GcEvaluator, GcValue};
 use brix_eval::value::SrcPos;
 use brix_eval::{Arena, Evaluator, OwnedValue, PrintOptions};
 use brix_flake::{FlakeRef, LockFlags, LockedFlake, ParseOptions};
-use brix_store::{Derivation, StoreObject, StorePath};
+use brix_store::{Derivation, StoreObject, StorePath, StoredDerivation};
 
 use crate::config::{Config, Teardown};
 use crate::cursor::Cursor;
@@ -146,6 +146,7 @@ impl Drop for Session {
                             "brix timings:\n{}",
                             evaluator.borrow().services().stats().render()
                         );
+                        let allocated = evaluator.borrow_mut().allocated_bytes();
                         let evaluator = evaluator.borrow();
                         let gc = evaluator.gc_stats();
                         eprintln!(
@@ -163,6 +164,7 @@ impl Drop for Session {
                             gc.major_collections, gc.major_collection_time.as_secs_f64(),
                             gc.promoted_bytes, gc.compacted_bytes, gc.old_reclaimed_bytes,
                         );
+                        eprintln!("gc allocated: {allocated} bytes in the whole run");
                         let spaces = evaluator.heap_space_usage();
                         let heap_capacity: usize =
                             spaces.iter().map(|(_, _, capacity)| capacity).sum();
@@ -176,6 +178,9 @@ impl Drop for Session {
                             owner.code_arena.occupied_bytes(),
                             owner.code_arena.get().allocated_bytes(),
                         );
+                        eprintln!("{}", evaluator.services().virtual_store().derivation_stats());
+                        eprintln!("{}", evaluator.context_stats());
+                        eprintln!("{}", evaluator.code_memory());
                         for (name, used, capacity) in spaces {
                             eprintln!(
                                 "  heap {name}: {used} bytes occupied, {capacity} bytes capacity"
@@ -614,7 +619,7 @@ impl Session {
 
     /// The derivations evaluation produced so far.
     pub fn derivations(&self) -> Vec<(StorePath, Derivation)> {
-        self.with(|ctx| {
+        let (paths, stored): (Vec<StorePath>, Vec<StoredDerivation>) = self.with(|ctx| {
             ctx.ev
                 .services()
                 .virtual_store()
@@ -623,8 +628,12 @@ impl Session {
                     StoreObject::Derivation(d) => Some((p.clone(), d.clone())),
                     _ => None,
                 })
-                .collect()
-        })
+                .unzip()
+        });
+        paths
+            .into_iter()
+            .zip(StoredDerivation::read_all(&stored))
+            .collect()
     }
 
     /// Everything evaluation "added to the store": derivations, text
@@ -642,6 +651,17 @@ impl Session {
 
     /// One derivation, if evaluation produced it.
     pub fn derivation(&self, path: &StorePath) -> Option<Derivation> {
+        self.stored_derivation(path).map(|stored| stored.read())
+    }
+
+    /// Whether evaluation produced the derivation at `path`.
+    pub fn has_derivation(&self, path: &StorePath) -> bool {
+        self.stored_derivation(path).is_some()
+    }
+
+    /// [`Session::derivation`] without reading it: enough to walk its
+    /// inputs.
+    fn stored_derivation(&self, path: &StorePath) -> Option<StoredDerivation> {
         self.with(|ctx| ctx.ev.services().virtual_store().derivation(path).cloned())
     }
 
@@ -677,15 +697,28 @@ impl Session {
     pub fn derivation_closure(&self, roots: &[StorePath]) -> Result<Vec<(StorePath, Derivation)>> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
+        // Those evaluation produced are read after the walk, all at once.
+        let (mut evaluated, mut stored) = (Vec::new(), Vec::new());
         let mut stack: Vec<StorePath> = roots.to_vec();
         while let Some(p) = stack.pop() {
             if !seen.insert(p.clone()) {
                 continue;
             }
-            let drv = self.read_derivation(&p)?;
-            stack.extend(drv.input_drvs.keys().cloned());
-            out.push((p, drv));
+            if let Some(drv) = self.stored_derivation(&p) {
+                stack.extend(drv.input_drvs().iter().cloned());
+                evaluated.push(p);
+                stored.push(drv);
+            } else {
+                let drv = self.read_derivation(&p)?;
+                stack.extend(drv.input_drvs.keys().cloned());
+                out.push((p, drv));
+            }
         }
+        out.extend(
+            evaluated
+                .into_iter()
+                .zip(StoredDerivation::read_all(&stored)),
+        );
         out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
@@ -703,8 +736,8 @@ impl Session {
             if !seen.insert(p.clone()) {
                 return;
             }
-            if let Some(d) = s.derivation(p) {
-                for input in d.input_drvs.keys() {
+            if let Some(d) = s.stored_derivation(p) {
+                for input in d.input_drvs() {
                     visit(s, input, wanted, seen, out);
                 }
             }
@@ -1027,6 +1060,56 @@ mod tests {
         assert!(value.apply(&function).is_err());
         assert!(a.auto_call(&value, &[], "/").is_err());
         assert_eq!(value.get_int().unwrap(), 42);
+    }
+
+    /// Enough derivations for several compressed blocks, read back in
+    /// every way a session offers.
+    #[test]
+    fn derivations_are_read_back_from_compressed_blocks() {
+        const COUNT: usize = 60;
+        let session = session(Teardown::Free);
+        let last = session
+            .eval_expr_to_string(
+                format!(
+                    r#"let
+  filler = builtins.concatStringsSep " " (builtins.genList toString 4000);
+  make = previous: i: derivation {{
+    name = "link-${{toString i}}";
+    system = "x";
+    builder = "x";
+    inherit previous filler;
+  }};
+in (builtins.foldl' make "" (builtins.genList (i: i) {COUNT})).drvPath"#
+                ),
+                "/",
+                Format::Raw,
+            )
+            .unwrap();
+        let last = session.config.store_dir().parse(&last).unwrap();
+
+        let drvs = session.derivations();
+        assert_eq!(drvs.len(), COUNT);
+        assert!(drvs.is_sorted_by(|a, b| a.0 < b.0));
+        for (path, drv) in &drvs {
+            assert_eq!(drv.store_path(session.config.store_dir()).unwrap(), *path);
+            assert!(session.has_derivation(path));
+            assert_eq!(session.derivation(path).as_ref(), Some(drv));
+        }
+        // Each links to the one before, so the last one's closure is all
+        // of them, in this order.
+        assert_eq!(session.derivation_closure(&[last]).unwrap(), drvs);
+        let sorted = session.sort_derivations(&drvs.iter().map(|(p, _)| p.clone()).collect());
+        let names: Vec<&str> = sorted.iter().map(|p| p.name()).collect();
+        let expected: Vec<String> = (0..COUNT).map(|i| format!("link-{i}.drv")).collect();
+        assert_eq!(names, expected);
+
+        let stats = session.with(|ctx| ctx.ev.services().virtual_store().derivation_stats());
+        assert_eq!(stats.derivations, COUNT as u64);
+        assert!(stats.compressed_blocks >= 2, "{stats}");
+        assert!(
+            stats.compressed_bytes * 4 < stats.compressed_text_bytes,
+            "{stats}"
+        );
     }
 
     /// Dropping a session closes its store whatever the teardown, although

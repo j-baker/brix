@@ -259,6 +259,7 @@ impl Maintenance {
             moved += result.moved;
             page.free = result.free;
             page.free_count = result.free_count;
+            page.vacated |= page.bump != 0;
             page.bump = result.bump;
             page.dirty = false;
         }

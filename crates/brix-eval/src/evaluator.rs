@@ -11,18 +11,36 @@ use brix_store::{
 };
 use bstr::BString;
 
-use crate::code::LinkedCode;
+use crate::code::free_variables::LoadedCode;
+use crate::code::{AttrSet, LinkedCode};
 use crate::compile::{self, StaticEnv};
 use crate::error::{msg, ErrorKind, EvalError, Position, SourceInfo};
 use crate::host::Host;
-use crate::ir::{Code, Node, Origin, Pos};
+use crate::ir::{Code, Node, NodeId, Origin, Pos};
 use crate::string_context::StringContext;
 use crate::symbol::{Symbol, SymbolKeys, SymbolTable};
 use crate::value::{
     App, Attr, Bindings, CodeId, ContextElem, Env, GlobalNode, List, NixStr, PathVal, PrimOp,
-    PrimOpApp, SrcPos, Value, ValueCell, ValueRef,
+    PrimOpApp, Source, SourceKind, SrcPos, Value, ValueCell, ValueRef,
 };
 use crate::Result;
+
+/// [`Config::prune_environments`]. The choice affects memory and the cost of
+/// collections, and no result; the lesser ones are for comparing with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PruneEnvironments {
+    /// No collection does: a thunk keeps everything that was in scope. Front ends
+    /// choose it for `BRIX_GC_WHOLE_ENVIRONMENTS`.
+    Never,
+    /// Major collections do. What minor ones promote keeps everything until the
+    /// next major. Front ends choose it for
+    /// `BRIX_GC_WHOLE_ENVIRONMENTS_IN_MINORS`.
+    InMajors,
+    /// Every collection does, so that a value held by nothing else is not even
+    /// promoted.
+    #[default]
+    Always,
+}
 
 /// Evaluator settings.
 #[derive(Clone, Debug)]
@@ -59,6 +77,21 @@ pub struct Config {
     /// file a compiled image cannot serve. Front ends set it from
     /// `BRIX_TIMINGS`; the library reads no environment variable.
     pub timings: bool,
+    /// Which garbage collections keep only the variables that thunks and
+    /// functions can read.
+    pub prune_environments: PruneEnvironments,
+    /// For tests: have the collections that prune environments replace each
+    /// variable that no live code asked for, even if its value is alive anyway.
+    /// Code that reads a variable its set lacks then fails at once, rather
+    /// than only when nothing else happens to hold the value. If only major
+    /// collections prune, every collection is a major one.
+    pub check_free_variables: bool,
+    /// For tests: where the numbers of code begin. A cell has room for numbers up
+    /// to 2^27, more than any real program has, and keeps higher ones elsewhere.
+    pub first_node: u32,
+    /// For tests: a lower limit for how many bytes of source, in all files
+    /// together, can have positions.
+    pub position_space: u32,
     /// `pure-eval`: no environment, no clock, no search path, and no files
     /// but the store's, fetched ones and those the host allows. The
     /// settings below only matter without it.
@@ -110,6 +143,10 @@ impl Default for Config {
             eval_cores: 1,
             lints: brix_syntax::Lints::default(),
             timings: false,
+            prune_environments: PruneEnvironments::default(),
+            check_free_variables: false,
+            first_node: 0,
+            position_space: Source::LIMIT,
             pure_eval: true,
             nix_path: Vec::new(),
             current_time: 0,
@@ -117,6 +154,15 @@ impl Default for Config {
             home: None,
             cwd: None,
         }
+    }
+}
+
+/// `pos` in the file whose range in the position space starts at `base`.
+#[inline]
+pub(crate) fn position_in(base: Option<u32>, pos: Pos) -> SrcPos {
+    match base {
+        Some(base) if !pos.is_none() => SrcPos::at(base + pos.0),
+        _ => SrcPos::NONE,
     }
 }
 
@@ -223,6 +269,10 @@ pub struct Evaluator<'a> {
     pub(crate) node_pages_len: Cell<usize>,
     /// Where the next linked file's node range starts.
     pub(crate) next_node_base: Cell<u32>,
+    /// Every linked file, for the heap to find out which variables its code
+    /// reads. Holds pointers into `code_bump`, so dropping or leaking the
+    /// evaluator empties it.
+    pub(crate) loaded_code: std::sync::Arc<LoadedCode>,
     pub(crate) infos: RefCell<Vec<Rc<SourceInfo>>>,
     pub(crate) accessors: RefCell<AccessorRegistry>,
     pub(crate) root_accessor: AccessorId,
@@ -284,6 +334,7 @@ pub struct Evaluator<'a> {
 
 impl Drop for Evaluator<'_> {
     fn drop(&mut self) {
+        self.loaded_code.clear();
         self.report_timings();
     }
 }
@@ -347,6 +398,10 @@ impl<'a> Evaluator<'a> {
         for path in host.allowed_paths() {
             allowed_paths.allow(path);
         }
+        // Files begin at a page of their own.
+        let first_node = config
+            .first_node
+            .next_multiple_of(1 << crate::code::NODE_PAGE_BITS);
         let store = RefCell::new(VirtualStore::new(
             config.store_dir.clone(),
             brix_store::XpSettings::from_names(
@@ -365,7 +420,8 @@ impl<'a> Evaluator<'a> {
             symbol_values: RefCell::new(Vec::new()),
             node_pages: Cell::new(&[]),
             node_pages_len: Cell::new(0),
-            next_node_base: Cell::new(0),
+            next_node_base: Cell::new(first_node),
+            loaded_code: Default::default(),
             infos: RefCell::new(Vec::new()),
             accessors: RefCell::new(accessors),
             root_accessor,
@@ -429,6 +485,7 @@ impl<'a> Evaluator<'a> {
     /// and through them the host's store connection) stays referenced, so
     /// a host that must release a resource has to do so explicitly.
     pub fn leak(self) {
+        self.loaded_code.clear();
         self.report_timings();
         std::mem::forget(self);
     }
@@ -871,27 +928,25 @@ impl<'a> Evaluator<'a> {
             Ok(c) => c,
             Err(compile::CompileError::UndefinedVariable { name, pos }) => {
                 // Nix reports this from `bindVars`, before evaluating.
-                let at = if pos.is_none() {
-                    SrcPos::NONE
-                } else {
-                    SrcPos(pos_base + pos.0)
-                };
                 return Err(self.error_at(
                     ErrorKind::UndefinedVar,
                     compile::undefined_variable(&name),
-                    at,
+                    position_in(pos_base, pos),
                 ));
             }
         };
-        let linked = self.link(id, pos_base, code);
+        // The depth of the file's root scope: see `code::free_variables`.
+        let depth = u32::from(extra_scope.is_some());
+        let linked = self.link(id, pos_base, code, depth);
         crate::stats::Stats::add_time(&self.stats.compile_time, started.elapsed());
         Ok(linked)
     }
 
-    /// Gives a source its id and its range in the position space, and
-    /// keeps its text for messages. Every parsed file goes through here
-    /// (or [`Self::register_source_lazy`]), whether or not it then compiles,
-    /// so a [`CodeId`] counts registered sources, not linked ones.
+    /// Gives a source its id and the start of its range in the position space
+    /// (`None` if that is full), and keeps its text for messages. Every parsed
+    /// file goes through here (or [`Self::register_source_lazy`]), whether or
+    /// not it then compiles, so a [`CodeId`] counts registered sources, not
+    /// linked ones.
     /// `is_internal` marks the evaluator's own helpers
     /// ([`Evaluator::is_internal_pos`]).
     pub(crate) fn register_source(
@@ -899,25 +954,11 @@ impl<'a> Evaluator<'a> {
         origin: Origin,
         source: Vec<u8>,
         is_internal: bool,
-    ) -> (CodeId, u32) {
-        let _metadata = self.metadata_gate.lock();
-        let mut infos = self.infos.borrow_mut();
-        let id = CodeId(infos.len() as u32);
-        // The file's range in the position space: one more than its
-        // length so that an offset equal to the length (end of file) is
-        // still inside it. Nix's `PosTable` has the same 4 GiB limit on
-        // total source size.
-        let base = self.next_pos_base.get();
-        let span = u32::try_from(source.len() + 1).expect("source file too large");
-        let next = base
-            .checked_add(span)
-            .expect("more than 4 GiB of source loaded in one evaluator");
-        self.next_pos_base.set(next);
-        self.pos_bases.borrow_mut().push(base);
+    ) -> (CodeId, Option<u32>) {
+        let len = source.len();
         let mut info = SourceInfo::new(origin, source);
         info.is_internal = is_internal;
-        infos.push(Rc::new(info));
-        (id, base)
+        self.add_source(info, len)
     }
 
     /// Like [`Self::register_source`] for a file whose text is fetched only
@@ -930,19 +971,30 @@ impl<'a> Evaluator<'a> {
         len: u32,
         lines: Box<crate::runtime::Loader<u32>>,
         loader: Box<crate::runtime::Loader<u8>>,
-    ) -> (CodeId, u32) {
+    ) -> (CodeId, Option<u32>) {
+        self.add_source(SourceInfo::lazy(origin, len, lines, loader), len as usize)
+    }
+
+    /// Nix has room for 4 GiB of source; here two of the 32 bits say what a
+    /// [`Source`] is. A program can get there without being large, as
+    /// `scopedImport` loads its file anew each time, so a file that does not fit
+    /// only has no positions, as in Nix (`PosTable::addOrigin`).
+    fn add_source(&self, info: SourceInfo, len: usize) -> (CodeId, Option<u32>) {
         let _metadata = self.metadata_gate.lock();
         let mut infos = self.infos.borrow_mut();
         let id = CodeId(infos.len() as u32);
-        let base = self.next_pos_base.get();
-        let span = len.checked_add(1).expect("source file too large");
-        let next = base
-            .checked_add(span)
-            .expect("more than 4 GiB of source loaded in one evaluator");
-        self.next_pos_base.set(next);
-        self.pos_bases.borrow_mut().push(base);
-        infos.push(Rc::new(SourceInfo::lazy(origin, len, lines, loader)));
-        (id, base)
+        let start = self.next_pos_base.get();
+        // One more than the length, so that the end of the file is a position
+        // inside the range too.
+        let end = u32::try_from(len)
+            .ok()
+            .and_then(|len| start.checked_add(len)?.checked_add(1))
+            .filter(|&end| end <= self.config.position_space.min(Source::LIMIT));
+        // Without one, the range is empty and `locate` never finds it.
+        self.next_pos_base.set(end.unwrap_or(start));
+        self.pos_bases.borrow_mut().push(start);
+        infos.push(Rc::new(info));
+        (id, end.map(|_| start))
     }
 
     /// Immutable literals captured by compiled closures must stay entirely
@@ -962,66 +1014,67 @@ impl<'a> Evaluator<'a> {
         }))
     }
 
-    pub(crate) fn link(&self, id: CodeId, base: u32, code: Code) -> &'a LinkedCode<'a> {
+    /// Loads a compiled file whose root scope is `depth` environments above
+    /// the built-ins' one.
+    pub(crate) fn link(
+        &self,
+        id: CodeId,
+        base: Option<u32>,
+        code: Code,
+        depth: u32,
+    ) -> &'a LinkedCode<'a> {
         let _metadata = self.metadata_gate.lock();
-        let consts: Vec<Option<ValueRef<'a>>> = code
-            .nodes
-            .iter()
-            .map(|n| {
-                let value = match *n {
-                    Node::Int(i) => Value::Int(i),
-                    Node::Float(f) => Value::Float(f),
-                    Node::Str(lit) => {
-                        self.literal_string(self.code_bump.alloc_slice_copy(code.string(lit)))
-                    }
-                    Node::Path { lit, .. } => {
-                        self.literal_path(self.code_bump.alloc_slice_copy(code.string(lit)))
-                    }
-                    _ => return None,
-                };
-                Some(&*self.code_bump.alloc(ValueCell::new(value)))
-            })
-            .collect();
-        let consts = self.code_bump.alloc_slice_copy(&consts);
-        self.install_code(code.nodes.len(), |node_base| {
-            LinkedCode::link(self.code_bump, id, base, node_base, &code, consts)
+        self.install_code(code.nodes.len(), depth, |node_base| {
+            LinkedCode::link(self.code_bump, id, base, node_base, &code)
         })
     }
 
+    /// The cell of a literal node, which every use of the literal shares: that is
+    /// what lets `maybeThunk` hand literals out without allocating.
+    ///
+    /// The cells of a file are made together at the first call. The managed
+    /// evaluator keeps its literals in its own heap and never asks, and the cells
+    /// take more memory than the code.
+    pub(crate) fn literal_cell(
+        &self,
+        code: &'a LinkedCode<'a>,
+        node: crate::ir::NodeId,
+    ) -> ValueRef<'a> {
+        let cells = code.literal_cells.get_or_init(|| {
+            self.code_bump
+                .alloc_slice_fill_with(code.nodes.len(), |index| {
+                    let value = match code.nodes[index] {
+                        Node::Int(i) => Value::Int(i),
+                        Node::Float(f) => Value::Float(f),
+                        Node::Str(lit) => self.literal_string(code.string(lit)),
+                        Node::Path { lit, .. } => self.literal_path(code.string(lit)),
+                        _ => return None,
+                    };
+                    Some(&*self.code_bump.alloc(ValueCell::new(value)))
+                })
+        });
+        cells[node.0 as usize].expect("only literals have cells")
+    }
+
     /// Links a module whose tables a compiled image already put in the
-    /// arena (see [`crate::image::codec`]): only the literal cells are
-    /// left to make. A string literal's value shares the table's bytes,
-    /// and so does a path literal's: decoding already wrote its absolute
-    /// path (the mount point and the literal) into the arena.
+    /// arena (see [`crate::image::codec`]).
     pub(crate) fn link_image_module(
         &self,
         id: CodeId,
-        base: u32,
+        base: Option<u32>,
         tables: crate::image::codec::Linked<'a>,
     ) -> std::result::Result<&'a LinkedCode<'a>, crate::image::ImageError> {
         let _metadata = self.metadata_gate.lock();
-        let strings = tables.strings;
-        let consts = self
-            .code_bump
-            .alloc_slice_fill_with(tables.nodes.len(), |i| {
-                let value = match tables.nodes[i] {
-                    Node::Int(i) => Value::Int(i),
-                    Node::Float(f) => Value::Float(f),
-                    Node::Str(lit) => self.literal_string(strings[lit.0 as usize]),
-                    Node::Path { lit, .. } => self.literal_path(strings[lit.0 as usize]),
-                    _ => return None,
-                };
-                Some(&*self.code_bump.alloc(ValueCell::new(value)))
-            });
-        Ok(self.install_code(tables.nodes.len(), |node_base| {
+        // Images hold files compiled for `import`, right above the built-ins.
+        Ok(self.install_code(tables.nodes.len(), 0, |node_base| {
             self.code_bump.alloc(LinkedCode {
                 id,
                 node_base,
                 base,
                 root: tables.root,
                 nodes: tables.nodes,
-                consts,
-                strings,
+                literal_cells: crate::runtime::cell::OnceCell::new(),
+                strings: tables.strings,
                 attr_sets: tables.attr_sets,
                 lambdas: tables.lambdas,
                 attr_names: tables.attr_names,
@@ -1038,6 +1091,7 @@ impl<'a> Evaluator<'a> {
     fn install_code(
         &self,
         n_nodes: usize,
+        depth: u32,
         make: impl FnOnce(u32) -> &'a LinkedCode<'a>,
     ) -> &'a LinkedCode<'a> {
         let page = 1u32 << crate::code::NODE_PAGE_BITS;
@@ -1052,14 +1106,20 @@ impl<'a> Evaluator<'a> {
         self.next_node_base.set(next);
         let linked = make(node_base);
         self.add_node_pages(linked, pages as usize);
+        // SAFETY: the code arena outlives the evaluator, which empties the
+        // list before it is dropped or leaked.
+        #[allow(unsafe_code)]
+        unsafe {
+            self.loaded_code.push(linked, depth)
+        };
         linked
     }
 
-    /// Maps the next `pages` pages of the node space to `linked`, growing
-    /// the page table geometrically.
+    /// Maps the `pages` pages of `linked`'s nodes to it, growing the page table
+    /// geometrically. Pages before those of the first file are never looked up.
     fn add_node_pages(&self, linked: &'a LinkedCode<'a>, pages: usize) {
         let len = self.node_pages_len.get();
-        let needed = len + pages;
+        let needed = (linked.node_base >> crate::code::NODE_PAGE_BITS) as usize + pages;
         let mut table = self.node_pages.get();
         if needed > table.len() {
             let old = table;
@@ -1076,15 +1136,86 @@ impl<'a> Evaluator<'a> {
         self.node_pages_len.set(needed);
     }
 
+    /// Every file loaded so far.
+    pub(crate) fn for_each_code(&self, mut f: impl FnMut(&'a LinkedCode<'a>)) {
+        // A file takes several entries, one after another.
+        let mut last = None;
+        for entry in &self.node_pages.get()[..self.node_pages_len.get()] {
+            let code = entry.get();
+            if last.replace(code.id) != Some(code.id) {
+                f(code);
+            }
+        }
+    }
+
     /// The code a position belongs to and the byte offset within it.
     pub(crate) fn locate(&self, pos: SrcPos) -> Option<(CodeId, u32)> {
-        if pos.is_none() {
-            return None;
-        }
+        let offset = self.look_up(pos).offset()?;
         let bases = self.pos_bases.borrow();
         // The last base not greater than the position.
-        let idx = bases.partition_point(|&b| b <= pos.0).checked_sub(1)?;
-        Some((CodeId(idx as u32), pos.0 - bases[idx]))
+        let idx = bases.partition_point(|&b| b <= offset).checked_sub(1)?;
+        Some((CodeId(idx as u32), offset - bases[idx]))
+    }
+
+    /// Turns a position that names a definition into the offset of it, for those
+    /// who will give it to an attribute of another name.
+    pub(crate) fn look_up(&self, pos: SrcPos) -> SrcPos {
+        let (node, attribute) = match pos.source().kind() {
+            SourceKind::None | SourceKind::Offset(_) => return pos,
+            SourceKind::Itself(node) => (node, None),
+            SourceKind::DefinedBy(node) => (node, Some(pos.name())),
+        };
+        let (code, id) = self.resolve_node(node);
+        let pos = match (*code.node(id), attribute) {
+            (Node::Attrs(set), None) => code.attr_set(set).pos,
+            (Node::Attrs(set), Some(name)) => code.attr_set(set).position_of(name),
+            (Node::Lambda(lambda), Some(name)) => code.lambda(lambda).position_of(name),
+            _ => unreachable!("a source is a set or a function with named arguments"),
+        };
+        self.src_pos(code, pos)
+    }
+
+    /// The position of the set that `node` makes.
+    pub(crate) fn set_pos(&self, code: &LinkedCode<'a>, node: NodeId, set: &AttrSet<'_>) -> SrcPos {
+        // Errors ask whether there is a position without looking it up.
+        if set.pos.is_none() || code.base.is_none() {
+            return SrcPos::NONE;
+        }
+        match Source::itself(GlobalNode(code.node_base + node.0)) {
+            Some(source) => SrcPos::new(source, Symbol(0)),
+            None => self.src_pos(code, set.pos),
+        }
+    }
+
+    /// The position of the set that `node` makes, if it has one that serves for its
+    /// attributes as well, all of them.
+    pub(crate) fn literal_pos(
+        &self,
+        code: &LinkedCode<'a>,
+        node: NodeId,
+        set: &AttrSet<'_>,
+    ) -> Option<SrcPos> {
+        let pos = self.set_pos(code, node, set);
+        let complete = set.attrs.iter().all(|def| !def.pos.is_none());
+        (complete && matches!(pos.source().kind(), SourceKind::Itself(_))).then_some(pos)
+    }
+
+    /// The position `pos` of the attribute `name`, which `node` defines: a set, or
+    /// a function with named arguments. Its `position_of` has to find `pos`.
+    pub(crate) fn attribute_pos(
+        &self,
+        code: &LinkedCode<'a>,
+        node: NodeId,
+        name: Symbol,
+        pos: Pos,
+    ) -> SrcPos {
+        if pos.is_none() || code.base.is_none() {
+            return SrcPos::NONE;
+        }
+        match Source::defined_by(GlobalNode(code.node_base + node.0)) {
+            Some(source) => SrcPos::new(source, name),
+            None => self.src_pos(code, pos),
+        }
     }
 
     /// Resolves a run-time position for messages.
@@ -1097,11 +1228,7 @@ impl<'a> Evaluator<'a> {
 
     #[inline]
     pub fn src_pos(&self, code: &LinkedCode<'a>, pos: Pos) -> SrcPos {
-        if pos.is_none() {
-            SrcPos::NONE
-        } else {
-            SrcPos(code.base + pos.0)
-        }
+        position_in(code.base, pos)
     }
 
     /// Whether `pos` is in one of the evaluator's own helper files, whose

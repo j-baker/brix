@@ -13,7 +13,7 @@ use thiserror::Error;
 
 use crate::ir::{
     AttrDef, AttrKind, AttrName, AttrSet, AttrsId, Code, DynamicAttrDef, Formal, Formals, Lambda,
-    LambdaId, LitId, Node, NodeId, Pos, Range, VarRef,
+    LambdaId, LitId, Node, NodeId, OptionalNode, Pos, Range, VarRef,
 };
 use crate::stack::{STACK_RED_ZONE, STACK_SEGMENT};
 use crate::symbol::{Symbol, SymbolTable};
@@ -78,7 +78,17 @@ pub fn compile(
     symbols: &mut SymbolTable<'_>,
     base_env: &StaticEnv<'_>,
 ) -> Result<Code, CompileError> {
+    compiled(expr, symbols, base_env).map(|compiler| compiler.code)
+}
+
+fn compiled<'s, 'a>(
+    expr: &Expr,
+    symbols: &'s mut SymbolTable<'a>,
+    base_env: &StaticEnv<'_>,
+) -> Result<Compiler<'s, 'a>, CompileError> {
     let mut compiler = Compiler {
+        #[cfg(test)]
+        scopes: recording::Recording::default(),
         symbols,
         code: Code {
             root: NodeId(0),
@@ -97,10 +107,12 @@ pub fn compile(
     compiler.intern_names(expr);
     let root = compiler.expr(expr, base_env, None)?;
     compiler.code.root = root;
-    Ok(compiler.code)
+    Ok(compiler)
 }
 
 struct Compiler<'s, 'a> {
+    #[cfg(test)]
+    scopes: recording::Recording,
     symbols: &'s mut SymbolTable<'a>,
     code: Code,
 }
@@ -272,9 +284,14 @@ impl Compiler<'_, '_> {
         env: &StaticEnv<'_>,
         name: Option<Symbol>,
     ) -> Result<NodeId, CompileError> {
-        stacker::maybe_grow(STACK_RED_ZONE, STACK_SEGMENT, || {
+        #[cfg(test)]
+        let started = self.scopes.variables.len();
+        let node = stacker::maybe_grow(STACK_RED_ZONE, STACK_SEGMENT, || {
             self.expr_inner(e, env, name)
-        })
+        })?;
+        #[cfg(test)]
+        self.scopes.node(node, recording::depth(env), started);
+        Ok(node)
     }
 
     fn expr_inner(
@@ -304,6 +321,8 @@ impl Compiler<'_, '_> {
                         name: self.symbols.name(name).into(),
                         pos: *pos,
                     })?;
+                #[cfg(test)]
+                self.scopes.variable(env, name);
                 self.push(Node::Var {
                     pos: *pos,
                     name,
@@ -326,7 +345,7 @@ impl Compiler<'_, '_> {
                     pos: *pos,
                     subject,
                     path,
-                    default,
+                    default: default.into(),
                 })
             }
             Expr::HasAttr { subject, path } => {
@@ -384,7 +403,7 @@ impl Compiler<'_, '_> {
                     attrs,
                     body: NodeId(u32::MAX),
                     prev_with,
-                    parent_with,
+                    parent_with: parent_with.into(),
                 });
                 let new_env = StaticEnv::with(env, node);
                 let body = self.expr(body, &new_env, None)?;
@@ -540,14 +559,18 @@ impl Compiler<'_, '_> {
                             name: def.name.as_bytes().into(),
                             pos: def.pos,
                         })?;
-                    (
-                        AttrKind::Inherited,
-                        self.push(Node::Var {
-                            pos: def.pos,
-                            name,
-                            var,
-                        }),
-                    )
+                    let node = self.push(Node::Var {
+                        pos: def.pos,
+                        name,
+                        var,
+                    });
+                    #[cfg(test)]
+                    {
+                        let started = self.scopes.variables.len();
+                        self.scopes.variable(env, name);
+                        self.scopes.node(node, recording::depth(env), started);
+                    }
+                    (AttrKind::Inherited, node)
                 }
                 AttrValue::InheritedFrom { index } => {
                     let subject = self.push(Node::InheritFrom {
@@ -556,15 +579,22 @@ impl Compiler<'_, '_> {
                     });
                     let start = self.code.attr_names.len() as u32;
                     self.code.attr_names.push(AttrName::Static(name));
-                    (
-                        AttrKind::InheritedFrom,
-                        self.push(Node::Select {
-                            pos: def.pos,
-                            subject,
-                            path: Range { start, len: 1 },
-                            default: None,
-                        }),
-                    )
+                    let node = self.push(Node::Select {
+                        pos: def.pos,
+                        subject,
+                        path: Range { start, len: 1 },
+                        default: OptionalNode::NONE,
+                    });
+                    #[cfg(test)]
+                    {
+                        // The scope of the `from` values has no `StaticEnv`.
+                        let depth = recording::depth(plain_env) + 1;
+                        let started = self.scopes.variables.len();
+                        self.scopes.variables.push((depth, *index));
+                        self.scopes.node(subject, depth, started);
+                        self.scopes.node(node, depth, started);
+                    }
+                    (AttrKind::InheritedFrom, node)
                 }
             };
             attrs.push(AttrDef {
@@ -642,7 +672,7 @@ impl Compiler<'_, '_> {
                     compiled.push(Formal {
                         pos: formal.pos,
                         name: s,
-                        default,
+                        default: default.into(),
                     });
                 }
                 Some(Formals {
@@ -713,4 +743,62 @@ fn enclosing_with_level(env: &StaticEnv<'_>) -> u32 {
         level += 1;
     }
     0
+}
+
+/// What the compiler knew about scopes when it resolved each variable. The
+/// garbage collector's free-variable sets are derived from the finished code
+/// (`code::free_variables`); tests compare them with this record, which is made
+/// in another way from another source.
+#[cfg(test)]
+pub(crate) mod recording {
+    use super::*;
+
+    #[derive(Default)]
+    pub(crate) struct Recording {
+        /// Every variable read, in the order the compiler met them, as the depth
+        /// of its scope below the outermost one and its slot there.
+        pub variables: Vec<(u32, u32)>,
+        /// For each node, the depth of the scope it is in, and which of
+        /// `variables` it and the nodes inside it read.
+        pub nodes: Vec<(NodeId, u32, std::ops::Range<usize>)>,
+    }
+
+    fn scopes<'e>(env: &'e StaticEnv<'e>) -> impl Iterator<Item = &'e StaticEnv<'e>> {
+        std::iter::successors(Some(env), |scope| scope.up)
+    }
+
+    pub(super) fn depth(env: &StaticEnv<'_>) -> u32 {
+        scopes(env).count() as u32 - 1
+    }
+
+    impl Recording {
+        /// Walks the scopes by itself instead of trusting `resolve_var` and the
+        /// links between `with` nodes.
+        pub(super) fn variable(&mut self, env: &StaticEnv<'_>, name: Symbol) {
+            let bound = scopes(env)
+                .filter(|scope| scope.is_with.is_none())
+                .find_map(|scope| Some((depth(scope), scope.find(name)?)));
+            match bound {
+                Some(variable) => self.variables.push(variable),
+                None => self.variables.extend(
+                    scopes(env)
+                        .filter(|scope| scope.is_with.is_some())
+                        .map(|scope| (depth(scope), 0)),
+                ),
+            }
+        }
+
+        pub(super) fn node(&mut self, node: NodeId, depth: u32, started: usize) {
+            self.nodes
+                .push((node, depth, started..self.variables.len()));
+        }
+    }
+
+    pub(crate) fn compile_recorded(
+        expr: &Expr,
+        symbols: &mut SymbolTable<'_>,
+        base_env: &StaticEnv<'_>,
+    ) -> Result<(Code, Recording), CompileError> {
+        compiled(expr, symbols, base_env).map(|compiler| (compiler.code, compiler.scopes))
+    }
 }

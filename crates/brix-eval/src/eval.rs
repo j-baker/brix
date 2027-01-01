@@ -670,7 +670,7 @@ impl<'a> Evaluator<'a> {
                             prev_with,
                             parent_with,
                             ..
-                        } => (pos, prev_with, parent_with),
+                        } => (pos, prev_with, parent_with.get()),
                         _ => unreachable!("with reference to a non-with node"),
                     };
                     let set = self.force_attrs(
@@ -1647,7 +1647,7 @@ impl<'a> Evaluator<'a> {
                             used += 1;
                             env2.set_slot(displ, a.value);
                         }
-                        None => match formal.default {
+                        None => match formal.default.get() {
                             Some(def) => env2.set_slot(
                                 displ,
                                 self.maybe_thunk(code, def, env2, LazySite::FormalDefault),
@@ -1794,7 +1794,7 @@ impl<'a> Evaluator<'a> {
             for (_, formal) in formals.in_id_order() {
                 match args.get(formal.name) {
                     Some(a) => attrs.push(*a),
-                    None if formal.default.is_none() => {
+                    None if !formal.default.is_some() => {
                         return Err(self.error_at(
                             ErrorKind::MissingArgument,
                             msg!("cannot evaluate a function that has an argument without a value ('", self.symbol_ident(formal.name), "')\nNix attempted to evaluate a function as a top level expression; in\nthis case it must have its arguments supplied either by default\nvalues, or passed explicitly with '--arg' or '--argstr'. See\nhttps://nix.dev/manual/nix/stable/language/syntax.html#functions."),

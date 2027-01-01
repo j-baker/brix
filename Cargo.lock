@@ -350,6 +350,7 @@ dependencies = [
 name = "brix-alloc"
 version = "0.1.0"
 dependencies = [
+ "brix-gc",
  "cc",
  "libc",
  "libmimalloc-sys",
@@ -525,6 +526,9 @@ dependencies = [
 [[package]]
 name = "brix-gc"
 version = "0.1.0"
+dependencies = [
+ "rustix",
+]
 
 [[package]]
 name = "brix-parallel"
@@ -567,6 +571,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
+ "zstd",
 ]
 
 [[package]]

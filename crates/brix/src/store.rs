@@ -437,7 +437,8 @@ pub(crate) mod daemon_build {
         // Input-addressed derivations know their output paths without the
         // daemon telling us; fill in whatever the results left out.
         for req in requests {
-            if let Some(StoreObject::Derivation(drv)) = view.object(&req.drv_path) {
+            if let Some(StoreObject::Derivation(stored)) = view.object(&req.drv_path) {
+                let drv = stored.read();
                 for name in &req.outputs {
                     if let Some(brix_store::DerivationOutput::InputAddressed(p)) =
                         drv.outputs.get(name)
@@ -556,7 +557,7 @@ pub(crate) mod daemon_build {
         let mut failure = None;
         let count = ordered.len();
         let mut to_add = ordered.into_iter().map(|(path, object)| {
-            path_to_add(store_dir, view, path, object).map_err(|e| {
+            path_to_add(view, path, object).map_err(|e| {
                 let stopped = std::io::Error::other(e.to_string());
                 failure = Some(e);
                 stopped
@@ -613,7 +614,7 @@ pub(crate) mod daemon_build {
         };
         match &object {
             StoreObject::Derivation(drv) => {
-                for input in drv.input_drvs.keys().chain(drv.input_srcs.iter()) {
+                for input in drv.input_drvs().iter().chain(drv.input_srcs()) {
                     dependency_order(input, objects, ordered);
                 }
             }
@@ -631,7 +632,6 @@ pub(crate) mod daemon_build {
     /// without signatures, which the daemon checks against its contents),
     /// and its NAR.
     fn path_to_add<'a>(
-        store_dir: &StoreDir,
         view: &'a dyn EvalStoreView,
         path: StorePath,
         object: StoreObject,
@@ -668,10 +668,7 @@ pub(crate) mod daemon_build {
             })
         };
         match object {
-            StoreObject::Derivation(drv) => {
-                let contents = drv.to_aterm(store_dir)?;
-                text(path, contents, drv.references())
-            }
+            StoreObject::Derivation(drv) => text(path, drv.to_aterm(), drv.references()),
             StoreObject::Text {
                 contents,
                 references,

@@ -233,7 +233,7 @@ pub fn build(ctx: &Ctx<'_>) -> Result<()> {
                         // `DerivedPath::Built::toJSON` asks the daemon for the
                         // output map (`queryPartialDerivationOutputMap`),
                         // which fails for a derivation it does not have.
-                        if session.derivation(drv_path).is_none()
+                        if !session.has_derivation(drv_path)
                             && !session.store_is_valid_path(drv_path)?
                         {
                             return Err(CliError::msg(format!(

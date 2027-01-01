@@ -57,7 +57,7 @@ tar = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 xz2 = { version = "0.1", optional = true }
 bzip2 = { version = "0.6", optional = true }
-zstd = { version = "0.13", optional = true }
+zstd = { workspace = true, optional = true }
 zip = { version = "4", optional = true, default-features = false, features = ["deflate"] }
 gix = { version = "0.74", optional = true, default-features = false, features = ["blocking-network-client", "revision", "status"] }
 # gix's HTTP transport without a backend of its own: Git over HTTP(S)

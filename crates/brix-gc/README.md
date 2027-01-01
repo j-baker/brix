@@ -3,8 +3,8 @@
 A precise, single-threaded generational collector used by the managed brix evaluator.
 The `raw` module handles descriptor-driven heterogeneous objects and interior
 pointers; `roots` provides stable scoped slots, registered vectors and owning
-leases. The evaluator supplies exact layouts and safe rooted views. It has no
-dependencies.
+leases. The evaluator supplies exact layouts and safe rooted views. Its one
+dependency is `rustix`, for the system calls behind the heap's address range.
 
 ## Evaluator backend
 
@@ -27,9 +27,13 @@ reused through an intrusive free list.
 Minor collections trace roots, modified old objects, and nursery survivors.
 They do not trace or move the rest of the old graph. The evaluator records
 managed-edge mutations with an allocation-free write barrier; dirty pages
-identify the old slots to trace. Since every young survivor is promoted, the
-remembered set can be cleared after each successful collection. Unreachable
-old objects, including their weak identities, can remain until a major GC.
+identify the old slots to trace. Parallel mutators cannot reach the old
+generation's metadata, so they log the owners they write to for the next
+collection; `range::may_be_old` lets them leave out young ones, which are
+traced anyway. It reads one bit for each 64 KiB block. Since every young
+survivor is promoted, the remembered set can be cleared after each successful
+collection. Unreachable old objects, including their weak identities, can remain
+until a major GC.
 
 Compacting major collections mark the full graph, compute forwarding destinations,
 rewrite roots and live edges, repair weak references, drop dead owners, then
@@ -41,16 +45,98 @@ of occupied slot capacity survives; it compacts when more is dead. Empty
 slabs are returned in either case, and later promotions reuse swept holes.
 Explicit `collect()` always compacts. Old addresses are not stable API identities.
 
+### Address range
+
+Nursery chunks, slabs and large objects are runs of whole 64 KiB blocks from one
+range of addresses, 4 GiB to 32 GiB (`src/range.rs`). The process reserves it
+once, without using memory, and all its heaps share it. Every object can then be
+named by `address >> 3` in 32 bits (`src/compressed.rs`). The evaluator's
+attributes, environments, applications, lists and tree nodes store their edges
+like that, and it gives every kind an alignment of 8. The price is a limit
+of 28 GiB on all heaps together, and a heap at a predictable address.
+
+Single blocks come from the bottom of the range and longer runs from the top, so
+that freed slabs leave no holes where a large object could have gone. At the end
+of a collection the nursery chunks that the next nursery will fill are kept, and
+all other free blocks lose their memory, unless it is less than 16 MiB. If part of
+the range is taken, the free 1 GiB pieces are used; under `ulimit -v` the range is
+at most half of what the limit leaves.
+
+A collection needs free blocks for copies of all young objects, so a heap that
+used up its blocks could not collect even pure garbage. An embedder therefore
+calls `RawHeap::claim` before it allocates (`src/raw/claims.rs`). When memory gets
+short, nursery chunks become a single block, so that many mutators can claim a few
+each. When too little would stay free even so, the embedder compacts and calls
+`claim_after_compaction`, which fails if the heap is then still as good as full:
+with the evaluator's settings, if about 1 GiB more than the next collection can
+need is not free. A collection with several workers that lacks the blocks for the
+slabs they would fill in part runs with one. `Error::AddressSpace` says how
+much was needed, what was left, whether the total or the largest piece was short,
+and why the range is as large as it is. `Config::block_limit_bytes` limits one
+heap in the same way, for tests.
+
+The range supports 64-bit Linux. wasm, and builds with the `global-alloc`
+feature, take the same memory from the global allocator instead. The feature is
+for brix-gc alone: an evaluator that stores compressed pointers does not build
+with it.
+
+The global allocator pre-faults large allocations but does not see this memory,
+so `brix-alloc` installs a function that the heap calls for new nursery chunks.
+
+### Pruned collections
+
+`RawHeap::collect_pruned` lets an embedder treat the fields of some kinds as
+weak edges in a collection, and keep only those something asked for. The
+evaluator does so for environments: a thunk or function asks for the variables
+its code can read (`brix-eval/src/managed_heap/environments.rs`), so an
+unevaluated thunk no longer holds everything that was in scope. `Pruning` names
+the kinds, a context the descriptors can read through `Tracer::pruning`, a
+`relink` callback, and whether minor collections prune too.
+
+While marking, the descriptor of a pruned kind visits only the edges it always
+keeps and writes nothing. Whoever wants a field relocates its value through the
+surviving copy, without storing the result; several workers may be reading the
+same object. `Tracer::claim_all_fields` sets a bit in the old slot's flag byte
+and returns whether the caller was first, so that requests for whole chains stop
+where another has been. After marking, and before a compaction is planned,
+`relink` runs once for each surviving object of those kinds and gives every
+field its value's address, or a placeholder if `Relink::lookup` finds the value
+dead. That lookup tries the old page once, then the nursery, allocates nothing
+and cannot fail. A panic in a pruned mark or in the relink pass aborts the
+process: the graph is half rewritten by then.
+
+A major collection weakens the fields of every object of those kinds. A minor
+one weakens those of the objects it promotes, so that what only an unread field
+holds is never promoted; older objects keep all their fields. Requests stop at
+the first object that is not weakened (`Tracer::weakens`). An old object that
+was written to is traced in full (`Tracer::is_remembered`), and if it was given
+a young parent, it requests everything above it: unchanged owners of the old
+object, which the collection does not see, can reach that parent. The relink
+pass of a minor walks the nursery's index to find what was promoted, and looks
+at no old page. An object promoted while running code uses it is kept whole
+until the next major.
+
+Without a `Pruning`, collections run as before, with no relink pass. `Stats` counts `pruned_fields`, `pruning_steps`,
+`pruning_requests` and `relink_time`, and `last_major_live_bytes` tells what the
+last major kept. `trace_collections` prints them for each collection.
+
+### Relocation
+
 The raw root callback runs twice during a compacting collection. Each root slot
 and descriptor field must be visited exactly once per pass, and callbacks
 must not dereference rewritten edges: final destinations are populated after
 pointer repair. All promotion capacity and scratch are reserved before roots
 change. A failed reservation leaves the graph intact but can retain empty
-reserved slabs. Minor scratch scales with the nursery. A bitmap records which
-objects have been forwarded; their retired source payloads hold the destination
-pointers. Fixed objects smaller than a pointer use a separate forwarding table.
+reserved slabs. Minor scratch scales with the nursery, and is allocated when
+memory use peaks, so it is kept to about 2 bytes per small object. A bitmap
+records which objects have been forwarded, and with several workers a second
+one which have been claimed for copying; retired source payloads hold the
+destination pointers. Fixed objects smaller than a pointer use a separate forwarding table.
 Variable-object boundaries use a bitmap and prefix counts for constant-time
-interior lookup. The segmented mark stack reserves its worst-case capacity
+interior lookup, 16 bytes per 512 bytes of nursery; an object's length is read
+from its size prefix. What slabs record per slot is in zeroed mappings that
+neighbouring slabs share: most slabs that were reserved stay empty, and theirs
+is never touched. The segmented mark stack reserves its worst-case capacity
 before tracing but initializes only pushed entries, and queued slab/slot IDs
 avoid another address lookup when popped. Major scratch additionally reserves
 one forwarding word per old slot, initialized only when compacting.
@@ -62,6 +148,9 @@ offsets. The descriptor's size and alignment must
 exactly match `T`, and the pointer must denote an object of `KIND`, not an
 interior address. It shares forwarding metadata with generic tracing. Evaluator
 cell fields use this path; variable layouts and slices use ordinary relocation.
+`relocate_compressed` and `relocate_compressed_any` are the same two for fields
+of four bytes. They abort the process if the new address could not be stored,
+since unwinding would leave the graph half rewritten.
 
 `roots` supplies stable scoped slots, rooted vectors, and owning leases.
 Registering a persistent root reuses free entries in constant time; dropping
@@ -70,7 +159,7 @@ buffer in each frame; cleanup resets one cursor, and tracing visits only its
 initialized slots. The evaluator's safe API prevents borrowed heap views from
 crossing collection and rejects handles from other runtimes.
 
-`Config::threshold_bytes` is the initial nursery trigger, 4 GiB in the
+`Config::threshold_bytes` is the initial nursery trigger, 2 GiB in the
 facade (1 MiB in the raw default). After the first successful collection,
 `Config::steady_threshold_bytes` replaces it: the facade uses 512 MiB;
 the raw default is `None`, which retains the initial threshold. Old objects
@@ -79,11 +168,12 @@ the nursery phase. The larger initial nursery avoids collection for short
 evaluations; the smaller steady nursery bounds collection scratch and the
 temporary overlap between young payloads and their promotion destinations.
 Automatic collection runs a major cycle once old occupancy reaches its
-budget. After a major cycle, its live-size multiplier grows from 2 to 4 to 8
+budget, `Config::major_threshold_bytes` (4 GiB in the facade; by default the
+initial nursery trigger). After a major cycle, its live-size multiplier grows from 2 to 4 to 8
 when at least 75% of examined old occupancy survives, and resets to 2 when
 more garbage is reclaimed. With a steady nursery configured, additional old
-growth is capped at the initial nursery allowance between major collections.
-The configured threshold remains a minimum. Explicit `collect()` always
+growth between major collections is capped at that budget, which also
+remains a minimum. Explicit `collect()` always
 collects both generations. These are soft triggers, not memory limits.
 `Stats` separates minor/major counts and time, promoted and compacted bytes,
 and reports total

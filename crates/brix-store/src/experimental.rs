@@ -65,6 +65,17 @@ impl XpSettings {
     /// No feature enabled, which is Nix's default.
     pub const NONE: XpSettings = XpSettings { enabled: 0 };
 
+    /// Every feature enabled: for reading back what was checked already.
+    pub(crate) const ALL: XpSettings = {
+        let mut all = XpSettings::NONE;
+        let mut i = 0;
+        while i < Xp::ALL.len() {
+            all = all.with(Xp::ALL[i]);
+            i += 1;
+        }
+        all
+    };
+
     /// The store's features among the enabled `names` (the
     /// `experimental-features` setting). Features the store code does
     /// not check are not its concern and are left out.

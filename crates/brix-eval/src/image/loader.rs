@@ -22,9 +22,8 @@ use super::{codec, ImageError};
 use crate::code::LinkedCode;
 use crate::error::{ErrorKind, SourceInfo};
 use crate::evaluator::Evaluator;
-use crate::ir::Origin;
+use crate::ir::{Origin, Pos};
 use crate::symbol::Symbol;
-use crate::value::SrcPos;
 use crate::Result;
 
 /// Something that owns image bytes: a memory map, an aligned buffer.
@@ -1307,16 +1306,14 @@ fn module_error(
         ArchivedModuleError::UndefinedVariable { name, pos } => {
             // Registered like a parsed file, so the position resolves.
             let (_, base) = ev.register_source_lazy(origin, len, lines, loader);
-            let p = pos.to_native();
-            let at = if p == u32::MAX {
-                SrcPos::NONE
-            } else {
-                SrcPos(base + p.min(len))
+            let pos = match pos.to_native() {
+                u32::MAX => Pos::NONE,
+                offset => Pos(offset.min(len)),
             };
             ev.error_at(
                 ErrorKind::UndefinedVar,
                 crate::compile::undefined_variable(name.as_slice()),
-                at,
+                crate::evaluator::position_in(base, pos),
             )
         }
     }

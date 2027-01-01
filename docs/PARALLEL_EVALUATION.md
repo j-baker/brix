@@ -21,9 +21,10 @@ once, before constructing the session. Other commands continue using the serial
 backend. Rust callers can select the parallel packages explicitly, aliasing
 their dependencies as `brix_eval` or `brix`.
 
-Serial cells remain 16 bytes. Serial counters, metadata cells, reference counts,
+Cells are the same 8 bytes in both builds; the serial one reads and writes them
+without atomic operations. Serial counters, metadata cells, reference counts,
 arena allocation, and root frames keep their ordinary unsynchronized types.
-There is no per-force mode branch, atomic publication word, GC rendezvous poll,
+There is no per-force mode branch, atomic cell, GC rendezvous poll,
 or worker pool in the serial evaluator. Building both variants increases binary
 size and compilation/linking work; this is the tradeoff for retaining a
 statically specialized serial path.
@@ -41,15 +42,25 @@ callbacks can reenter their worker's evaluator, but cannot spawn a nested batch
 through `GcCallContext`. A worker blocked on a thunk does not execute another
 job on its stack.
 
-A parallel cell is also 16 bytes. Its first word is atomic and holds both the
-value's tag and the publication state, in the bytes a serial cell leaves
-unused; a four-byte code node and the eight-byte payload follow.
-The states are suspended, running with a worker owner, and ready. Claiming a
-thunk uses an acquire CAS; its owner publishes an initialized immutable payload
-with release ordering, changing the tag and the state together. Readers
-acquire the ready state before accessing the payload. A running cell reads as
-a blackhole but keeps its suspension in place, which the collector still
-traces. Failed evaluation is memoized too, but consumers receive separate
+A cell is one 64-bit word with the kind of the value, the node of a thunk or
+function, and a 4-byte pointer (`managed_heap/cell_word.rs`). That is all there is
+to read or to publish, so workers need no state in which a cell is half written:
+
+- **Read**: one acquire load. It gives a value, which is final, a suspension, or a
+  cell that is being evaluated, which reads as a blackhole.
+- **Claim** a suspension: a compare-and-swap of the whole word for one with the
+  worker's number. The cell no longer refers to anything then; the worker has the
+  suspension, and its roots keep that alive.
+- **Wait**: set a bit in the running cell, under the lock of the wait registry.
+- **Publish** a result, or give the suspension back: one release swap. The word it
+  replaces says whether anybody waits.
+
+`managed_heap/cell.rs` has these operations, and nothing else touches a cell.
+Numbers that do not fit in the word, every float and integers of more than 60 bits,
+are in an object of their own, allocated before the cell is published. So are the
+node and environment of a closure in a program of more than 2^27 nodes.
+
+Failed evaluation is memoized too, but consumers receive separate
 error snapshots before adding propagation traces. Cancellation and panic restore
 the original suspension and wake waiters instead of memoizing an interruption.
 
@@ -83,6 +94,23 @@ roots, weak identities and the weak table of large string blocks
 only for a lookup or an insertion. The nursery chunks it emptied go to a pool every
 worker's nursery refills from, so they are not returned to the allocator
 and faulted in again. All workers reload pointers after resuming.
+
+All workers also share the table that numbers the store paths in string contexts
+(`context_table.rs`). Reading a path by its number takes no lock. Finding a
+path's number takes one of 64 read-write locks for reading, and only a path not
+met before takes it for writing. No lock is held across a safepoint.
+
+Collections keep only the variables that live thunks and functions can read.
+The free-variable sets belong to the shared heap, behind a mutex the
+coordinator holds for the whole collection. It adds the files loaded since the
+last collection before it touches a root, and collector threads then only read
+them. While they mark, no environment they may clear is written, since closures
+on other threads are reading it. A minor collection does write old environments
+that have changed, and so closures never read one that did not move; a closure
+without a known set claims each environment of its chain with an atomic bit,
+and only the thread that set the bit goes on to the parent. Relinking
+environments afterwards is divided by page, or by nursery chunk in a minor
+collection, and each is written by one thread.
 
 Compiler/source metadata and virtual-store/host caches are synchronized in the
 parallel build. Compiler writes use a reentrant metadata gate. Hot closure,

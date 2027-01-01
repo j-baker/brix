@@ -7,10 +7,11 @@ use brix_syntax::float::format_g;
 use brix_syntax::printer::{print_attribute_name, print_identifier, print_literal_string};
 use bstr::BString;
 
+use crate::context_table::ContextItem;
 use crate::error::{msg, ErrorKind};
 use crate::managed_bindings as bindings;
 use crate::managed_builtins::coerce;
-use crate::managed_builtins_strings::{self as strings, OwnedContext};
+use crate::managed_builtins_strings as strings;
 use crate::managed_eval::Machine;
 use crate::managed_heap::{BindingsRoot, CellRoot, Identity, Roots, ValueRoot, ValueView, Visited};
 use crate::managed_language::Language;
@@ -39,7 +40,7 @@ fn position<'h>(l: &Language<'_>, m: &Machine<'h>, value: ValueRoot<'_, 'h>) -> 
 fn text<'h>(l: &Language<'_>, m: &Machine<'h>, value: ValueRoot<'_, 'h>) -> Result<Vec<u8>> {
     let (mut bytes, context) = strings::snapshot(m, value);
     for entry in context {
-        if let OwnedContext::LazyHash { offset, tree } = entry {
+        if let ContextItem::LazyHash { offset, tree } = entry {
             let path = l.legacy().materialize(crate::lazy_tree::LazyTreeId(tree))?;
             let offset = offset as usize;
             bytes[offset..offset + crate::lazy_tree::HASH_LEN]
@@ -671,9 +672,10 @@ pub(crate) fn to_owned_value<'h>(
                         ValueView::String(_) => {
                             let bytes = text(l, m, value)?;
                             let (_, mut context) = strings::snapshot(m, value);
-                            context.retain(|c| !matches!(c, OwnedContext::LazyHash { .. }));
-                            strings::resolve_context(l, &mut context)?;
-                            let context = strings::borrowed_context(&context)?
+                            context.retain(|c| !c.is_lazy_hash());
+                            let table = m.heap.context_table();
+                            strings::resolve_context(l, table, &mut context)?;
+                            let context = strings::borrowed_context(table, &context)?
                                 .iter()
                                 .map(|c| c.encode())
                                 .collect();
@@ -762,7 +764,7 @@ mod tests {
                     brix_gc::Config { workers: 0,
                         chunk_bytes: 256,
                         steady_threshold_bytes: None, trace_collections: false, threshold_bytes: 1024,
-                        stress,
+                        stress, ..brix_gc::Config::default()
                     },
                     |heap| {
                         let mut machine = Machine::new(heap);
@@ -822,7 +824,7 @@ mod tests {
             let old = crate::Evaluator::new(&old_arena, crate::Config::default(), &host);
             let expected = old.to_owned_value(old.alloc_cell(old.eval_str(source.as_bytes(), "/").unwrap())).unwrap();
             let language = Language::new(crate::Evaluator::new(&new_arena, crate::Config::default(), &host));
-            with_owned_heap(brix_gc::Config { workers: 0, chunk_bytes: 256, steady_threshold_bytes: None, trace_collections: false, threshold_bytes: 1024, stress: true }, |heap| {
+            with_owned_heap(brix_gc::Config { workers: 0, chunk_bytes: 256, steady_threshold_bytes: None, trace_collections: false, threshold_bytes: 1024, stress: true, ..brix_gc::Config::default() }, |heap| {
                 let mut machine = Machine::new(heap);
                 machine.with_roots(|machine, roots| {
                     let value = language.eval_str(machine, roots, source.as_bytes(), "/").unwrap();
@@ -882,6 +884,7 @@ mod tests {
                 trace_collections: false,
                 threshold_bytes: 1024,
                 stress: true,
+                ..brix_gc::Config::default()
             },
             |heap| {
                 let mut machine = Machine::new(heap);
@@ -908,13 +911,10 @@ mod tests {
                         ..Default::default()
                     };
                     assert!(print_value(&language, machine, roots, cell, &options).is_err());
-                    let invalid = strings::string(
-                        machine,
-                        roots,
-                        b"text",
-                        &[OwnedContext::Opaque(vec![255])],
-                    )
-                    .unwrap();
+                    let not_utf8 = machine.heap.context_table().path_from_text(&[255]);
+                    let invalid =
+                        strings::string(machine, roots, b"text", &[ContextItem::Opaque(not_utf8)])
+                            .unwrap();
                     let invalid_cell = allocation(machine.heap.cell(roots, invalid)).unwrap();
                     assert_eq!(print_for_error(&language, machine, invalid), b"\"text\"");
                     assert!(to_owned_value(&language, machine, roots, invalid_cell).is_err());

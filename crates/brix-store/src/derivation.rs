@@ -311,6 +311,22 @@ impl Derivation {
         Ok(s)
     }
 
+    /// Whether parsing the ATerm text gives this derivation back. Nix
+    /// prints the store directory, the platform and the output names as
+    /// they are, but resolves escapes in every string it parses: a `"` or
+    /// a `\` in one of those makes a text that reads as something else
+    /// or not at all.
+    pub(crate) fn aterm_reads_back(&self, store: &StoreDir) -> bool {
+        let unambiguous = |s: &[u8]| !s.iter().any(|b| matches!(b, b'"' | b'\\'));
+        unambiguous(store.as_str().as_bytes())
+            && unambiguous(&self.platform)
+            && self
+                .outputs
+                .keys()
+                .chain(self.input_drvs.values().flatten())
+                .all(|name| unambiguous(name))
+    }
+
     /// A generous estimate of the ATerm text length, so that one
     /// reservation covers the whole serialisation.
     fn aterm_len_hint(&self, store: &StoreDir) -> usize {
@@ -769,8 +785,8 @@ impl Derivation {
     /// env vars, so the derivation is written out once, with those parts
     /// side by side and the output env vars left as gaps, and each text
     /// is hashed from its pieces. The returned [`FilledLayout`] hashes
-    /// the third text on demand from `scratch`, which must not be
-    /// changed in between.
+    /// the third text, and assembles the second, on demand from
+    /// `scratch`, which must not be changed in between.
     ///
     /// Returns `None`, with the derivation untouched, when the
     /// derivation is not of that shape or an input is deferred; the
@@ -863,6 +879,7 @@ impl Derivation {
         let layout = FilledLayout {
             full_outputs,
             hashed_inputs,
+            path_inputs,
             rest,
             gaps,
             values,
@@ -870,7 +887,7 @@ impl Derivation {
         let text: &[u8] = scratch;
         let text_hash = hash_pieces(
             text,
-            &[layout.full_outputs.clone(), path_inputs],
+            &[layout.full_outputs.clone(), layout.path_inputs.clone()],
             &layout.rest,
             &layout.gaps,
             |i| &text[layout.values[i].clone()],
@@ -885,6 +902,7 @@ impl Derivation {
 pub(crate) struct FilledLayout {
     full_outputs: std::ops::Range<usize>,
     hashed_inputs: std::ops::Range<usize>,
+    path_inputs: std::ops::Range<usize>,
     /// From the end of the input derivations to the end of the text,
     /// without the output env vars' values.
     rest: std::ops::Range<usize>,
@@ -906,10 +924,46 @@ impl FilledLayout {
             |i| &scratch[self.values[i].clone()],
         )
     }
+
+    /// The filled-in derivation's ATerm text ([`Derivation::to_aterm`]).
+    pub(crate) fn text(&self, scratch: &[u8]) -> Vec<u8> {
+        // `scratch` holds more than the text: both forms of the inputs.
+        let mut text = Vec::with_capacity(scratch.len());
+        for_each_piece(
+            scratch,
+            &[self.full_outputs.clone(), self.path_inputs.clone()],
+            &self.rest,
+            &self.gaps,
+            |i| &scratch[self.values[i].clone()],
+            |piece| text.extend_from_slice(piece),
+        );
+        text
+    }
 }
 
-/// sha256 of the ranges `head` of `bytes`, then of `rest` with `fill(i)`
-/// inserted at the `i`th of the (ascending) offsets `gaps`.
+/// The ranges `head` of `bytes`, then `rest` with `fill(i)` inserted at
+/// the `i`th of the (ascending) offsets `gaps`, piece by piece.
+fn for_each_piece<'t>(
+    bytes: &'t [u8],
+    head: &[std::ops::Range<usize>],
+    rest: &std::ops::Range<usize>,
+    gaps: &[usize],
+    fill: impl Fn(usize) -> &'t [u8],
+    mut piece: impl FnMut(&'t [u8]),
+) {
+    for range in head {
+        piece(&bytes[range.clone()]);
+    }
+    let mut pos = rest.start;
+    for (i, &gap) in gaps.iter().enumerate() {
+        piece(&bytes[pos..gap]);
+        piece(fill(i));
+        pos = gap;
+    }
+    piece(&bytes[pos..rest.end]);
+}
+
+/// sha256 of the pieces [`for_each_piece`] visits.
 fn hash_pieces<'t>(
     bytes: &'t [u8],
     head: &[std::ops::Range<usize>],
@@ -918,16 +972,7 @@ fn hash_pieces<'t>(
     fill: impl Fn(usize) -> &'t [u8],
 ) -> Hash {
     let mut hasher = Hasher::new(HashAlgo::Sha256);
-    for range in head {
-        hasher.update(&bytes[range.clone()]);
-    }
-    let mut pos = rest.start;
-    for (i, &gap) in gaps.iter().enumerate() {
-        hasher.update(&bytes[pos..gap]);
-        hasher.update(fill(i));
-        pos = gap;
-    }
-    hasher.update(&bytes[pos..rest.end]);
+    for_each_piece(bytes, head, rest, gaps, fill, |piece| hasher.update(piece));
     hasher.finish().0
 }
 

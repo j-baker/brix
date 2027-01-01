@@ -1,7 +1,8 @@
 //! Tests for background sparks (see `parallel::sparks`).
 
 use super::*;
-use crate::{Arena, Config, Host};
+use crate::{Arena, Config, Host, PruneEnvironments};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -233,4 +234,110 @@ fn a_diverging_spark_does_not_hold_up_an_error_or_outlive_the_batch() {
         job(&mut ev, br#""${toString 1} ${toString 2}""#).unwrap(),
         b"1 2"
     );
+}
+
+/// A spark claims a dependency, collections run while it works, and it gives the
+/// thunk back at a `trace`. The next collection treats it like any other thunk
+/// again, so it must have come back with all its variables.
+#[test]
+fn a_thunk_given_back_after_a_collection_still_has_its_variables() {
+    let source = derivation(&format!(
+        r#"let
+            dep = {DEPENDENCY};
+            late = name: let
+                unused = throw "unused";
+                suffix = "-${{name}}";
+                n = builtins.foldl' (a: b: a + b) 0 (builtins.genList (x: x) 2000);
+            in {{
+                outPath = builtins.seq n (builtins.trace "late ${{name}}"
+                    (dep "late${{suffix}}-${{toString n}}").outPath);
+            }};
+        in [ (builtins.pause "first") (late "a") (late "b") (dep "c") ]"#
+    ));
+    // Either every collection is a minor one, or every one is a major.
+    let run = |cores, minors| {
+        let arena = Arena::new();
+        let host = RecordingHost::default();
+        let evaluator = Evaluator::with_builtins(
+            &arena,
+            Config {
+                eval_cores: cores,
+                max_call_depth: 256,
+                check_free_variables: true,
+                prune_environments: if minors {
+                    PruneEnvironments::Always
+                } else {
+                    PruneEnvironments::InMajors
+                },
+                ..Default::default()
+            },
+            &host,
+            |ev| {
+                ev.add_primop("__pause", 1, &|_, _, _| unreachable!());
+            },
+        );
+        let mut ev = GcEvaluator::new(
+            evaluator,
+            GcConfig {
+                chunk_bytes: 4096,
+                // Until the first collection; also how large the old generation
+                // gets before a major one.
+                threshold_bytes: 1 << 30,
+                steady_threshold_bytes: Some(32 * 1024),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        if minors {
+            ev.collect_minor()
+        } else {
+            ev.collect()
+        }
+        .unwrap();
+        ev.register_callback("pause", move |cx, _, args| {
+            if cores > 1 {
+                let restored = cx.machine.heap.restored_late();
+                cx.blocking(|| {
+                    let until = Instant::now() + Duration::from_secs(30);
+                    while restored.load(Ordering::Relaxed) < 2 {
+                        assert!(
+                            Instant::now() < until,
+                            "thunks must be given back after a collection"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                });
+            }
+            // Clears what the thunks that were given back do not ask for, unless
+            // they are old and only young ones are looked at.
+            cx.collect_minor()?;
+            Ok(args[0].clone())
+        })
+        .unwrap();
+        let result = job(&mut ev, &source).map_err(|error| error.render(true));
+        let stats = ev.gc_stats();
+        let others = if minors {
+            stats.major_collections
+        } else {
+            stats.minor_collections
+        };
+        assert_eq!(others, 0);
+        if cores > 1 && !minors {
+            // `unused`, in a thunk that was given back. Not always in both: one
+            // spark can give back two nested thunks, which also ends the pause,
+            // and the other dependency may still be running then, with its whole
+            // environment.
+            assert!(stats.pruned_fields > 0);
+        }
+        let logs = host.0.lock().unwrap().clone();
+        (result, logs)
+    };
+    let serial = run(1, false);
+    assert!(serial.0.is_ok(), "{:?}", serial.0);
+    assert_eq!(serial.1.len(), 2, "one trace for each late dependency");
+    assert_eq!(run(1, true), serial);
+    for _ in 0..3 {
+        assert_eq!(run(4, false), serial);
+        assert_eq!(run(4, true), serial);
+    }
 }

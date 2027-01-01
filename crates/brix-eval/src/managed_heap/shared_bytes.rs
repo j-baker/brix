@@ -2,11 +2,11 @@
 //!
 //! A Nix program often builds the same large string many times: nixpkgs'
 //! buildRustCrate interpolates its phase scripts afresh on every call, and a
-//! flake check of a Rust workspace held tens of thousands of equal copies. A
-//! string header only points at its bytes, and bytes are never written after
-//! their block is filled, so a new header can point at an equal block that
-//! exists already. Sharing is invisible to Nix, and contexts are not involved:
-//! they belong to the header.
+//! flake check of a Rust workspace held tens of thousands of equal copies. Large
+//! texts are therefore not inside their strings (see `strings`) but in byte
+//! blocks, which are never written after they are filled, and a new string can
+//! refer to an equal block that exists already. Sharing is invisible to Nix, and
+//! contexts are not involved: each string has its own.
 //!
 //! Entries do not keep their blocks alive. As in `weak_seen`, a collection
 //! promotes every nursery survivor, and old-generation objects neither move nor
@@ -24,9 +24,9 @@ use xxhash_rust::xxh3::Xxh3Default;
 use super::heap_layout::RawSlice;
 use super::slice;
 
-/// Shorter strings are never looked up. They are most strings but few of the
-/// bytes, and the table would cost more than it saves: an entry to record and
-/// rekey for each, and a hash where a short copy is enough.
+/// Shorter strings are never looked up, and have their text inside. They are most
+/// strings but few of the bytes, and the table would cost more than it saves: an
+/// entry to record and rekey for each, and a hash where a short copy is enough.
 pub(super) const MIN_SHARED_BYTES: usize = 2 << 10;
 
 #[derive(Default)]
@@ -156,6 +156,7 @@ impl SharedBytes {
 mod tests {
     use super::super::*;
     use super::*;
+    use crate::context_table::ContextItem;
 
     /// Never collects by itself.
     fn quiet() -> Config {
@@ -209,7 +210,7 @@ mod tests {
         tree: u32,
     ) -> ValueRoot<'r, 'h> {
         let context = heap
-            .contexts(roots, &[ContextInput::LazyPath(tree)])
+            .contexts(roots, &[ContextItem::LazyPath(tree)])
             .unwrap();
         heap.string_with_context(roots, bytes, context).unwrap()
     }
@@ -220,8 +221,9 @@ mod tests {
         };
         string
             .contexts()
-            .map(|context| match context {
-                ContextView::LazyPath(tree) => tree,
+            .iter()
+            .map(|context| match *context {
+                ContextItem::LazyPath(tree) => tree,
                 other => panic!("unexpected context {other:?}"),
             })
             .collect()
@@ -248,7 +250,7 @@ mod tests {
                     .map(|part| heap.string(roots, part).unwrap())
                     .collect();
                 let split = heap.space_usage()[BYTES].1;
-                assert!(split > used);
+                assert_eq!(split, used, "short texts are inside their strings");
                 let second = heap.concat_strings(roots, &parts, &[]).unwrap();
                 let third = heap.string(roots, &bytes).unwrap();
                 assert_eq!(heap.space_usage()[BYTES].1, split, "no second copy");
@@ -298,8 +300,9 @@ mod tests {
                 let ValueView::String(string) = heap.view(impostor) else {
                     panic!("string")
                 };
-                // SAFETY: the view is current; the block is only recorded.
-                let block = unsafe { string.pointer.as_ref().bytes };
+                // The view is current, and the block is only recorded.
+                let bytes = string.bytes();
+                let block = RawSlice::new(NonNull::from(bytes).cast(), bytes.len());
                 for concatenate in [true, false] {
                     heap.with_shared_bytes(|table| table.insert(key, block));
                     let value = if concatenate {

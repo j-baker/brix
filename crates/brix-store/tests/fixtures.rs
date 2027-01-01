@@ -307,8 +307,8 @@ fn add_recursively_fused(
         .unwrap_or_else(|e| panic!("{base}: {e}"));
     assert_eq!(added, path, "{base}: derivation path differs");
     assert_eq!(
-        store.derivation(&added),
-        Some(&original),
+        store.derivation(&added).map(|stored| stored.read()),
+        Some(original),
         "{base}: filling in output paths differs from Nix"
     );
     path
@@ -340,7 +340,7 @@ fn derivation_depending_on_ca_outputs_is_deferred() {
     let ca = add_recursively(&mut store, &all, case_path("contentAddressed").as_str());
     let ca_flat = add_recursively(&mut store, &all, case_path("caFlat").as_str());
     let plain = add_recursively(&mut store, &all, case_path("plain").as_str());
-    let plain_out = store.derivation(&plain).unwrap().outputs[b"out".as_slice()]
+    let plain_out = store.derivation(&plain).unwrap().read().outputs[b"out".as_slice()]
         .path(store.store_dir(), "plain", b"out")
         .unwrap()
         .unwrap();

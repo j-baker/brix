@@ -1651,7 +1651,10 @@ rec {
             name = "brix-store";
             packageId = "brix-store";
             usesDefaultFeatures = false;
-            features = [ "std-fs" ];
+            features = [
+              "std-fs"
+              "compress"
+            ];
           }
           {
             name = "brix-syntax";
@@ -1738,6 +1741,10 @@ rec {
         };
         libName = "brix_alloc";
         dependencies = [
+          {
+            name = "brix-gc";
+            packageId = "brix-gc";
+          }
           {
             name = "libc";
             packageId = "libc";
@@ -2660,9 +2667,27 @@ rec {
           src = localCrate.src;
         };
         libName = "brix_gc";
+        dependencies = [
+          {
+            name = "rustix";
+            packageId = "rustix";
+            usesDefaultFeatures = false;
+            target = { target, features }: (!(builtins.elem "wasm" target."family"));
+            features = [
+              "std"
+              "fs"
+              "mm"
+              "param"
+              "process"
+            ];
+          }
+        ];
         features = {
         };
-        resolvedDefaultFeatures = [ "trace-counts" ];
+        resolvedDefaultFeatures = [
+          "global-alloc"
+          "trace-counts"
+        ];
       };
       "brix-parallel" = rec {
         crateName = "brix-parallel";
@@ -2711,7 +2736,10 @@ rec {
             name = "brix-store";
             packageId = "brix-store";
             usesDefaultFeatures = false;
-            features = [ "std-fs" ];
+            features = [
+              "std-fs"
+              "compress"
+            ];
           }
           {
             name = "brix-syntax";
@@ -2839,6 +2867,11 @@ rec {
             name = "thiserror";
             packageId = "thiserror";
           }
+          {
+            name = "zstd";
+            packageId = "zstd";
+            optional = true;
+          }
         ];
         devDependencies = [
           {
@@ -2860,10 +2893,15 @@ rec {
           }
         ];
         features = {
-          "default" = [ "std-fs" ];
+          "compress" = [ "dep:zstd" ];
+          "default" = [
+            "std-fs"
+            "compress"
+          ];
           "std-fs" = [ "dep:rustix" ];
         };
         resolvedDefaultFeatures = [
+          "compress"
           "default"
           "std-fs"
         ];
@@ -12779,6 +12817,7 @@ rec {
           "alloc"
           "default"
           "fs"
+          "mm"
           "param"
           "process"
           "std"

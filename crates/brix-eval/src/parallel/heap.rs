@@ -5,14 +5,13 @@
 
 use super::*;
 use crate::parallel::{
-    publication::{Claim, State},
     wait::{WaitError, WaitRegistry},
     world::World,
-    WorkerId,
+    Claim, WorkerId,
 };
 use std::cell::{Cell as LocalCell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Keeps a value on cache lines of its own (processors fetch them in pairs).
@@ -25,14 +24,10 @@ struct Budget {
     allocated: OwnLine<AtomicUsize>,
     threshold: AtomicUsize,
     stress: bool,
-    /// Whether a collection may have promoted anything. Until then no store
-    /// can create an old-to-young edge, so mutators log none. Only the
-    /// coordinator's heap owns old objects: a worker cannot tell from its own.
-    old_exists: AtomicBool,
 }
 
 /// Owners a worker's barrier log keeps room for across collections (1 MiB).
-/// The start-up nursery is much larger than the steady one, so its log would
+/// A longer log, from a cycle that changed unusually many old objects, would
 /// otherwise stay allocated, mostly unused, for the rest of the run.
 const RETAINED_BARRIERS: usize = 1 << 17;
 
@@ -63,12 +58,14 @@ impl LocalRaw {
     // owners here (from `publish` and the shared `env_set`/`env_set_up`); the
     // rendezvous in `Shared::collect` replays them into the coordinator's
     // RawHeap before any tracing. No other code records or replays edges.
-    // Before the first promotion every owner is young, and a collection traces
-    // all reachable young objects, so there is nothing to record. The flag is
-    // set at a rendezvous, which every worker leaves through the world's
-    // mutex, and no caller reaches a safepoint between barrier and store.
+    // A collection traces every reachable young object, so only old owners need
+    // recording, and most are young: a thunk is usually evaluated soon after it
+    // was made. Only the coordinator's heap owns old objects, so a worker asks
+    // the address range. Its answer stays true until the next rendezvous, which
+    // every worker leaves through the world's mutex, and no caller reaches a
+    // safepoint between barrier and store.
     pub fn write_barrier(&mut self, owner: NonNull<u8>) {
-        if self.budget.old_exists.load(Ordering::Relaxed) {
+        if brix_gc::range::may_be_old(owner) {
             self.dirty.push(owner);
         }
     }
@@ -125,8 +122,18 @@ pub(super) struct Shared<'h> {
     /// for a lookup or an insertion, never across a safepoint, so the collector
     /// never waits for a stopped worker to release it.
     pub(super) shared_bytes: Mutex<SharedBytes>,
+    /// Locked by the coordinator for a whole collection, and by a worker only
+    /// before it evaluates anything.
+    pub(super) environments: Mutex<Environments>,
+    context_table: Arc<ContextTable>,
     config: Config,
     collections: AtomicUsize,
+    /// How many of them were asked to compact.
+    compactions: AtomicUsize,
+    /// How many thunks background work gave back after a collection had run
+    /// since it claimed them.
+    #[cfg(test)]
+    restored_late: Arc<AtomicUsize>,
     /// Every worker's nursery takes its chunks from this pool, which the
     /// coordinator's collections refill.
     spare: brix_gc::raw::SpareChunkPool,
@@ -145,6 +152,10 @@ impl DerefMut for Heap<'_> {
 }
 
 pub(super) unsafe fn new<'h>(config: Config, workers: usize) -> Result<Heap<'h>> {
+    let config = Config {
+        cell_kind: Some(CELL),
+        ..config
+    };
     let shared = Arc::new(Shared {
         world: World::new(workers),
         waits: Arc::new(WaitRegistry::new(workers)),
@@ -154,11 +165,15 @@ pub(super) unsafe fn new<'h>(config: Config, workers: usize) -> Result<Heap<'h>>
             allocated: OwnLine(AtomicUsize::new(0)),
             threshold: AtomicUsize::new(config.threshold_bytes),
             stress: config.stress,
-            old_exists: AtomicBool::new(false),
         }),
         shared_bytes: Mutex::default(),
+        environments: Mutex::new(Environments::new(&config)?),
+        context_table: Arc::new(ContextTable::new()),
         config,
         collections: AtomicUsize::new(0),
+        compactions: AtomicUsize::new(0),
+        #[cfg(test)]
+        restored_late: Arc::default(),
         spare: brix_gc::raw::SpareChunkPool::new(&config),
     });
     attach(shared, WorkerId::from_index(0))
@@ -173,6 +188,7 @@ fn attach<'h>(shared: Arc<Shared<'h>>, worker: WorkerId) -> Result<Heap<'h>> {
         } else {
             let mut raw =
                 RawHeap::with_spare_chunks(shared.config, &DESCRIPTORS, shared.spare.clone())?;
+            // SAFETY: as in the serial heap's `new_for_brand`.
             unsafe { raw.enable_parallel_tracing() };
             let storage = Arc::new(Storage(UnsafeCell::new(Local {
                 raw: LocalRaw {
@@ -193,6 +209,7 @@ fn attach<'h>(shared: Arc<Shared<'h>>, worker: WorkerId) -> Result<Heap<'h>> {
     Ok(Heap {
         storage,
         stress: shared.config.stress,
+        context_table: ContextTableHandle::new(shared.context_table.clone()),
         shared,
         mutator,
         empty_attrs: RefCell::new(None),
@@ -253,6 +270,17 @@ impl<'h> Heap<'h> {
     pub(crate) fn collection_epoch(&self) -> usize {
         self.shared.collections.load(Ordering::Relaxed)
     }
+    #[cfg(test)]
+    pub(crate) fn restored_late(&self) -> Arc<AtomicUsize> {
+        self.shared.restored_late.clone()
+    }
+    /// A thunk claimed at the collection epoch `claimed` has been given back.
+    #[cfg(test)]
+    pub(crate) fn note_restored(&self, claimed: usize) {
+        if self.collection_epoch() != claimed {
+            self.shared.restored_late.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     pub fn set_background(&self, background: bool) {
         self.shared.waits.set_background(self.worker(), background);
     }
@@ -273,13 +301,63 @@ impl<'h> Heap<'h> {
         })
     }
 
-    /// An unevaluated thunk no worker has claimed (at this instant).
-    pub fn is_suspended(&self, cell: CellRoot<'_, 'h>) -> bool {
-        unsafe { cell.raw.read().as_ref().publication.state() == State::Suspended }
+    /// See the serial heap's method. A worker's nursery stays in its `Local`
+    /// after it has finished, so this misses nothing.
+    pub fn allocated_bytes(&mut self) -> usize {
+        let shared = self.shared.clone();
+        self.mutator.collect(|| {
+            let locals = shared.locals.lock().unwrap_or_else(|p| p.into_inner());
+            locals
+                .iter()
+                .flatten()
+                // SAFETY: every worker is stopped, as for `Shared::collect`.
+                .map(|local| unsafe { (*local.0.get()).raw.heap.allocated_bytes() })
+                .sum()
+        })
     }
 
-    pub fn claim(&self, cell: CellRoot<'_, 'h>) -> Claim {
-        unsafe { cell.raw.read().as_ref().publication.claim(self.worker()) }
+    /// The last resort before the heap counts as full.
+    pub(super) fn compact_for(&mut self, pending: usize) -> Result<()> {
+        let shared = self.shared.clone();
+        let storage = self.storage.clone();
+        let previous = shared.compactions.load(Ordering::Relaxed);
+        self.mutator.collect(|| {
+            // SAFETY: this worker's own storage, while every worker is stopped.
+            // `Shared::collect` borrows it too, but only until it returns.
+            let claim = |pending| unsafe { (*storage.0.get()).raw.claim(pending) };
+            // Workers run out of memory together. The first one compacts for all.
+            if shared.compactions.load(Ordering::Relaxed) != previous && claim(pending) {
+                return Ok(());
+            }
+            // SAFETY: as in `collect_generation`.
+            unsafe {
+                shared.collect(true)?;
+                // Nobody has had a chance to use the memory yet.
+                (*storage.0.get()).raw.claim_after_compaction(pending)
+            }
+        })
+    }
+
+    /// An unevaluated thunk no worker has claimed (at this instant).
+    pub fn is_suspended(&self, cell: CellRoot<'_, 'h>) -> bool {
+        unsafe { cell.raw.read().as_ref().is_suspended() }
+    }
+
+    /// Takes the suspension out of a cell, which then reads as a blackhole. Roots
+    /// what it takes, as the cell does not keep it alive any longer. Cannot
+    /// collect.
+    // barrier-audit: a running cell has no edge, so no barrier is required.
+    #[inline]
+    pub fn claim<'r>(
+        &self,
+        roots: &Roots<'r, 'h>,
+        cell: CellRoot<'_, 'h>,
+    ) -> Claim<Suspension<'r, 'h>> {
+        match unsafe { cell.raw.read().as_ref().claim(self.worker()) } {
+            Claim::Acquired(suspension) => Claim::Acquired(Suspension::root(roots, suspension)),
+            Claim::Running(owner) => Claim::Running(owner),
+            Claim::Ready => Claim::Ready,
+        }
     }
 
     pub fn wait_on(
@@ -289,7 +367,7 @@ impl<'h> Heap<'h> {
     ) -> std::result::Result<(), WaitError> {
         let shared = self.shared.clone();
         let ticket = shared.waits.register(self.worker(), owner, || unsafe {
-            cell.raw.read().as_ref().publication.mark_awaited(owner)
+            cell.raw.read().as_ref().mark_awaited(owner)
         })?;
         if let Some(ticket) = ticket {
             let _parked = self.mutator.park();
@@ -298,72 +376,26 @@ impl<'h> Heap<'h> {
         Ok(())
     }
 
-    pub fn read_suspension<'v>(&'v self, cell: CellRoot<'_, 'h>) -> ValueView<'v, 'h> {
-        self.decode(unsafe { cell.raw.read().as_ref().load_owned(self.worker()) })
-    }
-
-    pub fn suspension_value<'r>(
-        &self,
-        roots: &Roots<'r, 'h>,
-        cell: CellRoot<'_, 'h>,
-    ) -> ValueRoot<'r, 'h> {
-        roots.push::<ValueKind>(unsafe { cell.raw.read().as_ref().load_owned(self.worker()) })
-    }
-
-    pub fn store(&mut self, cell: CellRoot<'_, 'h>, value: ValueRoot<'_, 'h>) {
-        self.publish(cell, value.raw.read());
-    }
-    pub fn store_thunk(&mut self, cell: CellRoot<'_, 'h>, env: EnvRoot<'_, 'h>, node: GlobalNode) {
-        self.publish(
-            cell,
-            RawValue::Thunk {
-                env: env.raw.read(),
-                node,
-            },
-        );
-    }
-    pub fn store_blackhole(&mut self, cell: CellRoot<'_, 'h>) {
-        // Claiming the cell already blackholed it: readers see the Running
-        // state and never the suspension. Overwriting that would gain nothing
-        // (the owner keeps the suspension rooted to restore it), and the tag
-        // shares a word with the state, which waiters change meanwhile.
-        // barrier-audit: nothing is stored, so no barrier is required.
-        // SAFETY: the root names a live cell, and nothing here can collect.
-        let state = unsafe { cell.raw.read().as_ref().publication.state() };
-        assert_eq!(state, State::Running(self.worker()));
-    }
     // barrier-audit: the only mutator-side overwrite of a published cell in
-    // the parallel build (store/store_thunk/app_cell route here). The edge
-    // test matches the serial `publish_cell`: immediates and Blackhole cannot
-    // create an old-to-young edge, and removing an edge needs no barrier.
-    pub(super) fn publish(&mut self, cell: CellRoot<'_, 'h>, value: RawValue) {
+    // the parallel build (store/restore/app_cell route here). The edge
+    // test matches the serial `publish_cell`: a word without an edge cannot
+    // create an old-to-young one, and removing an edge needs no barrier.
+    pub(super) fn publish(&mut self, cell: CellRoot<'_, 'h>, word: Word) {
         let pointer = cell.raw.read();
-        if !matches!(
-            value,
-            RawValue::Int(_)
-                | RawValue::Float(_)
-                | RawValue::Bool(_)
-                | RawValue::Null
-                | RawValue::PrimOp(_)
-                | RawValue::Blackhole
-        ) {
+        if word.has_edge() {
             self.raw.write_barrier(pointer.cast());
         }
         let current = unsafe { pointer.as_ref() };
-        match current.publication.state() {
-            State::Running(owner) => {
+        match current.owner() {
+            Some(owner) => {
                 assert_eq!(owner, self.worker());
-                // SAFETY: this worker is the owner, and the barrier is above.
-                let awaited = unsafe { current.publish_owned(owner, value) };
-                if awaited {
+                if current.release(owner, word) {
                     self.shared.waits.notify(owner);
                 }
             }
-            // Constructor placeholders have not escaped the constructing
+            // SAFETY: constructor placeholders have not escaped the constructing
             // worker. Published WHNF cells must never be overwritten.
-            State::Ready | State::Suspended => unsafe {
-                pointer.as_ptr().write(RawCell::new(value))
-            },
+            None => unsafe { RawCell::set(pointer, word) },
         }
     }
 }
@@ -371,6 +403,8 @@ impl<'h> Heap<'h> {
 impl Shared<'_> {
     /// World::collect holds the rendezvous until all tracing/repair completes.
     unsafe fn collect(&self, major: bool) -> Result<()> {
+        let mut environments = self.environments.lock().unwrap_or_else(|p| p.into_inner());
+        let compact = major || environments.majors_only();
         let locals = self.locals.lock().unwrap_or_else(|p| p.into_inner());
         let mut workers: Vec<_> = locals
             .iter()
@@ -407,11 +441,10 @@ impl Shared<'_> {
             }
             worker.raw.dirty.shrink_to(RETAINED_BARRIERS);
         }
-        // From here on survivors may be promoted. Conservative if this
-        // collection fails: the next interval then logs without need.
-        self.budget.old_exists.store(true, Ordering::Relaxed);
         // Prepare weak-identity replacement sets before any pointer mutation.
-        let collects_old = major || first.raw.heap.minor_collects_old();
+        let collection = first.raw.heap.next_collection(compact);
+        let collects_old = collection.collects_old();
+        environments.prepare(collects_old);
         let mut replacements = Vec::new();
         for worker in std::iter::once(&mut **first).chain(others.iter_mut().map(|w| &mut **w)) {
             worker.visited.retain(|set| set.strong_count() != 0);
@@ -455,15 +488,15 @@ impl Shared<'_> {
                     }
                 }
             };
-            if major {
-                raw.collect(trace, update)
-            } else {
-                raw.collect_minor(trace, update)
-            }
+            let pruning = environments.pruning();
+            raw.collect_pruned(collection, pruning.as_ref(), trace, update)
         };
+        environments.finish();
         let stats = raw.stats().clone();
         if result.is_ok() {
             self.collections.fetch_add(1, Ordering::Relaxed);
+            self.compactions
+                .fetch_add(usize::from(compact), Ordering::Relaxed);
             shared_bytes.commit(blocks);
             for (worker, (seen, visits)) in workers.iter_mut().zip(replacements) {
                 worker.weak_seen.commit(seen);

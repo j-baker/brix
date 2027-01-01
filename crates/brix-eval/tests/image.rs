@@ -1119,11 +1119,7 @@ fn damaged_blobs_fail_cleanly() {
             format!("corrupt brix image: blob {blob}: decompression failed: "),
         ),
         (
-            Box::new(|b| {
-                for x in &mut b.data {
-                    *x = 0xff;
-                }
-            }),
+            Box::new(|b| b.data.fill(0xff)),
             format!("corrupt brix image: blob {blob}: decompression failed: "),
         ),
     ];

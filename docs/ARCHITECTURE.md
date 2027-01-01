@@ -81,7 +81,7 @@ brix crate.
 brix-store, brix-eval and brix-flake with a configuration
 (`scripts/wasm/clippy.toml`) that disallows the clock, threads and
 environment reads, and CI runs it. The workspace takes brix-store
-without `std-fs` and brix-flake without `native`; the members that read
+without `std-fs` and `compress`, and brix-flake without `native`; the members that read
 the file system or fetch ask for them. Of the evaluator's own needs, only
 two depend on the platform, both in brix-eval's `platform.rs`: a clock
 for the phase timings (`BRIX_TIMINGS`), zero where there is none (the
@@ -188,6 +188,25 @@ tree (its `SourcePath`, ingestion method, hash and whether a filter
 applied), a text file (`toFile`: contents and references) or a
 derivation. That map is part of brix's output.
 
+Derivations are made by the thousand and seldom read again, so the store
+keeps them as text (`stored_derivation`), not as `Derivation`s. The ATerm
+text that was hashed for the derivation's path is appended to an open
+block; a block that reaches 256 KiB is compressed with zstd level 1, and
+the next one opened. What `StoreObject::Derivation` holds is a
+`StoredDerivation`: a handle, cheap to clone, with the input paths (16
+bytes each) and the output names beside it, so that closure walks unpack
+nothing. `read` parses the derivation, `to_aterm` copies the text out, and
+`read_all` reads many in block order; the last eight unpacked blocks are
+kept (about 2 MiB). A text that cannot be read or unpacked is a bug in
+brix, and a panic. ATerm does not always parse back to the derivation it
+was printed from (Nix prints the platform and output names without
+escapes), so one with a `"` or `\` there is kept whole beside its text.
+Compressing happens after the evaluator has released the store
+(`add_hashed_derivation` returns the full block), and reading needs no
+lock on it either. zstd is C, so it is behind the `compress` feature, on
+in `brix` and off for wasm, where full blocks stay as they are.
+`BRIX_TIMINGS` reports the sizes.
+
 ### brix-eval
 
 Two stages:
@@ -198,11 +217,19 @@ Two stages:
    (including the `with` chain, so scoping bugs are reproduced faithfully).
    The IR contains no pointers, which is what makes it serialisable as the
    compiled-input format later. Function bodies are nodes, so "jump points"
-   are node ids.
+   are node ids. A node takes 24 bytes; an operand that may be missing is an
+   `OptionalNode`, a node id with one value reserved for "none".
 2. **Evaluate.** Each IR node is compiled, the first time it runs, into a
    Rust closure that captures its operands (Feeley and Lapalme's "closures
    for code generation": no code is generated at run time, the closure
-   bodies are ordinary compiled Rust). Evaluation follows Nix's own runtime
+   bodies are ordinary compiled Rust). A loaded node has a 4-byte slot for its
+   closure, in pages of 256 that exist only where something has run
+   (`managed_language/compiled.rs`): a small share of the loaded code ever runs.
+   The closures are in memory below 32 GiB, which is what lets a slot, like a
+   managed pointer, be 4 bytes. A closure starts with the address of its code,
+   so calling it takes one pointer, and that is all its parent captures.
+   Constants are part of the closure that returns them. `BRIX_TIMINGS` reports
+   what loaded code takes by table. Evaluation follows Nix's own runtime
    model: environments `{ up, values[] }`, thunks `(node, env)`, blackholing
    for infinite-recursion detection, `Value` a 16-byte tagged union. Thunks and lambdas are both
    `{ env, node }` held inline in the `Value` (no allocation, as Nix's
@@ -211,26 +238,79 @@ Two stages:
    page-table load. The facade and CLI use `managed_api::GcEvaluator`:
    runtime objects bump-allocate until allocation pressure triggers a precise,
    single-threaded generational collection. Nursery survivors are promoted;
-   major collections mark and compact the old generation in place. Scoped root slots and owning cursor
+   major collections mark and compact the old generation in place. Collections
+   keep, of each environment, only the variables that a live thunk or function
+   can read (`code/free_variables.rs` computes them from the loaded code,
+   `managed_heap/environments.rs` applies them): major ones in every
+   environment, minor ones in those they promote. The environments of running
+   code are kept whole. Cleared slots point at a cell whose evaluation panics.
+   `Config::prune_environments` limits this to major collections or turns it
+   off, and `Config::check_free_variables` is its strict test mode. Scoped root slots and owning cursor
    handles are updated when objects move; borrowed views exclude collection.
-   Equal strings of at least 2 KiB share one byte block, found by content
-   through a weak table.
+   A string is one object: its length, a four-byte reference to its context and
+   its text (`managed_heap/strings.rs`). A list is its length and its cells
+   (`managed_heap/lists.rs`). Strings of at least 2 KiB instead refer to a byte
+   block, which equal ones share, found by content through a weak table;
+   substrings of more than 32 bytes refer to the text they are part of. A bit of
+   the length tells the two forms apart, and finding the text takes no branch.
+   A string has less than 2 GiB; a longer one is an error.
+   A string's context is an array of 12-byte elements without pointers, in
+   which store paths and output names are numbers (`context_table.rs`). A
+   table for the whole evaluation keeps each path once, sharing its text with
+   the store, and never drops it. Numbers are handed out in the order paths
+   are met, which differs from run to run with several workers, so they have
+   no order of their own: contexts are sorted by kind and text, as Nix's are,
+   through the table. Output names are not symbols there, because Nix creates
+   none for them and the order of symbols is observable. A concatenation
+   whose parts all depend on the same paths refers to their context instead
+   of copying it. `BRIX_TIMINGS` reports the paths and elements.
    Code, compiled closures, symbols and host caches remain permanent metadata.
-   `Config::gc` defaults to a 4 GiB nursery threshold, with a separate
-   old-generation budget based on retained size; this is not a total-memory limit. The legacy
+   `Config::gc` defaults to a 2 GiB nursery threshold, with a separate
+   old-generation budget based on retained size, at least 4 GiB; this is not a total-memory limit. The legacy
    reference-based `Evaluator` remains available for existing low-level users
    and supplies the managed runtime's compiler and host services.
    An environment frame is one heap allocation, a header (`up` and the
    slot count) followed by its slots, 16 + 8n bytes against Nix's 8 + 8n;
    the count keeps every slot access bounds-checked, so a mismatched
    environment and node is a panic, never an out-of-bounds read. `Env` is
-   a one-pointer handle to that block (`env.rs`).
+   a one-pointer handle to that block (`env.rs`). The managed heap stores the
+   parent and the slots in 4 bytes each, so its frames take 8 + 4n bytes,
+   rounded up to 8.
+   So do all edges between its objects (`heap_layout.rs`): an application is two
+   of them, a list is its length followed by its elements, and a node of a large
+   set is its length followed by its attributes or children. Only roots hold
+   whole addresses. Every object starts on a multiple of 8, which is what makes that
+   possible.
+   A cell, which holds a value or the thunk for it, is a single 8-byte word: 4 bits
+   for the kind, a spare one, 27 for the node of a thunk or function, and 32 for the
+   pointer (`managed_heap/cell_word.rs`). Integers of up to 60 bits, booleans and
+   null are in the word. Floats, larger integers, and closures in a program of more
+   than 2^27 nodes refer to a second object of 8 bytes. The kinds are numbered so that
+   one comparison tells values from suspensions. Everything that reads or writes a
+   cell is in `managed_heap/cell.rs`.
    Attribute sets are kept in symbol-id order, as Nix's `Bindings` are
    (`bindings.rs` and `managed_bindings.rs`): up to 64 attributes as one heap block, an 8-byte
-   header (position, length) followed by the attributes inline as in
+   header (source, length) followed by the attributes inline as in
    Nix's `Bindings`; larger sets as persistent B+-trees under a 16-byte
    header, so that `//` on nixpkgs-sized sets copies paths instead of
-   whole arrays. A `Value::Attrs` is a thin pointer to the block. Lookups,
+   whole arrays. A `Value::Attrs` is a thin pointer to the block.
+   In the collected heap (`managed_heap/attributes.rs`) an attribute takes 8
+   bytes: 24 bits of symbol id, 8 bits that say which of its block's *sources*
+   it comes from, and the pointer to its value. A source (`value::Source`) is 4
+   bytes: the set or function that defines the attribute, as a node of the
+   program, or an exact position where there is no such definition (several
+   `${name}` in one set, `listToAttrs`). A block whose attributes have a single
+   source, as every literal has, says so in its header; others list their
+   sources after the attributes, and `//` copies only the ones still in use.
+   `Evaluator::look_up` turns a source and a name into a position when an error
+   or `unsafeGetAttrPos` shows one, so nothing else pays for positions. Leaves of
+   a tree are blocks too, of at most 63 attributes: with a single source, that is
+   512 bytes, a slot of the old generation. A merge ends a leaf with more sources
+   earlier, so that it fits as well, but one that is copied to change a few
+   attributes may take the next size. An inner node is its length, the first name
+   of each child, and the children. The symbol table stops at 2^24 names, with a panic that says
+   so. As two bits of a source tell its kind, there are positions for 1 GiB of
+   source; files loaded after that have none. Lookups,
    `//`, `removeAttrs`, `intersectAttrs` and formal matching compare two
    `u32`s; iterating a set visits attributes in the order Nix does, which
    `==`, `deepSeq` and primop argument loops make observable. Name order
@@ -523,6 +603,11 @@ chunks) with `MADV_POPULATE_WRITE`, on a helper thread by default. About
 pre-faulting took it from 789 to 680 ms. `BRIX_PREFAULT` (`off`, `sync`
 or `background`) selects the policy; unset, it is `background` where
 the kernel supports it.
+
+The garbage collector's heap is outside mimalloc: on 64-bit Linux `brix-gc`
+maps it in a fixed range of addresses, 4 to 32 GiB, so that objects can
+store references in 4 bytes (see `crates/brix-gc/README.md`). `brix-alloc`
+gives it the same pre-faulting.
 
 ### brix (library) and brix-cli
 
@@ -891,6 +976,13 @@ and Nix is tested with the opt-ins below.
 - **Store vectors**: the hash, store-path, content-address, NAR and
   derivation functions checked against what the real `nix` computes,
   against `.drv` files it wrote and against Nix's unit-test data.
+- **Free variables** (`brix-eval/tests/free_variables.rs`, run on both
+  evaluators): the language corpus, the differential expressions and some
+  nixpkgs derivations with collections that clear each variable no live code
+  asked for, whether or not its value is alive: once with major collections
+  only, once with minor ones only, and once with both. The sets
+  are also compared with the scopes the compiler walked, over parts of nixpkgs
+  (`code/free_variables_tests.rs`).
 - **Compiled images** (`brix-eval/tests/image.rs`): an image must look
   and evaluate exactly like its source tree, work counters included, and
   every kind of damage must be refused or fail the import cleanly.

@@ -270,6 +270,7 @@ fn heap() -> RawHeap {
             trace_collections: false,
             threshold_bytes: 256,
             stress: false,
+            ..Config::default()
         },
         &DESCRIPTORS,
     )
@@ -587,6 +588,7 @@ fn fixed_cells_have_no_headers_and_collection_rechecks_small_live_budget() {
             trace_collections: false,
             threshold_bytes: 32,
             stress: false,
+            ..Config::default()
         },
         &DESCRIPTORS,
     )
@@ -1060,6 +1062,7 @@ fn major_compacts_fragmented_pages_repairs_cycles_and_reuses_dead_slots() {
             trace_collections: false,
             threshold_bytes: usize::MAX,
             stress: false,
+            ..Config::default()
         },
         &DESCRIPTORS,
     )
@@ -1146,6 +1149,7 @@ fn variable_compaction_preserves_lengths_alignment_interior_edges_and_drops() {
             trace_collections: false,
             threshold_bytes: usize::MAX,
             stress: false,
+            ..Config::default()
         },
         &DESCRIPTORS,
     )
@@ -1233,6 +1237,7 @@ fn mixed_minor_and_compacting_collections_match_an_owned_graph_model() {
             trace_collections: false,
             threshold_bytes: usize::MAX,
             stress: false,
+            ..Config::default()
         },
         &DESCRIPTORS,
     )
@@ -1283,6 +1288,9 @@ fn mixed_minor_and_compacting_collections_match_an_owned_graph_model() {
             }
         }
         let major = round % 7 == 0;
+        // Every node there ever was counts, collected or not.
+        let allocated = edges.len() * size_of::<Node>();
+        assert_eq!(heap.allocated_bytes(), allocated);
         unsafe {
             let trace = |t: &mut Tracer<'_>| {
                 for root in roots.iter_mut().flatten() {
@@ -1299,6 +1307,7 @@ fn mixed_minor_and_compacting_collections_match_an_owned_graph_model() {
             } else {
                 heap.collect_minor(trace, update).unwrap();
             }
+            assert_eq!(heap.allocated_bytes(), allocated);
             for (id, &is_live) in live.iter().enumerate() {
                 if major {
                     assert_eq!(weak[id].is_some(), is_live, "round {round}, object {id}");
@@ -1339,6 +1348,7 @@ fn promotion_fills_partial_slabs_without_unnecessary_compaction() {
             trace_collections: false,
             threshold_bytes: usize::MAX,
             stress: false,
+            ..Config::default()
         },
         &DESCRIPTORS,
     )

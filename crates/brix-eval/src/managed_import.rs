@@ -111,16 +111,24 @@ pub(crate) fn file<'r, 'h>(
             .file_cache
             .insert(resolved.clone(), machine.heap.persist(cell));
         machine.imports.insert(key.clone(), resolved.clone());
+        // An import that could not store its outcome can be tried again.
+        let forget = |machine: &mut Machine<'h>| {
+            machine.file_cache.remove(&resolved);
+            machine.imports.remove(&key);
+        };
         let evaluated = catch_unwind(AssertUnwindSafe(|| {
             let code = ev.load_file_code(&resolved, None, must_be_attrs)?;
             let env = language.base_env(machine, roots)?;
             language.eval_code(machine, roots, code, env)
         }));
         match evaluated {
-            Ok(Ok(value)) => {
-                machine.heap.store(cell, value);
-                Ok(value)
-            }
+            Ok(Ok(value)) => match machine.heap.store(cell, value) {
+                Ok(()) => Ok(value),
+                Err(oom) => {
+                    forget(machine);
+                    allocation(Err(oom))
+                }
+            },
             Ok(Err(error)) => {
                 if error.kind != ErrorKind::Parse {
                     error.add_trace(
@@ -132,19 +140,18 @@ pub(crate) fn file<'r, 'h>(
                         ),
                     );
                 }
-                match machine.heap.failed(roots, error.clone()) {
-                    Ok(value) => machine.heap.store(cell, value),
-                    Err(oom) => {
-                        machine.file_cache.remove(&resolved);
-                        machine.imports.remove(&key);
-                        return allocation(Err(oom));
-                    }
+                let stored = machine
+                    .heap
+                    .failed(roots, error.clone())
+                    .and_then(|failed| machine.heap.store(cell, failed));
+                if let Err(oom) = stored {
+                    forget(machine);
+                    return allocation(Err(oom));
                 }
                 Err(error)
             }
             Err(panic) => {
-                machine.file_cache.remove(&resolved);
-                machine.imports.remove(&key);
+                forget(machine);
                 resume_unwind(panic)
             }
         }

@@ -12,24 +12,37 @@ const SLOTS: usize = 4096;
 struct Entry {
     tag: AddressTag,
     value: Option<CellPtr>,
-    name: Symbol,
-    pos: SrcPos,
+    place: AttrPlace,
 }
 
 impl Entry {
     const EMPTY: Self = Self {
         tag: AddressTag::EMPTY,
         value: None,
-        name: Symbol(0),
-        pos: SrcPos::NONE,
+        place: AttrPlace::missing(Symbol(0)),
     };
 
-    fn view<'v, 'h>(self) -> Option<AttrView<'v, 'h>> {
-        self.value.map(|pointer| AttrView {
-            name: self.name,
-            pos: self.pos,
+    fn view<'v, 'h>(self) -> Option<FoundAttr<'v, 'h>> {
+        self.value.map(|pointer| FoundAttr {
             value: CellView::new(pointer),
+            place: self.place,
         })
+    }
+}
+
+/// An attribute that was looked up. Its position is not, as that takes reading more
+/// of the set, and most of the time the value is there already and cannot fail.
+#[derive(Clone, Copy)]
+pub(crate) struct FoundAttr<'v, 'h> {
+    pub value: CellView<'v, 'h>,
+    place: AttrPlace,
+}
+
+impl FoundAttr<'_, '_> {
+    pub fn pos(self) -> SrcPos {
+        // SAFETY: the value's view borrows the heap since the attribute was found in
+        // the current epoch, so its set is where it was.
+        unsafe { self.place.pos() }
     }
 }
 
@@ -40,13 +53,13 @@ pub(super) struct AttributeCache {
 
 impl<'h> Heap<'h> {
     /// Memoise an attribute lookup, including absent names, without forcing the
-    /// cell. Unlike classification caches, this also preserves source position.
+    /// cell.
     #[inline]
     pub(crate) fn lookup_attribute<'v>(
         &'v self,
         set: BindingsView<'v, 'h>,
         name: Symbol,
-    ) -> Option<AttrView<'v, 'h>> {
+    ) -> Option<FoundAttr<'v, 'h>> {
         let identity = self.view_identity(set);
         let tag = AddressTag::new(identity);
         let index = tag.slot_mixed(name, SLOTS - 1);
@@ -55,7 +68,7 @@ impl<'h> Heap<'h> {
             if let Some(entries) = cache.gate.read(self.epoch()) {
                 if !entries.is_empty() {
                     let entry = entries[index];
-                    if entry.tag.matches(identity) && entry.name == name {
+                    if entry.tag.matches(identity) && entry.place.name() == name {
                         // The set is live in this epoch; it still owns this cell.
                         // The heap borrow prevents GC for the returned view's life.
                         return entry.view();
@@ -73,8 +86,8 @@ impl<'h> Heap<'h> {
         name: Symbol,
         tag: AddressTag,
         index: usize,
-    ) -> Option<AttrView<'v, 'h>> {
-        let attr = set.get(name);
+    ) -> Option<FoundAttr<'v, 'h>> {
+        let found = set.lookup_attr(name);
         // Neither lookup nor native cache allocation can collect the managed
         // heap, so tag and cell remain current until the entry is installed.
         let mut cache = self.attribute_cache.borrow_mut();
@@ -84,13 +97,16 @@ impl<'h> Heap<'h> {
         if entries.is_empty() {
             *entries = vec![Entry::EMPTY; SLOTS];
         }
-        entries[index] = Entry {
+        let entry = Entry {
             tag,
-            name,
-            value: attr.map(|attr| attr.value.pointer),
-            pos: attr.map_or(SrcPos::NONE, |attr| attr.pos),
+            value: found.map(|(attr, _)| attr.value.get()),
+            place: match found {
+                Some((attr, block)) => AttrPlace::new(attr, block),
+                None => AttrPlace::missing(name),
+            },
         };
-        attr
+        entries[index] = entry;
+        entry.view()
     }
 }
 
@@ -175,10 +191,10 @@ mod tests {
                             let set = heap
                                 .alloc_flat_bindings(
                                     temp,
-                                    SrcPos(12),
+                                    SrcPos::at(12),
                                     &[RootedAttr {
                                         name: present,
-                                        pos: SrcPos(23),
+                                        pos: SrcPos::at(23),
                                         value,
                                     }],
                                 )
@@ -190,8 +206,8 @@ mod tests {
                                 let attr = heap
                                     .lookup_attribute(heap.bindings_view(set), present)
                                     .unwrap();
-                                assert_eq!(attr.name, present);
-                                assert_eq!(attr.pos, SrcPos(23));
+                                assert_eq!(attr.place.name(), present);
+                                assert_eq!(attr.pos(), SrcPos::at(23));
                                 assert!(matches!(heap.read_view(attr.value), ValueView::Int(41)));
                                 assert!(heap
                                     .lookup_attribute(heap.bindings_view(set), missing)
@@ -202,7 +218,7 @@ mod tests {
                                 .unwrap()
                                 .value
                                 .root(roots);
-                            heap.store(cell, roots.int(42));
+                            heap.store(cell, roots.int(42)).unwrap();
                             let attr = heap
                                 .lookup_attribute(heap.bindings_view(set), present)
                                 .unwrap();
@@ -222,10 +238,10 @@ mod tests {
                             let attr = heap
                                 .lookup_attribute(heap.bindings_view(set), present)
                                 .unwrap();
-                            assert_eq!(attr.pos, SrcPos(23));
+                            assert_eq!(attr.pos(), SrcPos::at(23));
                             assert!(heap.same_cell(attr.value.root(roots), cell));
                             assert!(matches!(heap.read_view(attr.value), ValueView::Int(42)));
-                            heap.store(cell, roots.int(41));
+                            heap.store(cell, roots.int(41)).unwrap();
                         }
                     });
                     heap.collect().unwrap();
@@ -245,7 +261,9 @@ mod tests {
     fn probe_reuse_counts_missing_names_but_not_prior_gc_epochs() {
         with_owned_heap(Config::default(), |mut heap| {
             heap.with_roots(|heap, roots| {
-                let set = heap.alloc_flat_bindings(roots, SrcPos(17), &[]).unwrap();
+                let set = heap
+                    .alloc_flat_bindings(roots, SrcPos::at(17), &[])
+                    .unwrap();
                 let stats = crate::stats::Stats::default();
                 for name in [Symbol(17), Symbol(18), Symbol(17), Symbol(18)] {
                     heap.profile_attribute_lookup(&stats, heap.bindings_view(set), name, false, 0);

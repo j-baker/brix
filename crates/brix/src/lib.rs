@@ -54,9 +54,11 @@ pub use brix_eval::cpus::performance_threads;
 pub use brix_eval::parse_drv_name_str as parse_drv_name;
 pub use brix_eval::value::ValueType;
 pub use brix_eval::{best_suggestions, format_suggestions, scored_suggestions};
-pub use brix_eval::{is_pseudo_url, Config as EvalConfig, LookupPathElem};
+pub use brix_eval::{is_pseudo_url, Config as EvalConfig, LookupPathElem, PruneEnvironments};
 pub use brix_flake::{FlakeRef, LockFlags, LockedFlake};
-pub use brix_store::{Derivation, DerivationOutput, StoreDir, StoreObject, StorePath};
+pub use brix_store::{
+    Derivation, DerivationOutput, StoreDir, StoreObject, StorePath, StoredDerivation,
+};
 pub use compiled::CompiledImage;
 pub use config::{
     host_system, BuildLogMode, CompiledInputsConfig, Config, FetchConfig, SubstituterConfig,

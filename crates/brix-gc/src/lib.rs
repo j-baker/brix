@@ -22,11 +22,15 @@ compile_error!(
      (.cargo/config.toml sets it; an explicit RUSTFLAGS must repeat it)"
 );
 
+pub mod compressed;
+pub mod range;
 pub mod raw;
 pub mod roots;
 
 use std::fmt;
 use std::time::Duration;
+
+use range::{RangeError, Region};
 
 /// Collector tuning. Thresholds are soft triggers, not process memory caps.
 #[derive(Clone, Copy, Debug)]
@@ -42,10 +46,22 @@ pub struct Config {
     /// Nursery budget after the first successful collection. `None` keeps
     /// `threshold_bytes` for every nursery cycle.
     pub steady_threshold_bytes: Option<usize>,
+    /// How large the old generation gets before the first major collection, and
+    /// the least it can grow to before a later one. With a steady nursery
+    /// budget it is also the most it can grow by. `None` uses `threshold_bytes`.
+    pub major_threshold_bytes: Option<usize>,
     /// Emit per-collection diagnostics to stderr.
     pub trace_collections: bool,
     /// Collect before every managed allocation (correctness testing only).
     pub stress: bool,
+    /// Most bytes of memory blocks (see [`range`]) the heap may hold, counted in
+    /// whole 64 KiB blocks. Heaps that share a [`raw::SpareChunkPool`] share the
+    /// limit. Going over it is [`Error::AddressSpace`]; [`raw::RawHeap::claim`]
+    /// says in time that only a collection can prevent that.
+    pub block_limit_bytes: Option<usize>,
+    /// The kind whose objects are evaluation cells, to be placed in
+    /// [`range::Region::Cells`].
+    pub cell_kind: Option<usize>,
 }
 
 impl Default for Config {
@@ -54,9 +70,40 @@ impl Default for Config {
             chunk_bytes: 64 * 1024,
             workers: 0,
             steady_threshold_bytes: None,
+            major_threshold_bytes: None,
             trace_collections: false,
             threshold_bytes: 1024 * 1024,
             stress: false,
+            block_limit_bytes: None,
+            cell_kind: None,
+        }
+    }
+}
+
+impl Config {
+    /// See [`Self::major_threshold_bytes`].
+    fn major_budget(&self) -> usize {
+        self.major_threshold_bytes.unwrap_or(self.threshold_bytes)
+    }
+
+    /// The most workers that a collection can have.
+    fn most_workers(&self) -> usize {
+        if cfg!(target_family = "wasm") {
+            1
+        } else if self.workers == 0 {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(8)
+        } else {
+            self.workers.min(64)
+        }
+    }
+
+    fn region(&self, kind: usize) -> Region {
+        if self.cell_kind == Some(kind) {
+            Region::Cells
+        } else {
+            Region::Other
         }
     }
 }
@@ -66,6 +113,20 @@ pub enum Error {
     AllocationTooLarge,
     OutOfMemory,
     InvalidRange,
+    /// There is no address space for another block. Behind a reference because
+    /// every allocation returns this type and should fit in two registers.
+    AddressSpace(&'static RangeError),
+}
+
+impl From<RangeError> for Error {
+    #[cold]
+    fn from(error: RangeError) -> Self {
+        match error {
+            RangeError::OutOfMemory { .. } => Self::OutOfMemory,
+            // Leaked: it ends an evaluation, so there are few.
+            error => Self::AddressSpace(Box::leak(Box::new(error))),
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -74,6 +135,7 @@ impl fmt::Display for Error {
             Self::AllocationTooLarge => "GC allocation is too large",
             Self::OutOfMemory => "GC backing allocation failed",
             Self::InvalidRange => "byte slice is outside its buffer",
+            Self::AddressSpace(error) => return error.fmt(f),
         })
     }
 }
@@ -102,6 +164,19 @@ pub struct Stats {
     pub reclaimed_bytes: usize,
     /// Retained occupancy; after a minor cycle this includes unswept old garbage.
     pub last_live_bytes: usize,
+    /// What survived the last major collection, without the garbage that later
+    /// minor cycles leave in `last_live_bytes`.
+    pub last_major_live_bytes: usize,
+    /// Fields replaced by pruned collections (see [`raw::Pruning`]) because no
+    /// owner needed their targets.
+    pub pruned_fields: usize,
+    /// Objects that owners walked through to reach the fields they need, and
+    /// the fields they requested.
+    pub pruning_steps: usize,
+    pub pruning_requests: usize,
+    /// Time spent updating or replacing those fields; part of the collection
+    /// times above.
+    pub relink_time: Duration,
     /// Worst backing capacity during a collection, including forwarding scratch
     /// but excluding root storage and allocator overhead.
     pub peak_collection_capacity: usize,

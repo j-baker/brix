@@ -7,7 +7,9 @@
 //! records enough to reproduce the object later. The result of an
 //! evaluation is a set of derivations plus this map.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map, BTreeMap, BTreeSet};
+
+use bstr::BString;
 
 use crate::accessor::{AccessorRegistry, SourcePath};
 use crate::canon_path::CanonPath;
@@ -16,12 +18,15 @@ use crate::content_address::{
 };
 use crate::derivation::{
     hash_derivation_modulo, hash_derivation_modulo_with, Derivation, DerivationError,
-    DrvHashModulo, DrvHashes,
+    DerivationOutput, DrvHashModulo, DrvHashes,
 };
 use crate::experimental::XpSettings;
 use crate::hash::{Hash, HashAlgo};
 use crate::nar::{self, NarError, PathFilter};
 use crate::store_path::{StoreDir, StorePath, StorePathError};
+use crate::stored_derivation::{
+    DerivationBlocks, DerivationStats, FullBlock, NewDerivation, StoredDerivation,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum VirtualStoreError {
@@ -70,7 +75,7 @@ impl Default for PathIngestion {
 }
 
 /// What a virtual store path stands for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum StoreObject {
     /// A file system object reachable through an accessor, ingested with
     /// `method`. `filtered` is set when a path filter was applied, in
@@ -86,23 +91,31 @@ pub enum StoreObject {
         contents: Vec<u8>,
         references: BTreeSet<StorePath>,
     },
-    /// A derivation (`builtins.derivation`).
-    Derivation(Derivation),
+    /// A derivation (`builtins.derivation`), kept as compressed text.
+    Derivation(StoredDerivation),
 }
 
 /// The virtual store, keyed by store path.
-#[derive(Default)]
 pub struct VirtualStore {
     store_dir: StoreDir,
     /// The experimental features derivations are checked against.
     xp: XpSettings,
     objects: BTreeMap<StorePath, StoreObject>,
     drv_hashes: DrvHashes,
+    /// The texts of the derivations among `objects`.
+    blocks: DerivationBlocks,
+}
+
+impl Default for VirtualStore {
+    fn default() -> VirtualStore {
+        VirtualStore::new(StoreDir::default(), XpSettings::default())
+    }
 }
 
 impl VirtualStore {
     pub fn new(store_dir: StoreDir, xp: XpSettings) -> VirtualStore {
         VirtualStore {
+            blocks: DerivationBlocks::new(store_dir.clone()),
             store_dir,
             xp,
             objects: BTreeMap::new(),
@@ -138,12 +151,19 @@ impl VirtualStore {
         self.objects.is_empty()
     }
 
-    /// The derivation at `path`, if the store holds one.
-    pub fn derivation(&self, path: &StorePath) -> Option<&Derivation> {
+    /// The derivation at `path`, if the store holds one. Its inputs and
+    /// output names are at hand; an evaluator with several threads clones
+    /// it and lets go of the store before it reads more.
+    pub fn derivation(&self, path: &StorePath) -> Option<&StoredDerivation> {
         match self.objects.get(path) {
             Some(StoreObject::Derivation(d)) => Some(d),
             _ => None,
         }
+    }
+
+    /// What the store's derivations take.
+    pub fn derivation_stats(&self) -> DerivationStats {
+        self.blocks.stats()
     }
 
     /// `Store::addToStore` without the writing: hash `source` as
@@ -286,11 +306,14 @@ impl VirtualStore {
         fill_in: bool,
     ) -> Result<StorePath, VirtualStoreError> {
         let inputs = self.memoise_input_hashes(&drv);
-        let hashed =
+        let mut hashed =
             HashedDerivation::new(&self.store_dir, self.xp, drv, fill_in, &inputs, |path| {
                 self.is_hashed_derivation(path)
             })?;
-        Ok(self.add_hashed_derivation(hashed))
+        if let Some(block) = self.add_hashed_derivation(&mut hashed) {
+            block.compress();
+        }
+        Ok(hashed.path)
     }
 
     /// The hashes modulo of `drv`'s input derivations, if reading the
@@ -344,16 +367,22 @@ impl VirtualStore {
     }
 
     /// Remember a derivation and its hash modulo; the first one added at
-    /// a path stays.
-    pub fn add_hashed_derivation(&mut self, hashed: HashedDerivation) -> StorePath {
-        let HashedDerivation { drv, path, hash } = hashed;
-        if let Some(hash) = hash {
-            self.drv_hashes.entry(path.clone()).or_insert(hash);
+    /// a path stays. `hashed` keeps its path and outputs, and is stored
+    /// from then on ([`HashedDerivation::is_stored`]).
+    ///
+    /// A block of derivations this fills is returned for the caller to
+    /// compress after unlocking the store.
+    pub fn add_hashed_derivation(&mut self, hashed: &mut HashedDerivation) -> Option<FullBlock> {
+        let (hash, new) = hashed.new.take()?;
+        self.drv_hashes.entry(hashed.path.clone()).or_insert(hash);
+        match self.objects.entry(hashed.path.clone()) {
+            btree_map::Entry::Occupied(_) => None,
+            btree_map::Entry::Vacant(entry) => {
+                let (stored, full) = self.blocks.add(new);
+                entry.insert(StoreObject::Derivation(stored));
+                full
+            }
         }
-        self.objects
-            .entry(path.clone())
-            .or_insert(StoreObject::Derivation(drv));
-        path
     }
 
     /// `hashDerivationModulo` with input derivations looked up in this
@@ -424,8 +453,9 @@ thread_local! {
 pub struct HashedDerivation {
     drv: Derivation,
     path: StorePath,
-    /// `None` when the store already had it.
-    hash: Option<DrvHashModulo>,
+    /// What the store is to remember; `None` once it does, or if it did
+    /// already.
+    new: Option<(DrvHashModulo, NewDerivation)>,
 }
 
 impl HashedDerivation {
@@ -446,21 +476,26 @@ impl HashedDerivation {
         SCRATCH.with_borrow_mut(|scratch| {
             if fill_in {
                 if let Some((path, layout)) = drv.fill_in_deferred(store_dir, resolve, scratch)? {
-                    let hash = (!known(&path))
-                        .then(|| DrvHashModulo::DrvHash(layout.hash_modulo(scratch)));
-                    return Ok(HashedDerivation { drv, path, hash });
+                    let new = (!known(&path)).then(|| {
+                        let hash = DrvHashModulo::DrvHash(layout.hash_modulo(scratch));
+                        let text = layout.text(scratch);
+                        (hash, NewDerivation::new(store_dir, &drv, &path, text))
+                    });
+                    return Ok(HashedDerivation { drv, path, new });
                 }
                 drv.fill_in_output_paths(store_dir, xp, resolve)?;
             }
             let path = drv.store_path_with(store_dir, scratch)?;
-            let hash = if known(&path) {
+            let new = if known(&path) {
                 None
             } else {
-                Some(hash_derivation_modulo_with(
-                    store_dir, &drv, false, xp, resolve, scratch,
-                )?)
+                // `scratch` has the text only until it is hashed modulo.
+                let text = scratch.clone();
+                let hash =
+                    hash_derivation_modulo_with(store_dir, &drv, false, xp, resolve, scratch)?;
+                Some((hash, NewDerivation::new(store_dir, &drv, &path, text)))
             };
-            Ok(HashedDerivation { drv, path, hash })
+            Ok(HashedDerivation { drv, path, new })
         })
     }
 
@@ -468,10 +503,16 @@ impl HashedDerivation {
         &self.path
     }
 
-    /// Whether the store already had this derivation (`known` said so),
-    /// so that adding it would change nothing.
+    /// Whether the store has this derivation (`known` said so, or it was
+    /// added), so that adding it would change nothing.
     pub fn is_stored(&self) -> bool {
-        self.hash.is_none()
+        self.new.is_none()
+    }
+
+    /// The derivation's path and its outputs, filled in, which whoever
+    /// made it needs next: reading them back would parse the stored text.
+    pub fn into_path_and_outputs(self) -> (StorePath, BTreeMap<BString, DerivationOutput>) {
+        (self.path, self.drv.outputs)
     }
 }
 
@@ -493,7 +534,7 @@ fn path_derivation_modulo(
             store_dir.display(path),
         ));
     };
-    let h = hash_derivation_modulo(store_dir, drv, false, xp, &mut |p| {
+    let h = hash_derivation_modulo(store_dir, &drv.read(), false, xp, &mut |p| {
         path_derivation_modulo(store_dir, xp, objects, memo, p)
     })?;
     memo.insert(path.clone(), h.clone());
@@ -504,9 +545,12 @@ fn path_derivation_modulo(
 mod tests {
     use super::*;
     use crate::accessor::MemoryAccessor;
-    use crate::derivation::DerivationOutput;
     use crate::output_names::OutputNames;
     use std::sync::Arc;
+
+    fn read(store: &VirtualStore, path: &StorePath) -> Derivation {
+        store.derivation(path).expect("a derivation").read()
+    }
 
     #[test]
     fn text_and_tree_paths() {
@@ -634,7 +678,7 @@ mod tests {
         }
         let fixed_paths: Vec<StorePath> = store
             .iter()
-            .filter(|(_, o)| matches!(o, StoreObject::Derivation(d) if d.name == "src"))
+            .filter(|(_, o)| matches!(o, StoreObject::Derivation(d) if d.read().name == "src"))
             .map(|(p, _)| p.clone())
             .collect();
         assert_eq!(fixed_paths.len(), 2);
@@ -665,7 +709,7 @@ mod tests {
         let general_path = store.add_derivation(general.clone()).unwrap();
         let fused_path = fused.fill_in_and_add_derivation(d).unwrap();
         assert_eq!(fused_path, general_path);
-        assert_eq!(fused.derivation(&fused_path), Some(&general));
+        assert_eq!(read(&fused, &fused_path), general);
         assert_eq!(fused.drv_hash(&fused_path), store.drv_hash(&general_path));
         assert!(matches!(
             fused.drv_hash(&fused_path),
@@ -693,7 +737,7 @@ mod tests {
             Some(inputs) => inputs,
             None => store.memoise_input_hashes(&drv),
         };
-        let hashed = HashedDerivation::new(
+        let mut hashed = HashedDerivation::new(
             &store.store_dir().clone(),
             store.xp(),
             drv,
@@ -702,7 +746,13 @@ mod tests {
             |p| store.is_hashed_derivation(p),
         )?;
         let stored = hashed.is_stored();
-        Ok((store.add_hashed_derivation(hashed), stored))
+        if let Some(block) = store.add_hashed_derivation(&mut hashed) {
+            block.compress();
+        }
+        assert!(hashed.is_stored());
+        let (path, outputs) = hashed.into_path_and_outputs();
+        assert_eq!(outputs, read(store, &path).outputs);
+        Ok((path, stored))
     }
 
     #[test]
@@ -766,7 +816,7 @@ mod tests {
         assert!(steps.input_hashes(&mk("b", &[&a, &src])).is_some());
 
         for path in [&a, &src, &b] {
-            assert_eq!(steps.derivation(path), whole.derivation(path));
+            assert_eq!(read(&steps, path), read(&whole, path));
             assert_eq!(steps.drv_hash(path), whole.drv_hash(path));
         }
         assert_eq!(steps.len(), whole.len());

@@ -735,10 +735,11 @@ impl NativeHost {
     ) -> Option<Vec<StorePath>> {
         let mut outputs = Vec::new();
         for request in requests {
-            let Some(brix_store::StoreObject::Derivation(drv)) = view.object(&request.drv_path)
+            let Some(brix_store::StoreObject::Derivation(stored)) = view.object(&request.drv_path)
             else {
                 return None;
             };
+            let drv = stored.read();
             for name in &request.outputs {
                 let output = drv.outputs.get(name)?;
                 outputs.push(output.path(&self.store_dir, &drv.name, name).ok()??);

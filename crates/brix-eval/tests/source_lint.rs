@@ -29,12 +29,13 @@ const BARRIER_FILES: &[&str] = &["src/managed_heap.rs", "src/parallel/heap.rs"];
 
 /// Files allowed to turn a heap address into an integer.
 const ADDRESS_FILES: &[&str] = &[
-    "src/managed_heap.rs",           // mark_visited/mark_seen feeding WeakSeen
-    "src/managed_heap/weak_seen.rs", // relocation-following weak address sets
-    "src/managed_heap/identity.rs",  // epoch-gated AddressTag minting
-    "src/parallel/heap.rs",          // promotion repair set over .addr()
-    "src/heap_layout.rs",            // tests assert relocation by address
-    "src/managed_language.rs",       // primop IDs keyed by permanent arena addresses
+    "src/managed_heap.rs",              // mark_visited/mark_seen feeding WeakSeen
+    "src/managed_heap/weak_seen.rs",    // relocation-following weak address sets
+    "src/managed_heap/identity.rs",     // epoch-gated AddressTag minting
+    "src/parallel/heap.rs",             // promotion repair set over .addr()
+    "src/heap_layout.rs",               // tests assert relocation by address
+    "src/managed_language.rs",          // primop IDs keyed by permanent arena addresses
+    "src/managed_heap/environments.rs", // test mode's requests, gone when their collection ends
 ];
 
 /// The moving-heap subtree. The legacy arena evaluator (eval.rs, print.rs,

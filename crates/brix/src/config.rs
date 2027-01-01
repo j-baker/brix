@@ -210,9 +210,14 @@ impl Default for Config {
                 // A large startup nursery, then smaller steady-state collections.
                 // Retained old objects do not consume the nursery budget.
                 // This is a soft trigger, not a process memory limit.
-                // Cap at usize::MAX on targets that cannot represent 4 GiB.
-                threshold_bytes: 4usize.saturating_mul(1024 * 1024 * 1024),
+                // Memory use peaks at the first collection, when the whole nursery
+                // and its survivors are resident, so this size sets the peak.
+                threshold_bytes: 2 * 1024 * 1024 * 1024,
                 steady_threshold_bytes: Some(512 * 1024 * 1024),
+                // Separate from the nursery: a major collection copies what is
+                // retained, so a smaller nursery must not bring it forward.
+                // Cap at usize::MAX on targets that cannot represent 4 GiB.
+                major_threshold_bytes: Some(4usize.saturating_mul(1024 * 1024 * 1024)),
                 // Large evaluations reuse the CLI allocator's existing pre-faulting.
                 chunk_bytes: 2 * 1024 * 1024,
                 ..Default::default()

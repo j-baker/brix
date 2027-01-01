@@ -3,21 +3,21 @@
 
 use crate::builtins::paths::new_hash_allow_empty;
 use crate::builtins::strings::xp_settings;
+use crate::context_table::{ContextItem, ContextTable, PathId};
 use crate::error::{msg, ErrorKind};
 use crate::evaluator::Evaluator;
 use crate::managed_bindings;
 use crate::managed_builtins::{
     coerce, force_attrs, force_bool, force_list, force_string, force_string_no_ctx,
 };
-use crate::managed_builtins_strings::{self as strings, OwnedContext};
+use crate::managed_builtins_strings as strings;
 use crate::managed_eval::{allocation, Machine};
 use crate::managed_heap::{
     BindingsRoot, CellKind, CellRoot, RootedAttr, Roots, ValueRoot, ValueView,
 };
 use crate::managed_language::Language;
-use crate::string_context::StringContext;
 use crate::symbol::{sym, Symbol};
-use crate::value::{ContextElem, SrcPos};
+use crate::value::SrcPos;
 use crate::Result;
 use brix_store::{
     ContentAddress, ContentAddressMethod, Derivation, DerivationOutput, HashAlgo, StorePath,
@@ -86,7 +86,7 @@ struct DrvAttrs {
     /// them. Nix raises it where it first serialises the derivation, after
     /// every attribute has been evaluated (see [`pending_json_error`]).
     json_error: Option<String>,
-    context: Vec<OwnedContext>,
+    context: Vec<ContextItem>,
     content_addressed: bool,
     is_impure: bool,
     output_hash: Option<BString>,
@@ -235,34 +235,48 @@ fn foreign_error(ev: &Evaluator<'_>, e: &str) -> crate::Error {
     ev.error(ErrorKind::Foreign, e)
 }
 
-/// Everything the attribute strings refer to is an input.
+/// Everything the attribute strings refer to is an input. The context is in
+/// Nix's order, which decides the first error and the order of warnings.
 fn add_context_inputs(
     ev: &Evaluator<'_>,
     drv: &mut Derivation,
-    context: &StringContext<'_>,
+    table: &ContextTable,
+    context: &[ContextItem],
     json_error: &Option<String>,
 ) -> Result<()> {
+    for item in context {
+        if let ContextItem::Opaque(path)
+        | ContextItem::DrvDeep(path)
+        | ContextItem::Built { drv: path, .. }
+        | ContextItem::Path(path) = *item
+        {
+            strings::utf8_path(table, path)?;
+        }
+    }
+    let store_path = |path: PathId| table.store_path(path).map_err(|e| store_error(ev, e));
     let mut masked_text: Option<Vec<u8>> = None;
-    for c in context {
-        match *c {
-            ContextElem::DrvDeep(d) => add_drv_closure(ev, drv, d)?,
-            ContextElem::Built { drv: d, output } => {
-                let d = ev.store_path_of(d)?;
+    for item in context {
+        match *item {
+            ContextItem::DrvDeep(d) => add_drv_closure(ev, drv, &store_path(d)?),
+            ContextItem::Built { drv: d, output } => {
+                let d = store_path(d)?;
+                let output = table.output_name(output);
                 drv.input_drvs.entry(d).or_default().insert(output);
             }
-            ContextElem::Opaque(p) => {
-                drv.input_srcs.insert(ev.store_path_of(p)?);
+            ContextItem::Opaque(p) => {
+                drv.input_srcs.insert(store_path(p)?);
             }
-            ContextElem::Path(p) => {
+            ContextItem::Path(p) => {
+                let p = strings::utf8_path(table, p)?;
                 warn_unreferenced_path(ev, drv, &mut masked_text, json_error, p)?
             }
             // Only a known store path can be in the derivation's text.
-            ContextElem::LazyPath(tree) => {
+            ContextItem::LazyPath(tree) => {
                 if let Some(p) = ev.known_lazy_path(tree) {
                     warn_unreferenced_path(ev, drv, &mut masked_text, json_error, p)?;
                 }
             }
-            ContextElem::LazyHash { .. } => {
+            ContextItem::LazyHash { .. } => {
                 unreachable!("an accumulated context never holds lazy hashes")
             }
         }
@@ -274,17 +288,16 @@ fn add_context_inputs(
 /// input, every derivation in it with all its outputs.
 #[cold]
 #[inline(never)]
-fn add_drv_closure(ev: &Evaluator<'_>, drv: &mut Derivation, d: &str) -> Result<()> {
-    let d = ev.store_path_of(d)?;
-    for j in ev.closure_of(&d) {
+fn add_drv_closure(ev: &Evaluator<'_>, drv: &mut Derivation, d: &StorePath) {
+    for j in ev.closure_of(d) {
         if j.is_derivation() {
             if let Some(inner) = ev.store.borrow().derivation(&j) {
-                drv.input_drvs.insert(j.clone(), inner.output_names());
+                drv.input_drvs
+                    .insert(j.clone(), inner.output_names().clone());
             }
         }
         drv.input_srcs.insert(j);
     }
-    Ok(())
 }
 
 /// A store path mentioned without context: Nix warns if the derivation
@@ -746,14 +759,10 @@ fn derivation_strict<'r, 'h>(
         drv.env
             .insert("__json".into(), structured_json(&state.json_attrs));
     }
-    state.context.sort();
+    let table = machine.heap.context_table();
+    table.sort(&mut state.context);
     state.context.dedup();
-    add_context_inputs(
-        ev,
-        &mut drv,
-        &strings::borrowed_context(&state.context)?,
-        &state.json_error,
-    )?;
+    add_context_inputs(ev, &mut drv, table, &state.context, &state.json_error)?;
     if drv.builder.is_empty() {
         return Err(eval_error(ev, "required attribute 'builder' missing"));
     }
@@ -791,46 +800,55 @@ fn derivation_strict<'r, 'h>(
         }
         true
     };
-    let path = ev
+    let (path, outputs) = ev
         .add_derivation(drv, deferred)
         .map_err(|error| add_error(ev, error))?;
-    let outputs = ev
-        .store
-        .borrow()
-        .derivation(&path)
-        .expect("derivation just added")
-        .outputs
-        .clone();
+    let drv_number = machine.heap.context_table().path(&path);
     let value = strings::string(
         machine,
         roots,
         ev.config.store_dir.display(&path).as_bytes(),
-        &[OwnedContext::DrvDeep(path.as_str().as_bytes().to_vec())],
+        &[ContextItem::DrvDeep(drv_number)],
     )?;
     let mut attrs = vec![field(machine, roots, sym::DRV_PATH, value)?];
     for (output_name, output) in &outputs {
         let value = match (output, &fixed_path) {
-            (DerivationOutput::CAFixed(_), Some(fixed)) => strings::string(
+            (DerivationOutput::CAFixed(_), Some(fixed)) => {
+                let text = ev.config.store_dir.display(fixed);
+                built_string(machine, roots, text.as_bytes(), drv_number, output_name)?
+            }
+            _ => output_string(
+                language,
                 machine,
                 roots,
-                ev.config.store_dir.display(fixed).as_bytes(),
-                &[OwnedContext::Built {
-                    drv: path.as_str().as_bytes().to_vec(),
-                    output: output_name.to_vec(),
-                }],
+                (&path, drv_number),
+                name,
+                output_name,
+                output,
             )?,
-            _ => output_string(language, machine, roots, &path, name, output_name, output)?,
         };
         attrs.push(field(machine, roots, ev.intern(output_name), value)?);
     }
     set(machine, roots, attrs)
 }
 
-pub(crate) fn output_string<'r, 'h>(
+/// `bytes` with the context of output `output_name` of the derivation.
+fn built_string<'r, 'h>(
+    machine: &mut Machine<'h>,
+    roots: &Roots<'r, 'h>,
+    bytes: &[u8],
+    drv: PathId,
+    output_name: &[u8],
+) -> Result<ValueRoot<'r, 'h>> {
+    let output = machine.heap.context_table().output(output_name);
+    strings::string(machine, roots, bytes, &[ContextItem::Built { drv, output }])
+}
+
+fn output_string<'r, 'h>(
     language: &Language<'_>,
     machine: &mut Machine<'h>,
     roots: &Roots<'r, 'h>,
-    drv_path: &StorePath,
+    (drv_path, drv_number): (&StorePath, PathId),
     drv_name: &str,
     output_name: &[u8],
     output: &DerivationOutput,
@@ -844,15 +862,7 @@ pub(crate) fn output_string<'r, 'h>(
         None => brix_store::derivation::downstream_placeholder(drv_path, output_name)
             .map_err(|error| store_error(ev, error))?,
     };
-    strings::string(
-        machine,
-        roots,
-        bytes.as_bytes(),
-        &[OwnedContext::Built {
-            drv: drv_path.as_str().as_bytes().to_vec(),
-            output: output_name.to_vec(),
-        }],
-    )
+    built_string(machine, roots, bytes.as_bytes(), drv_number, output_name)
 }
 
 pub(crate) fn imported_drv_to_value<'r, 'h>(
@@ -865,25 +875,22 @@ pub(crate) fn imported_drv_to_value<'r, 'h>(
 ) -> Result<ValueRoot<'r, 'h>> {
     machine.with_roots(|machine, temporary| {
         let ev = language.legacy();
-        let drv = ev
-            .store
-            .borrow()
-            .derivation(store_path)
-            .cloned()
+        let stored = ev.store.borrow().derivation(store_path).cloned();
+        let drv = stored
             .ok_or_else(|| {
                 ev.error_at(
                     ErrorKind::Eval,
                     msg!("path '", path, "' is not a valid derivation"),
                     pos,
                 )
-            })?;
+            })?
+            .read();
+        let drv_number = machine.heap.context_table().path(store_path);
         let value = strings::string(
             machine,
             temporary,
             path,
-            &[OwnedContext::DrvDeep(
-                store_path.as_str().as_bytes().to_vec(),
-            )],
+            &[ContextItem::DrvDeep(drv_number)],
         )?;
         let mut attrs = vec![field(machine, temporary, sym::DRV_PATH, value)?];
         let name = drv
@@ -896,7 +903,13 @@ pub(crate) fn imported_drv_to_value<'r, 'h>(
         for (name, output) in &drv.outputs {
             machine.with_roots(|machine, item_roots| -> Result<()> {
                 let value = output_string(
-                    language, machine, item_roots, store_path, &drv.name, name, output,
+                    language,
+                    machine,
+                    item_roots,
+                    (store_path, drv_number),
+                    &drv.name,
+                    name,
+                    output,
                 )?;
                 let attribute = field(machine, item_roots, ev.intern(name), value)?;
                 attrs.push(RootedAttr {
@@ -985,6 +998,7 @@ mod tests {
                     steady_threshold_bytes: None,
                     trace_collections: false,
                     threshold_bytes: 1024,
+                    ..brix_gc::Config::default()
                 },
                 |heap| {
                     let mut machine = Machine::new(heap);

@@ -1224,7 +1224,12 @@ fn configuration_errors_match_nix() {
 /// is refused rather than read as "off".
 #[test]
 fn brix_switches_are_one_or_zero() {
-    for var in ["BRIX_TIMINGS", "BRIX_FETCH_CACHE_VERIFY"] {
+    for var in [
+        "BRIX_TIMINGS",
+        "BRIX_FETCH_CACHE_VERIFY",
+        "BRIX_GC_WHOLE_ENVIRONMENTS",
+        "BRIX_GC_WHOLE_ENVIRONMENTS_IN_MINORS",
+    ] {
         let out = run(brix().env(var, "yes").args(["eval", "--expr", "1"]));
         assert_eq!(out.status, 1, "{var}: {}", out.stdout);
         assert_eq!(
@@ -1235,6 +1240,36 @@ fn brix_switches_are_one_or_zero() {
         assert_eq!((out.status, out.stdout.as_str()), (0, "1\n"), "{var}");
         assert_eq!(out.stderr, "", "{var}");
     }
+    // Collections clear the variables nothing can read, unless told not to. Those
+    // that do say so after the line that starts them.
+    let source = "let big = builtins.genList (i: [ i ]) 50000; unused = builtins.length big;
+        in builtins.foldl' (sum: f: sum + f 1) 0 (builtins.genList (i: x: x + i) 50000)";
+    for (whole, whole_in_minors, expected) in [
+        ("0", "0", [true, true]),
+        ("0", "1", [false, true]),
+        ("1", "0", [false, false]),
+        ("1", "1", [false, false]),
+    ] {
+        let out = run(brix()
+            .env("BRIX_TIMINGS", "1")
+            .env("BRIX_GC_THRESHOLD_BYTES", "65536")
+            .env("BRIX_GC_WHOLE_ENVIRONMENTS", whole)
+            .env("BRIX_GC_WHOLE_ENVIRONMENTS_IN_MINORS", whole_in_minors)
+            .args(["eval", "--expr", source]));
+        assert_eq!(out.stdout, "1250025000\n", "{}", out.stderr);
+        for (kind, pruned) in ["kind=minor", "kind=major"].into_iter().zip(expected) {
+            let collections: Vec<&str> = out
+                .stderr
+                .split("gc start: ")
+                .skip(1)
+                .filter(|text| text.lines().next().unwrap().contains(kind))
+                .collect();
+            assert!(!collections.is_empty(), "{kind}: {}", out.stderr);
+            for text in collections {
+                assert_eq!(text.contains("gc pruning: "), pruned, "{kind}: {text}");
+            }
+        }
+    }
     // `BRIX_TIMINGS=1` reaches the evaluator, which reports its counters.
     let out = run(brix()
         .env("BRIX_TIMINGS", "1")
@@ -1242,11 +1277,29 @@ fn brix_switches_are_one_or_zero() {
     assert_eq!(out.stdout, "1\n", "{}", out.stderr);
     assert!(out.stderr.starts_with("brix timings:\n"), "{}", out.stderr);
     assert!(out.stderr.contains("gc: 0 collections,"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains(" bytes in the whole run\n"),
+        "{}",
+        out.stderr
+    );
+    let drv = r#"(derivation { name = "x"; system = "x"; builder = "x"; }).drvPath"#;
+    let out = run(brix()
+        .env("BRIX_TIMINGS", "1")
+        .args(["eval", "--raw", "--expr", drv]));
+    assert!(
+        out.stderr.contains("\nderivations: 1 stored, "),
+        "{}",
+        out.stderr
+    );
 }
 
 #[test]
 fn gc_threshold_override_requires_a_positive_byte_count() {
-    for variable in ["BRIX_GC_THRESHOLD_BYTES", "BRIX_GC_STEADY_THRESHOLD_BYTES"] {
+    for variable in [
+        "BRIX_GC_THRESHOLD_BYTES",
+        "BRIX_GC_STEADY_THRESHOLD_BYTES",
+        "BRIX_GC_MAJOR_THRESHOLD_BYTES",
+    ] {
         for value in ["0", "-1", "yes", "184467440737095516160"] {
             let out = run(brix().env(variable, value).args(["eval", "--expr", "1"]));
             assert_eq!(out.status, 1);
@@ -1263,6 +1316,44 @@ fn gc_threshold_override_requires_a_positive_byte_count() {
     assert_eq!(
         (out.status, out.stdout.as_str(), out.stderr.as_str()),
         (0, "3\n", "")
+    );
+}
+
+#[test]
+fn the_nurseries_and_the_first_major_have_separate_thresholds() {
+    let first_collections = |variables: &[(&str, &str)]| {
+        let source = "builtins.foldl' (sum: i: sum + i) 0 (builtins.genList (i: i) 100000)";
+        let out = run(brix()
+            .env("BRIX_TIMINGS", "1")
+            .envs(variables.iter().copied())
+            .args(["eval", "--expr", source]));
+        assert_eq!(out.stdout, "4999950000\n", "{}", out.stderr);
+        let starts = out.stderr.split("gc start: ").skip(1).take(2);
+        let budget = |line: &str, name: &str| -> usize {
+            let value = line.split(name).nth(1).expect("the line has every budget");
+            value.split(' ').next().unwrap().parse().unwrap()
+        };
+        let budgets = |text: &str| {
+            let line = text.lines().next().unwrap();
+            (
+                budget(line, "nursery_budget="),
+                budget(line, "major_budget="),
+            )
+        };
+        starts.map(budgets).collect::<Vec<_>>()
+    };
+    let first = ("BRIX_GC_THRESHOLD_BYTES", "262144");
+    let steady = ("BRIX_GC_STEADY_THRESHOLD_BYTES", "131072");
+    let major = ("BRIX_GC_MAJOR_THRESHOLD_BYTES", "1073741824");
+    // On its own, the first one is used for everything.
+    assert_eq!(first_collections(&[first]), [(262144, 262144); 2]);
+    assert_eq!(
+        first_collections(&[first, steady]),
+        [(262144, 262144), (131072, 262144)]
+    );
+    assert_eq!(
+        first_collections(&[first, steady, major]),
+        [(262144, 1 << 30), (131072, 1 << 30)]
     );
 }
 

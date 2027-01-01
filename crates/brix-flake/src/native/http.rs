@@ -409,7 +409,7 @@ impl HttpClient {
                     .prepare(self.agent().post(&target), &target, &headers, settings)
                     .send(body),
             };
-            let resp = sent.map_err(&failed)?;
+            let resp = sent.map_err(failed)?;
             // Nix's header callback keeps the last `Link` of the whole
             // chain: a redirect's own counts unless a later response
             // has one too.

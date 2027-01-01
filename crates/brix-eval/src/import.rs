@@ -294,8 +294,8 @@ impl<'a> Evaluator<'a> {
     /// two different accessors (`parser.y`: the root file system's, and
     /// the file's own), by which `parseFlakeInput` tells an input's path
     /// in the flake's own tree from one in another; brix gives both the
-    /// root accessor, so the literal tells. A literal's value is made once,
-    /// when its file is linked, so it is recognised by identity, through
+    /// root accessor, so the literal tells. A literal's value is made once
+    /// (`Evaluator::literal_cell`), so it is recognised by identity, through
     /// variables too, and a path computed from it is not one.
     pub fn path_literal_anchor(&self, pos: SrcPos, p: &PathVal<'a>) -> Option<PathAnchor> {
         let (code_id, _) = self.locate(pos)?;
@@ -306,7 +306,7 @@ impl<'a> Evaluator<'a> {
             .find(|code| code.id == code_id)?;
         code.nodes
             .iter()
-            .zip(code.consts)
+            .zip(*code.literal_cells.get()?)
             .find_map(|(node, cell)| match (*node, cell) {
                 (Node::Path { anchor, .. }, Some(cell)) => match cell.get() {
                     Value::Path(q) if std::ptr::eq(q, p) => Some(anchor),

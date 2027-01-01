@@ -51,6 +51,8 @@ const CHUNK: usize = 4096;
 /// Chunk slots: `CHUNK * CHUNKS` symbols in total (16 million, far above
 /// the ~100k names a nixpkgs evaluation creates).
 const CHUNKS: usize = 4096;
+/// Symbols have numbers below this.
+pub(crate) const MAX_SYMBOLS: usize = CHUNK * CHUNKS;
 
 /// The names of all symbols, readable through `&self` from anywhere a
 /// [`Symbol`] is compared or printed, and appendable through `&self` by
@@ -87,7 +89,10 @@ impl<'a> SymbolKeys<'a> {
     fn push(&self, name: &'a [u8]) -> Symbol {
         let id = self.len.get();
         let (chunk_ix, ix) = (id as usize / CHUNK, id as usize % CHUNK);
-        assert!(chunk_ix < CHUNKS, "too many symbols");
+        assert!(
+            chunk_ix < CHUNKS,
+            "more than {MAX_SYMBOLS} different names in one evaluator"
+        );
         let chunk = match self.chunks[chunk_ix].get() {
             Some(c) => c,
             None => {

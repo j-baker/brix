@@ -64,7 +64,7 @@ use crate::value::{SrcPos, ValueRef};
 pub use raw::Bindings;
 use raw::Repr;
 
-/// An attribute of a set. (`Attr` in Nix.) 16 bytes.
+/// An attribute of a set. (`Attr` in Nix.)
 ///
 /// Two measured alternatives were rejected while sets were still kept in
 /// name order, when every comparison went through `SymbolKeys`: storing
@@ -88,9 +88,8 @@ impl<'a> Attr<'a> {
     }
 }
 
-// An attribute is a symbol, a position and a pointer, without padding; a
-// set's handle is one pointer, so `Value::Attrs` stays 16 bytes.
-const _: () = assert!(std::mem::size_of::<Attr<'static>>() == 8 + std::mem::size_of::<usize>());
+// A set's handle is one pointer, so `Value::Attrs` stays 16 bytes. (The managed
+// heap packs its attributes; these ones are spelled out.)
 const _: () = assert!(std::mem::size_of::<Bindings<'static>>() == std::mem::size_of::<usize>());
 const _: () =
     assert!(std::mem::size_of::<Option<Bindings<'static>>>() == std::mem::size_of::<usize>());
@@ -893,7 +892,7 @@ mod tests {
         fn attr(&self, i: usize, pos: u32) -> Attr<'a> {
             Attr {
                 name: self.sym(i),
-                pos: SrcPos(pos),
+                pos: SrcPos::at(pos),
                 value: self.cell,
             }
         }
@@ -942,7 +941,10 @@ mod tests {
         assert_tree_invariants(b);
         assert_eq!(b.is_tree(), model.len() > FLAT_MAX);
         assert!(b.is_canonical());
-        let got: Vec<(usize, u32)> = b.iter().map(|a| (f.id(a.name), a.pos.0)).collect();
+        let got: Vec<(usize, u32)> = b
+            .iter()
+            .map(|a| (f.id(a.name), a.pos.offset().unwrap()))
+            .collect();
         let mut want: Vec<(usize, u32)> = model.iter().map(|(&k, &v)| (k, v)).collect();
         want.sort_by_key(|&(k, _)| f.sym(k));
         assert_eq!(got, want);
@@ -950,13 +952,13 @@ mod tests {
         let lex: Vec<(usize, u32)> = b
             .lexicographic(f.keys)
             .iter()
-            .map(|a| (f.id(a.name), a.pos.0))
+            .map(|a| (f.id(a.name), a.pos.offset().unwrap()))
             .collect();
         let by_name: Vec<(usize, u32)> = model.iter().map(|(&k, &v)| (k, v)).collect();
         assert_eq!(lex, by_name);
         for (&k, &v) in model {
             let a = b.get(f.sym(k)).unwrap_or_else(|| panic!("missing {k}"));
-            assert_eq!(a.pos.0, v);
+            assert_eq!(a.pos.offset().unwrap(), v);
         }
     }
 
@@ -1069,7 +1071,7 @@ mod tests {
     fn check_lookups<'a>(f: &mut Fixture<'a>, b: Bindings<'a>, ids: &[usize]) {
         for &i in ids {
             assert_eq!(
-                b.get(f.sym(i)).map(|a| a.pos.0),
+                b.get(f.sym(i)).map(|a| a.pos.offset().unwrap()),
                 Some(i as u32),
                 "{} {i}",
                 b.len()
@@ -1124,11 +1126,11 @@ mod tests {
     fn empty_set() {
         let bump = Bump::new();
         let f = Fixture::new(&bump);
-        let e = Bindings::empty(&bump, SrcPos(7));
+        let e = Bindings::empty(&bump, SrcPos::at(7));
         assert_eq!(e.len(), 0);
         assert!(e.is_empty());
         assert!(!e.is_tree());
-        assert_eq!(e.pos(), SrcPos(7));
+        assert_eq!(e.pos(), SrcPos::at(7));
         assert_eq!(e.iter().next().map(|a| a.name), None);
         assert_eq!(e.as_flat().map(<[_]>::len), Some(0));
         assert!(e.get(f.sym(0)).is_none());
@@ -1144,9 +1146,9 @@ mod tests {
     fn one_attribute() {
         let bump = Bump::new();
         let mut f = Fixture::new(&bump);
-        let one = f.set_at([42], SrcPos(3));
+        let one = f.set_at([42], SrcPos::at(3));
         assert_eq!(one.len(), 1);
-        assert_eq!(one.pos(), SrcPos(3));
+        assert_eq!(one.pos(), SrcPos::at(3));
         assert_eq!(f.ids(one), vec![42]);
         check_lookups(&mut f, one, &[42]);
         let other = f.set([7]);
@@ -1199,13 +1201,13 @@ mod tests {
         for n in [0, 3, FLAT_MAX, FLAT_MAX + 1, 200] {
             let ids = f.in_set_order(0..n);
             let mut calls = Vec::new();
-            let b = Bindings::from_fn(&bump, n, SrcPos(9), |k| {
+            let b = Bindings::from_fn(&bump, n, SrcPos::at(9), |k| {
                 calls.push(k);
                 f.attr(ids[k], ids[k] as u32)
             });
             assert_eq!(calls, (0..n).collect::<Vec<_>>());
             assert_eq!(b.len(), n);
-            assert_eq!(b.pos(), SrcPos(9));
+            assert_eq!(b.pos(), SrcPos::at(9));
             assert_eq!(f.ids(b), ids);
         }
     }
@@ -1259,17 +1261,15 @@ mod tests {
         assert_eq!(kept.len(), FLAT_MAX + 1);
         // `map` keeps the shape on both sides of the boundary.
         for b in [full, tree] {
-            let mapped = Bindings::map(&bump, b, SrcPos(1), |a| Attr {
+            let mapped = Bindings::map(&bump, b, SrcPos::at(1), |a| Attr {
                 name: a.name,
-                pos: SrcPos(a.pos.0 + 1000),
+                pos: SrcPos::at(a.pos.offset().unwrap() + 1000),
                 value: a.value,
             });
             assert_eq!(mapped.is_tree(), b.is_tree());
-            assert_eq!(mapped.pos(), SrcPos(1));
-            assert!(mapped
-                .iter()
-                .zip(b.iter())
-                .all(|(m, o)| m.name == o.name && m.pos.0 == o.pos.0 + 1000));
+            assert_eq!(mapped.pos(), SrcPos::at(1));
+            assert!(mapped.iter().zip(b.iter()).all(|(m, o)| m.name == o.name
+                && m.pos.offset().unwrap() == o.pos.offset().unwrap() + 1000));
         }
     }
 
@@ -1289,11 +1289,11 @@ mod tests {
         ];
         for (ln, l) in &shapes {
             for (rn, r) in &shapes {
-                let left = f.set_at(l.iter().copied(), SrcPos(11));
+                let left = f.set_at(l.iter().copied(), SrcPos::at(11));
                 let mut right_attrs: Vec<Attr<'_>> =
                     r.iter().map(|&i| f.attr(i, 1_000_000 + i as u32)).collect();
                 Bindings::sort_dedup(&mut right_attrs);
-                let right = Bindings::from_sorted(&bump, &right_attrs, SrcPos(22));
+                let right = Bindings::from_sorted(&bump, &right_attrs, SrcPos::at(22));
                 let merged = f.update(left, right);
                 let mut model: BTreeMap<usize, u32> = l.iter().map(|&i| (i, i as u32)).collect();
                 model.extend(r.iter().map(|&i| (i, 1_000_000 + i as u32)));
@@ -1325,7 +1325,7 @@ mod tests {
         let mut attrs: Vec<Attr<'_>> = names
             .iter()
             .enumerate()
-            .map(|(i, n)| Attr::new(f.table.intern(n), SrcPos(i as u32), f.cell))
+            .map(|(i, n)| Attr::new(f.table.intern(n), SrcPos::at(i as u32), f.cell))
             .collect();
         assert!(attrs
             .iter()
@@ -1344,26 +1344,30 @@ mod tests {
         assert_eq!(lex, expected);
         for (i, n) in names.iter().enumerate() {
             let s = f.table.get(n).unwrap();
-            assert_eq!(b.get(s).map(|a| a.pos.0), Some(i as u32));
+            assert_eq!(b.get(s).map(|a| a.pos.offset().unwrap()), Some(i as u32));
         }
         // A tree of such names, created in reverse name order.
         let mut many: Vec<Attr<'_>> = (0..300u32)
             .rev()
             .map(|i| {
                 let s = f.table.intern(format!("propagat{i:04}").as_bytes());
-                Attr::new(s, SrcPos(i), f.cell)
+                Attr::new(s, SrcPos::at(i), f.cell)
             })
             .collect();
         Bindings::sort_dedup(&mut many);
         let t = Bindings::from_sorted(&bump, &many, SrcPos::NONE);
         assert!(t.is_tree());
-        let iterated: Vec<u32> = t.iter().map(|a| a.pos.0).collect();
+        let iterated: Vec<u32> = t.iter().map(|a| a.pos.offset().unwrap()).collect();
         assert_eq!(iterated, (0..300).rev().collect::<Vec<_>>());
-        let lex: Vec<u32> = t.lexicographic(f.keys).iter().map(|a| a.pos.0).collect();
+        let lex: Vec<u32> = t
+            .lexicographic(f.keys)
+            .iter()
+            .map(|a| a.pos.offset().unwrap())
+            .collect();
         assert_eq!(lex, (0..300).collect::<Vec<_>>());
         for i in 0..300u32 {
             let s = f.table.get(format!("propagat{i:04}").as_bytes()).unwrap();
-            assert_eq!(t.get(s).map(|a| a.pos.0), Some(i));
+            assert_eq!(t.get(s).map(|a| a.pos.offset().unwrap()), Some(i));
         }
     }
 
@@ -1400,18 +1404,18 @@ mod tests {
         let small = Bindings::from_sorted(&bump, &small_attrs, SrcPos::NONE);
         let merged = f.update(big, small);
         assert_eq!(merged.len(), 3001);
-        assert_eq!(merged.get(f.sym(5)).unwrap().pos.0, 999);
-        assert_eq!(merged.get(f.sym(2999)).unwrap().pos.0, 998);
-        assert_eq!(merged.get(f.sym(4000)).unwrap().pos.0, 997);
-        assert_eq!(merged.get(f.sym(6)).unwrap().pos.0, 6);
+        assert_eq!(merged.get(f.sym(5)).unwrap().pos.offset().unwrap(), 999);
+        assert_eq!(merged.get(f.sym(2999)).unwrap().pos.offset().unwrap(), 998);
+        assert_eq!(merged.get(f.sym(4000)).unwrap().pos.offset().unwrap(), 997);
+        assert_eq!(merged.get(f.sym(6)).unwrap().pos.offset().unwrap(), 6);
         // The original is untouched.
-        assert_eq!(big.get(f.sym(5)).unwrap().pos.0, 5);
+        assert_eq!(big.get(f.sym(5)).unwrap().pos.offset().unwrap(), 5);
         assert_eq!(big.len(), 3000);
         // Left wins nowhere: small // big keeps big's values.
         let merged2 = f.update(small, big);
         assert_eq!(merged2.len(), 3001);
-        assert_eq!(merged2.get(f.sym(5)).unwrap().pos.0, 5);
-        assert_eq!(merged2.get(f.sym(4000)).unwrap().pos.0, 997);
+        assert_eq!(merged2.get(f.sym(5)).unwrap().pos.offset().unwrap(), 5);
+        assert_eq!(merged2.get(f.sym(4000)).unwrap().pos.offset().unwrap(), 997);
         assert_eq!(f.ids(merged2), f.in_set_order((0..3000).chain([4000])));
     }
 
@@ -1419,7 +1423,7 @@ mod tests {
     fn remove_and_flatten() {
         let bump = Bump::new();
         let f = Fixture::new(&bump);
-        let big = f.set_at(0..300, SrcPos(5));
+        let big = f.set_at(0..300, SrcPos::at(5));
         let small = f.remove(big, 0..250);
         assert_eq!(small.len(), 50);
         assert!(!small.is_tree());
@@ -1452,12 +1456,12 @@ mod tests {
         let mut attrs = vec![
             Attr {
                 name: a,
-                pos: SrcPos(2),
+                pos: SrcPos::at(2),
                 value: f.cell,
             },
             Attr {
                 name: z,
-                pos: SrcPos(1),
+                pos: SrcPos::at(1),
                 value: f.cell,
             },
         ];
@@ -1485,7 +1489,10 @@ mod tests {
             f.attr(1, 5),
         ];
         Bindings::sort_dedup(&mut attrs);
-        let got: Vec<(usize, u32)> = attrs.iter().map(|a| (f.id(a.name), a.pos.0)).collect();
+        let got: Vec<(usize, u32)> = attrs
+            .iter()
+            .map(|a| (f.id(a.name), a.pos.offset().unwrap()))
+            .collect();
         let mut want = vec![(1, 5), (2, 4), (3, 3)];
         want.sort_by_key(|&(i, _)| f.sym(i));
         assert_eq!(got, want);
@@ -1697,7 +1704,7 @@ mod tests {
                     _ => {
                         let mapped = Bindings::map(&bump, set, SrcPos::NONE, |a| Attr {
                             name: a.name,
-                            pos: SrcPos(a.pos.0 + 1),
+                            pos: SrcPos::at(a.pos.offset().unwrap() + 1),
                             value: a.value,
                         });
                         for v in model.values_mut() {
@@ -1709,7 +1716,10 @@ mod tests {
                 check_model(&f, set, &model);
                 for _ in 0..20 {
                     let k = rng.random_range(0..universe);
-                    assert_eq!(set.get(f.sym(k)).map(|a| a.pos.0), model.get(&k).copied());
+                    assert_eq!(
+                        set.get(f.sym(k)).map(|a| a.pos.offset().unwrap()),
+                        model.get(&k).copied()
+                    );
                 }
             }
         }

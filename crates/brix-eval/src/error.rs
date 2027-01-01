@@ -263,7 +263,9 @@ pub enum ErrorKind {
     /// An exception that is not a Nix `Error`: nlohmann's, when it is
     /// asked to write a string that is not UTF-8 as JSON. `handleExceptions`
     /// prints only `error: <message>`: no trace is ever added to it, and
-    /// neither `tryEval` nor `addErrorContext` sees it.
+    /// neither `tryEval` nor `addErrorContext` sees it. Also brix's own
+    /// limit on the size of its heap, which should end an evaluation the
+    /// same way.
     Foreign,
 }
 

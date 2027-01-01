@@ -313,7 +313,7 @@ impl<'a> Evaluator<'a> {
         let global = GlobalNode(code.node_base + node.0);
         match *code.node(node) {
             Node::Int(_) | Node::Float(_) | Node::Str(_) | Node::Path { .. } => {
-                Lazy::Const(code.consts[node.0 as usize].expect("literal constant"))
+                Lazy::Const(self.literal_cell(code, node))
             }
             Node::Var {
                 var: VarRef::Env { level, displ },
@@ -361,9 +361,7 @@ impl<'a> Evaluator<'a> {
         let strict = |child: NodeId| self.compiled(code, child, depth + 1);
         match *code.node(node) {
             Node::Int(_) | Node::Float(_) | Node::Str(_) | Node::Path { .. } => {
-                let v = code.consts[node.0 as usize]
-                    .expect("literal has a constant")
-                    .get();
+                let v = self.literal_cell(code, node).get();
                 self.mk(move |_, _| Ok(v))
             }
             Node::Var {
@@ -403,6 +401,7 @@ impl<'a> Evaluator<'a> {
                 default,
             } => {
                 let s = strict(subject);
+                let default = default.get();
                 match (code.attr_names_in(path), default) {
                     // `x.name`, the commonest select: one static name, no
                     // `or`. The successful path is inlined; anything that

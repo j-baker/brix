@@ -7,12 +7,13 @@ use brix_store::{
     AccessorId, CanonPath, ContentAddressMethod, FileType, Hash, HashAlgo, StorePath,
 };
 
+use crate::context_table::ContextItem;
 use crate::error::{msg, ErrorKind};
 use crate::managed_bindings as bindings;
 use crate::managed_builtins::{
     coerce, force_attrs, force_bool, force_function, force_list, force_string, force_string_no_ctx,
 };
-use crate::managed_builtins_strings::{self as strings, OwnedContext};
+use crate::managed_builtins_strings as strings;
 use crate::managed_eval::{allocation, Machine};
 use crate::managed_heap::{CellRoot, RootedAttr, Roots, ValueRoot, ValueView};
 use crate::managed_language::Language;
@@ -27,7 +28,7 @@ pub(crate) fn coerce_path<'h>(
     cell: CellRoot<'_, 'h>,
     pos: SrcPos,
     ctx: &str,
-) -> Result<(AccessorId, Vec<u8>, Vec<OwnedContext>)> {
+) -> Result<(AccessorId, Vec<u8>, Vec<ContextItem>)> {
     l.legacy().with_stack(|| {
         m.with_roots(|m, r| {
             let value = l
@@ -50,11 +51,11 @@ pub(crate) fn coerce_path<'h>(
                     let (bytes, mut context) = strings::snapshot(m, value);
                     let hashes: Vec<_> = context
                         .iter()
-                        .filter_map(|c| match c {
-                            OwnedContext::LazyHash { offset, tree } => {
+                        .filter_map(|c| match *c {
+                            ContextItem::LazyHash { offset, tree } => {
                                 Some(crate::lazy_tree::LazyHash {
-                                    offset: *offset as usize,
-                                    tree: *tree,
+                                    offset: offset as usize,
+                                    tree,
                                 })
                             }
                             _ => None,
@@ -62,7 +63,7 @@ pub(crate) fn coerce_path<'h>(
                         .collect();
                     if let [hash] = hashes.as_slice() {
                         if let Some(path) = l.legacy().lazy_text_path(&bytes, *hash) {
-                            context.retain(|c| !matches!(c, OwnedContext::LazyHash { .. }));
+                            context.retain(|c| !c.is_lazy_hash());
                             let path = l.legacy().canon_path(&path)?;
                             return Ok((
                                 l.legacy().root_accessor,
@@ -112,10 +113,11 @@ pub(crate) fn realise_path<'h>(
         if strings::needs_build(&context) {
             crate::runtime::ordered_effect()?;
         }
+        let table = m.heap.context_table().clone();
         m.heap
             .blocking(|| {
                 l.legacy()
-                    .realise_context(&strings::borrowed_context(&context)?, true)
+                    .realise_context(&strings::borrowed_context(&table, &context)?, true)
             })
             .inspect_err(|e| {
                 l.legacy().add_trace(
@@ -143,12 +145,12 @@ pub(crate) fn lazy_path_string<'r, 'h>(
     with_context: bool,
 ) -> Result<ValueRoot<'r, 'h>> {
     if let Some((text, offset, tree)) = l.legacy().lazy_path_text(path) {
-        let mut context = vec![OwnedContext::LazyHash {
+        let mut context = vec![ContextItem::LazyHash {
             offset: offset as u32,
             tree,
         }];
         if with_context {
-            context.push(OwnedContext::LazyPath(tree));
+            context.push(ContextItem::LazyPath(tree));
         }
         return strings::string(m, r, &text, &context);
     }
@@ -156,7 +158,7 @@ pub(crate) fn lazy_path_string<'r, 'h>(
     let context = if with_context {
         l.legacy()
             .maybe_store_path(&text)
-            .map(|p| OwnedContext::Path(p.as_str().as_bytes().to_vec()))
+            .map(|p| ContextItem::Path(m.heap.context_table().path(&p)))
             .into_iter()
             .collect::<Vec<_>>()
     } else {
@@ -173,12 +175,8 @@ pub(crate) fn store_path_string<'r, 'h>(
 ) -> Result<ValueRoot<'r, 'h>> {
     let text = l.legacy().config.store_dir.display(path);
     l.legacy().allow_path(crate::mount::store_path_canon(&text));
-    strings::string(
-        m,
-        r,
-        text.as_bytes(),
-        &[OwnedContext::Opaque(path.as_str().as_bytes().to_vec())],
-    )
+    let path = m.heap.context_table().path(path);
+    strings::string(m, r, text.as_bytes(), &[ContextItem::Opaque(path)])
 }
 
 pub(crate) fn call<'r, 'h>(
@@ -271,7 +269,7 @@ fn dispatch<'r, 'h>(
                     pos,
                 )
             })?;
-            let element = OwnedContext::Opaque(store_path.as_str().as_bytes().to_vec());
+            let element = ContextItem::Opaque(m.heap.context_table().path(&store_path));
             if !context.contains(&element) {
                 context.push(element);
             }
@@ -384,7 +382,7 @@ fn dispatch<'r, 'h>(
                             .windows(path.hash_part().len())
                             .any(|w| w == path.hash_part().as_bytes())
                         {
-                            context.push(OwnedContext::Opaque(path.as_str().as_bytes().to_vec()));
+                            context.push(ContextItem::Opaque(m.heap.context_table().path(&path)));
                         }
                     }
                 }
@@ -486,7 +484,7 @@ fn path_component<'r, 'h>(
     let (start, end) = if parent {
         match bytes.iter().rposition(|b| *b == b'/') {
             None | Some(0) => {
-                context.retain(|c| !matches!(c, OwnedContext::LazyHash { .. }));
+                context.retain(|c| !c.is_lazy_hash());
                 return strings::string(
                     m,
                     r,
@@ -513,7 +511,7 @@ fn path_component<'r, 'h>(
     // Slash cuts cannot split a hash. Keep hidden path context, reposition
     // hashes wholly within the selected substring, discard other text hashes.
     context.retain_mut(|c| match c {
-        OwnedContext::LazyHash { offset, .. } => {
+        ContextItem::LazyHash { offset, .. } => {
             let at = *offset as usize;
             if at >= start && at + crate::lazy_tree::HASH_LEN <= end {
                 *offset -= start as u32;
@@ -562,7 +560,8 @@ fn find_file<'r, 'h>(
             let path = strings::materialize(l, m, t, path)?;
             let (path, context) = strings::snapshot(m, path);
             if strings::needs_build(&context) { crate::runtime::ordered_effect()?; }
-            m.heap.blocking(|| ev.realise_context(&strings::borrowed_context(&context)?, false)).map_err(|e| match e.invalid_path.get() {
+            let table = m.heap.context_table().clone();
+            m.heap.blocking(|| ev.realise_context(&strings::borrowed_context(&table, &context)?, false)).map_err(|e| match e.invalid_path.get() {
                 Some(invalid) => ev.error_at(ErrorKind::Eval, msg!("cannot find '", path, "', since path '", invalid.as_str(), "' is not valid"), pos), None => e,
             })?;
             Ok::<_, crate::Error>((prefix, path))
@@ -606,7 +605,8 @@ fn to_file<'r, 'h>(
     )?;
     let contents = strings::materialize(l, m, r, contents)?;
     let (contents, context) = strings::snapshot(m, contents);
-    let context = strings::borrowed_context(&context)?;
+    let table = m.heap.context_table().clone();
+    let context = strings::borrowed_context(&table, &context)?;
     let warn = |path: &str| -> Result<()> {
         crate::runtime::ordered_effect()?;
         ev.host.warn(&msg!("Using 'builtins.toFile' to create a file named '", name, "' that references the store path '", ev.config.store_dir.as_str(), "/", path, "' without a proper context. The resulting file will not have a correct store reference, so this is unreliable and may stop working in the future."));
@@ -827,7 +827,7 @@ fn add_path<'r, 'h>(
     filter: Option<CellRoot<'_, 'h>>,
     method: ContentAddressMethod,
     expected_hash: Option<Hash>,
-    context: &[OwnedContext],
+    context: &[ContextItem],
 ) -> Result<ValueRoot<'r, 'h>> {
     let ev = l.legacy();
     let result = (|| {
@@ -838,8 +838,10 @@ fn add_path<'r, 'h>(
             if strings::needs_build(context) {
                 crate::runtime::ordered_effect()?;
             }
-            m.heap
-                .blocking(|| ev.realise_context(&strings::borrowed_context(context)?, false))?;
+            let table = m.heap.context_table().clone();
+            m.heap.blocking(|| {
+                ev.realise_context(&strings::borrowed_context(&table, context)?, false)
+            })?;
         }
         let expected_path = match expected_hash {
             Some(hash) => Some(
@@ -1040,6 +1042,7 @@ mod tests {
                     trace_collections: false,
                     threshold_bytes: 1024,
                     stress,
+                    ..brix_gc::Config::default()
                 },
                 |heap| {
                     let mut machine = Machine::new(heap);
@@ -1121,6 +1124,7 @@ mod tests {
                 trace_collections: false,
                 threshold_bytes: 1024,
                 stress: true,
+                ..brix_gc::Config::default()
             },
             |heap| {
                 let mut machine = Machine::new(heap);

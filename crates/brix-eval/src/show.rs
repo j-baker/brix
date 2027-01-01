@@ -125,7 +125,7 @@ fn show_level(ev: &Evaluator<'_>, code: &LinkedCode<'_>, node: NodeId, out: &mut
             show(ev, code, subject, out);
             out.extend_from_slice(").".as_bytes());
             show_attr_path(ev, code, code.attr_names_in(path), out);
-            if let Some(d) = default {
+            if let Some(d) = default.get() {
                 out.extend_from_slice(" or (".as_bytes());
                 show(ev, code, d, out);
                 out.push(b')');
@@ -170,7 +170,7 @@ fn show_level(ev: &Evaluator<'_>, code: &LinkedCode<'_>, node: NodeId, out: &mut
                     }
                     first = false;
                     ident(ev, out, f.name);
-                    if let Some(d) = f.default {
+                    if let Some(d) = f.default.get() {
                         out.extend_from_slice(" ? ".as_bytes());
                         show(ev, code, d, out);
                     }

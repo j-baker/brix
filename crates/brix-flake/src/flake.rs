@@ -108,7 +108,7 @@ pub struct FlakePos {
     /// crate (the facade's is brix-eval's `SrcPos`): a trace that names
     /// the position ([`Error::trace_at`]) is shown with the code there by
     /// the host, which resolves it.
-    pub handle: u32,
+    pub handle: u64,
 }
 
 impl std::fmt::Display for FlakePos {

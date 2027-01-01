@@ -20,9 +20,7 @@ impl<'h> Heap<'h> {
         let category = match attr.map(|attr| self.read_view(attr)) {
             None => 0,
             Some(ValueView::String(s)) => {
-                if s.contexts()
-                    .any(|c| matches!(c, ContextView::LazyHash { .. }))
-                {
+                if s.has_lazy_hash() {
                     4
                 } else if s.bytes() == b"derivation" {
                     2

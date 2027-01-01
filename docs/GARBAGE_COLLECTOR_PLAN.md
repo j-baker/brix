@@ -26,7 +26,7 @@ retain values across calls; their final drop removes the root. Borrowed views
 exclude mutating evaluator calls. The original reference API remains available
 for low-level compatibility. Native flake callbacks reenter the managed runtime
 through a scoped context with the same rooting rules. `brix::Config::gc` sets
-the nursery thresholds (4 GiB initially, 512 MiB after the first successful
+the nursery thresholds (2 GiB initially, 512 MiB after the first successful
 collection by default), chunk size, and stress mode.
 The steady nursery budget stays fixed as the retained graph grows. Major collection
 runs when old occupancy reaches its budget. Its retained-size multiplier
@@ -207,8 +207,8 @@ Retained performance changes include:
   directly and publish its exact initialized extent, avoiding a scratch copy.
   The merge cursor caches whole-leaf identity without changing other traversal
   cursors.
-* String concatenation allocates its bytes once and shares context byte edges,
-  with one preflight for bytes, contexts and the string header. Literal caches
+* String concatenation writes its text once, into the new string, and shares a
+  context that all its parts have, with one preflight for everything. Literal caches
   use dense IDs, and compiled closures use lazy per-file arrays instead of a
   global hash lookup or an eagerly allocated duplicate reference-runtime table.
 * Forcing consumers that only need a cell's memoized value avoid a separate
@@ -387,16 +387,16 @@ are never scanned for possible addresses.
 
 | Allocation | Edges visited |
 | --- | --- |
-| Value cell | Only the active `Value` variant's payload |
-| Environment | Parent and all initialized value slots |
+| Value cell | The one object its kind refers to, if any; none while it is being evaluated |
+| Boxed thunk or function (node numbers from 2^27) | Environment |
+| Environment | Parent and all initialized value slots; of those a collection promotes, and of all in a major one, only the slots live code can read (see brix-gc's README, "Pruned collections") |
 | Flat bindings | Attribute value cells |
-| Tree bindings/nodes | Root, child arrays, leaves and attribute values |
-| List | Element storage and element cells |
+| Tree bindings and their nodes | Root; children of an inner node; attribute value cells of a leaf |
+| List | Element cells |
 | App / partial primop application | Function and argument |
-| String | Byte storage, context array, context path/output storage |
-| Path | Path byte storage |
+| String | Context array; the owner of its text, if that is outside the string |
 | Failed value | Owned error wrapper, with appropriate destruction |
-| Bytes, symbols, numeric arrays | No GC edges |
+| Paths, bytes, string contexts, boxed numbers | No GC edges |
 
 Known interior slices are still precise references. Preserve the allocation
 owner and slice offset/length when relocating them. For the initial layout,
@@ -485,17 +485,18 @@ unmeasured header/counter cost to every allocation.
 Use an explicit managed-heap budget, not continuous RSS polling. The current
 generational policy is:
 
-* Nursery threshold: 4 GiB initially, then 512 MiB after the first successful
+* Nursery threshold: 2 GiB initially, then 512 MiB after the first successful
   collection in the facade, configurable. Old objects do not consume this
   budget; survivors are promoted after one collection. A failed collection
   leaves the nursery phase unchanged.
-* Major threshold: initially the configured threshold, then the larger of
-  that threshold and retained old occupancy times a multiplier. The multiplier
+* Major threshold: initially its own configured threshold (4 GiB in the
+  facade), then the larger of that threshold and retained old occupancy times a
+  multiplier. The multiplier
   starts at 2, doubles up to 8 when at least 75% of old occupancy survives a
   major cycle, and resets to 2 when reclamation exceeds 25%. This avoids
   repeatedly marking and compacting a growing, almost entirely live graph.
   With a steady nursery configured, additional old growth between major
-  collections is capped at the initial nursery allowance, preventing this
+  collections is capped at that initial threshold, preventing this
   multiplier from postponing reclamation by many gigabytes.
 * Minor collections trace exact roots, modified old slots, and promoted young
   objects. Major collections mark all reachable old objects. Automatic majors

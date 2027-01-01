@@ -8,7 +8,8 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
 use crate::error::{ErrorKind, EvalError, Position};
 use crate::managed_heap::{
-    CellKind, CellRoot, EnvKind, EnvRoot, Heap, Lease, Roots, ValueKind, ValueRoot, ValueView,
+    CellKind, CellRoot, EnvKind, EnvRoot, Heap, Lease, Roots, Suspension, ValueKind, ValueRoot,
+    ValueView,
 };
 use crate::value::{GlobalNode, SrcPos};
 use crate::Result;
@@ -102,6 +103,9 @@ fn allocation_error(error: brix_gc::Error) -> crate::Error {
             brix_gc::Error::OutOfMemory | brix_gc::Error::AllocationTooLarge => {
                 ErrorKind::OutOfMemory
             }
+            // A limit of brix, not of Nix: unlike that of `OutOfMemory`, the
+            // message is shown.
+            brix_gc::Error::AddressSpace(_) => ErrorKind::Foreign,
             brix_gc::Error::InvalidRange => ErrorKind::Eval,
         },
         format!("garbage collector: {error}"),
@@ -171,6 +175,60 @@ impl<'h> Machine<'h> {
         }
     }
 
+    /// Takes the suspension in `cell` for this worker to evaluate, waiting for
+    /// another worker that is at it already. `None` if the cell has its value by
+    /// then, and an error if that is a failure.
+    #[inline]
+    fn claim<'r>(
+        &mut self,
+        code: &impl Code,
+        roots: &Roots<'r, 'h>,
+        cell: CellRoot<'_, 'h>,
+        pos: SrcPos,
+    ) -> Result<Option<Suspension<'r, 'h>>> {
+        let infinite_recursion = || {
+            EvalError::new(
+                ErrorKind::InfiniteRecursion,
+                "infinite recursion encountered",
+            )
+        };
+        #[cfg(not(brix_parallel))]
+        if let Some(suspension) = self.heap.claim(roots, cell) {
+            return Ok(Some(suspension));
+        }
+        #[cfg(brix_parallel)]
+        loop {
+            use crate::parallel::{wait::WaitError, Claim};
+            match self.heap.claim(roots, cell) {
+                Claim::Acquired(suspension) => return Ok(Some(suspension)),
+                Claim::Ready => break,
+                Claim::Running(_) if self.background.is_some() && self.yields() => {
+                    crate::runtime::note_deferral("a thunk another worker is evaluating");
+                    return Err(crate::error::deferred());
+                }
+                Claim::Running(owner) => match self.heap.wait_on(cell, owner) {
+                    Ok(()) => {}
+                    Err(WaitError::Deferred) => {
+                        crate::runtime::note_deferral("a cycle of waits through this spark");
+                        self.yielded = true;
+                        return Err(crate::error::deferred());
+                    }
+                    Err(WaitError::Recursion) => return Err(infinite_recursion()),
+                    Err(WaitError::Cancelled) => return Err(crate::error::cancelled()),
+                },
+            }
+        }
+        match self.heap.read(cell) {
+            ValueView::Failed(error) => {
+                let error = crate::error::snapshot(error);
+                fix_position(&error, code, pos);
+                Err(error)
+            }
+            ValueView::Blackhole => Err(infinite_recursion()),
+            _ => Ok(None),
+        }
+    }
+
     // Keep thunk evaluation, blackholing and unwind handling out of the tiny
     // forceValue fast path used for already evaluated arguments and variables.
     #[inline(never)]
@@ -183,126 +241,39 @@ impl<'h> Machine<'h> {
     ) -> Result<()> {
         #[cfg(brix_parallel)]
         self.safepoint()?;
-        #[cfg(brix_parallel)]
-        loop {
-            use crate::parallel::{publication::Claim, wait::WaitError};
-            match self.heap.claim(cell) {
-                Claim::Acquired => break,
-                Claim::Ready => {
-                    return match self.heap.read(cell) {
-                        ValueView::Failed(error) => {
-                            let error = crate::error::snapshot(error);
-                            fix_position(&error, code, pos);
-                            Err(error)
-                        }
-                        ValueView::Blackhole => Err(EvalError::new(
-                            ErrorKind::InfiniteRecursion,
-                            "infinite recursion encountered",
-                        )),
-                        _ => Ok(()),
-                    };
-                }
-                Claim::Running(_) if self.background.is_some() && self.yields() => {
-                    crate::runtime::note_deferral("a thunk another worker is evaluating");
-                    return Err(crate::error::deferred());
-                }
-                Claim::Running(owner) => match self.heap.wait_on(cell, owner) {
-                    Ok(()) => {}
-                    Err(WaitError::Deferred) => {
-                        crate::runtime::note_deferral("a cycle of waits through this spark");
-                        self.yielded = true;
-                        return Err(crate::error::deferred());
-                    }
-                    Err(WaitError::Recursion) => {
-                        return Err(EvalError::new(
-                            ErrorKind::InfiniteRecursion,
-                            "infinite recursion encountered",
-                        ))
-                    }
-                    Err(WaitError::Cancelled) => return Err(crate::error::cancelled()),
-                },
-            }
-        }
-        #[cfg(not(brix_parallel))]
-        match self.heap.read(cell) {
-            ValueView::Blackhole => {
-                return Err(EvalError::new(
-                    ErrorKind::InfiniteRecursion,
-                    "infinite recursion encountered",
-                ));
-            }
-            ValueView::Failed(error) => {
-                let error = crate::error::snapshot(error);
-                fix_position(&error, code, pos);
-                return Err(error);
-            }
-            ValueView::Thunk { .. } | ValueView::App(_) => {}
-            _ => return Ok(()),
-        }
-
         out.with_roots(|temp| {
             let machine = self;
-            #[derive(Clone, Copy)]
-            enum Suspended<'r, 'h> {
-                Thunk(EnvRoot<'r, 'h>, GlobalNode),
-                App {
-                    saved: ValueRoot<'r, 'h>,
-                    fun: CellRoot<'r, 'h>,
-                    arg: CellRoot<'r, 'h>,
-                },
-            }
-            impl<'h> Suspended<'_, 'h> {
-                #[inline]
-                fn restore(self, heap: &mut Heap<'h>, cell: CellRoot<'_, 'h>) {
-                    match self {
-                        Self::Thunk(env, node) => heap.store_thunk(cell, env, node),
-                        Self::App { saved, .. } => heap.store(cell, saved),
-                    }
-                }
-            }
-            #[cfg(not(brix_parallel))]
-            let original = machine.heap.read(cell);
-            #[cfg(brix_parallel)]
-            let original = machine.heap.read_suspension(cell);
-            let suspended = match original {
-                // The environment and immutable node ID are the complete thunk
-                // payload. Keep its one managed edge instead of also rooting a
-                // duplicate Value snapshot through blackholing and execution.
-                ValueView::Thunk { env, node } => Suspended::Thunk(env.root(temp), node),
-                // Applications still need their original RawApp object alive
-                // for restoration, in addition to the children passed to code.
-                ValueView::App(app) => Suspended::App {
-                    #[cfg(not(brix_parallel))]
-                    saved: machine.heap.value(temp, cell),
-                    #[cfg(brix_parallel)]
-                    saved: machine.heap.suspension_value(temp, cell),
-                    fun: app.fun().root(temp),
-                    arg: app.arg().root(temp),
-                },
-                _ => unreachable!("the cell was suspended before entering its root frame"),
+            let Some(suspended) = machine.claim(code, temp, cell, pos)? else {
+                return Ok(());
             };
-            machine.heap.store_blackhole(cell);
+            #[cfg(all(test, brix_parallel))]
+            let claimed = machine.heap.collection_epoch();
             // Host callbacks can panic. Restore the original suspension before
             // propagating an unwind, instead of leaving a false blackhole.
             let result = catch_unwind(AssertUnwindSafe(|| match suspended {
-                Suspended::Thunk(env, node) => {
+                Suspension::Thunk { env, node, .. } => {
                     code.with_stack(|| code.eval(machine, temp, env, node))
                 }
-                Suspended::App { fun, arg, .. } => {
+                Suspension::App { fun, arg, .. } => {
                     code.with_stack(|| code.call_in_frame(machine, temp, fun, arg, pos))
                 }
             }));
             match result {
-                Ok(Ok(value)) => {
-                    machine.heap.store(cell, value);
-                    Ok(())
-                }
+                Ok(Ok(value)) => match machine.heap.store(cell, value) {
+                    Ok(()) => Ok(()),
+                    Err(no_memory) => {
+                        machine.heap.restore(cell, suspended);
+                        allocation(Err(no_memory))
+                    }
+                },
                 Ok(Err(error)) => {
                     #[cfg(brix_parallel)]
                     if machine.background.is_some() {
                         // The ordered consumer must choose the error and its
                         // position. Even caught failures must not be warmed.
-                        suspended.restore(&mut machine.heap, cell);
+                        machine.heap.restore(cell, suspended);
+                        #[cfg(test)]
+                        machine.heap.note_restored(claimed);
                         return Err(if error.kind == ErrorKind::Deferred {
                             error
                         } else {
@@ -316,7 +287,7 @@ impl<'h> Machine<'h> {
                     }
                     #[cfg(brix_parallel)]
                     if matches!(error.kind, ErrorKind::Interrupted | ErrorKind::Deferred) {
-                        suspended.restore(&mut machine.heap, cell);
+                        machine.heap.restore(cell, suspended);
                         return Err(error);
                     }
                     // A call_in_frame override may leave one reduction's
@@ -332,17 +303,15 @@ impl<'h> Machine<'h> {
                     };
                     #[cfg(not(test))]
                     let failed = machine.heap.failed(temp, crate::error::snapshot(&error));
-                    match failed {
-                        Ok(failed) => machine.heap.store(cell, failed),
-                        Err(allocation_error) => {
-                            suspended.restore(&mut machine.heap, cell);
-                            return allocation(Err(allocation_error));
-                        }
+                    let stored = failed.and_then(|failed| machine.heap.store(cell, failed));
+                    if let Err(no_memory) = stored {
+                        machine.heap.restore(cell, suspended);
+                        return allocation(Err(no_memory));
                     }
                     Err(error)
                 }
                 Err(panic) => {
-                    suspended.restore(&mut machine.heap, cell);
+                    machine.heap.restore(cell, suspended);
                     resume_unwind(panic)
                 }
             }
@@ -420,6 +389,10 @@ fn fix_position(error: &crate::Error, code: &impl Code, pos: SrcPos) {
     }
 }
 
+#[cfg(test)]
+#[path = "managed_eval_suspension_tests.rs"]
+mod suspension_tests;
+
 #[cfg(all(test, not(brix_parallel)))]
 mod tests {
     use super::*;
@@ -476,6 +449,7 @@ mod tests {
             trace_collections: false,
             threshold_bytes: 512,
             stress: true,
+            ..brix_gc::Config::default()
         }
     }
 
@@ -539,7 +513,7 @@ mod tests {
                     let cell = m.heap.cell(temporary, temporary.null()).unwrap();
                     let env = m.heap.env(temporary, None, &[child, cell]).unwrap();
                     let value = m.heap.thunk(temporary, env, GlobalNode(37));
-                    m.heap.store(cell, value);
+                    m.heap.store(cell, value).unwrap();
                     r.copy(cell)
                 });
                 let panic = TestCode {
@@ -700,7 +674,7 @@ mod tests {
                 assert_eq!(error.kind, ErrorKind::OutOfMemory);
                 machine.heap.collect().unwrap();
                 assert!(matches!(machine.heap.read(app), ValueView::App(_)));
-                machine.heap.store(flag, roots.bool(false));
+                machine.heap.store(flag, roots.bool(false)).unwrap();
                 machine
                     .force_cell(&language, roots, app, SrcPos::NONE)
                     .unwrap();
@@ -807,7 +781,7 @@ mod timing {
             );
             let language = Language::new(ev);
             with_owned_heap(brix_gc::Config { workers: 0,
-                chunk_bytes: 1024 * 1024, steady_threshold_bytes: None, trace_collections: false, threshold_bytes: 1024 * 1024 * 1024, stress: false,
+                chunk_bytes: 1024 * 1024, steady_threshold_bytes: None, trace_collections: false, threshold_bytes: 1024 * 1024 * 1024, stress: false, ..brix_gc::Config::default()
             }, |heap| {
                 let mut machine = Machine::new(heap);
                 machine.with_roots(|m, r| {
@@ -857,13 +831,14 @@ mod pressure {
                 trace_collections: false,
                 threshold_bytes: 32 * 1024,
                 stress: false,
+                ..brix_gc::Config::default()
             },
         )
         .unwrap();
-        let value=eval.eval_str(b"builtins.foldl' (a: x: a + builtins.stringLength (builtins.concatStringsSep \"\" (builtins.genList (_: \"abcdefgh\") 16))) 0 (builtins.genList (x: x) 1000)",b"/").unwrap();
+        let value=eval.eval_str(b"builtins.foldl' (a: x: a + builtins.stringLength (builtins.concatStringsSep \"\" (builtins.genList (_: \"abcdefgh\") 16))) 0 (builtins.genList (x: x) 2000)",b"/").unwrap();
         assert!(matches!(
             eval.view(&value).unwrap(),
-            GcValueView::Int(128000)
+            GcValueView::Int(256000)
         ));
         assert!(
             eval.gc_stats().collections > 5,

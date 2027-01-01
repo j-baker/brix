@@ -30,10 +30,10 @@ repository = "https://github.com/j-baker/brix"
 # Test-only TLS servers (brix-flake, brix-cli).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 brix-syntax = { path = "crates/brix-syntax" }
-# The I/O parts of brix-store (the `std-fs` accessor) and brix-flake (the
-# `native` fetchers) are off unless a member asks for them, so that
-# brix-eval, and brix-flake without `native`, build for wasm (see
-# docs/ARCHITECTURE.md).
+# The native parts of brix-store (the `std-fs` accessor, and `compress`,
+# which is C) and brix-flake (the `native` fetchers) are off unless a
+# member asks for them, so that brix-eval, and brix-flake without
+# `native`, build for wasm (see docs/ARCHITECTURE.md).
 brix-store = { path = "crates/brix-store", default-features = false }
 brix-eval = { path = "crates/brix-eval" }
 brix-gc = { path = "crates/brix-gc" }
@@ -74,6 +74,8 @@ tempfile = "3"
 thiserror = "2"
 # Checksums of compiled-input images (XXH3: fast, no_std, builds for wasm).
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+# Tarballs (brix-flake) and the derivations in memory (brix-store).
+zstd = "0.13"
 
 [profile.release]
 # Fat rather than thin: measured 12-30% faster evaluation (firefox.drvPath

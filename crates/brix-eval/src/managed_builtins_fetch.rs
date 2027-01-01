@@ -735,7 +735,7 @@ mod tests {
                 crate::Config::default(),
                 &host,
             ));
-            with_owned_heap(brix_gc::Config { workers: 0, chunk_bytes: 256, steady_threshold_bytes: None, trace_collections: false, threshold_bytes: 1024, stress }, |heap| {
+            with_owned_heap(brix_gc::Config { workers: 0, chunk_bytes: 256, steady_threshold_bytes: None, trace_collections: false, threshold_bytes: 1024, stress, ..brix_gc::Config::default() }, |heap| {
                 let mut machine = Machine::new(heap);
                 let hash = Hash::of(HashAlgo::Sha256, b"downloaded").to_string(HashFormat::Sri, true);
                 let sources = [
@@ -798,6 +798,7 @@ mod tests {
                 trace_collections: false,
                 threshold_bytes: 1024,
                 stress: true,
+                ..brix_gc::Config::default()
             },
             |heap| {
                 let mut machine = Machine::new(heap);

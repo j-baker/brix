@@ -18,6 +18,35 @@ const OPTIMIZATION_CASES: &[&str] = &[
     "let set = { a = { b = 42; }; }; key = \"a\"; in [ set.${key}.b (set.${key}.missing or 17) (set ? ${key}.b) (set ? ${key}.missing) ]",
     "let set = { a = throw \"must stay lazy\"; }; key = \"a\"; in builtins.all (x: set ? ${key}) [1 2 3]",
     "builtins.toString [ \"a\" [] [ [] \"b\" ] \"c\" ]",
+    // Cells hold integers of up to 60 bits; larger ones and floats are elsewhere.
+    "let p = 576460752303423487; n = 0 - p - 1; max = 9223372036854775807; min = 0 - max - 1; in [ p (p + 1) (p + 1 - 1) n (n - 1) (n - 1 + 1) max min (p + 1 == 576460752303423488) (p < p + 1) (n - 1 < n) (min < n) (builtins.elem (p + 1) [ n p 576460752303423488 ]) (builtins.sort builtins.lessThan [ max p (p + 1) 0 n min (n - 1) 1.5 ]) ]",
+    "let inf = 1.0e308 * 10.0; nan = inf - inf; zero = 0.0 * (-1.0); all = [ nan inf (0 - inf) zero 0.1 5.0e-324 ]; in [ (map toString all) (all == all) ([ nan ] == [ nan ]) (nan == nan) (builtins.elem nan all) (zero == 0.0) ([ nan ] < [ nan ]) ([ zero ] < [ 0.1 ]) ({ a = nan; } == { a = nan; }) ]",
+    "let big = x: x + 576460752303423488; f = builtins.foldl' (a: b: a + b) 0.5; in builtins.deepSeq (builtins.genList big 300) [ (f (builtins.genList big 20)) (builtins.mapAttrs (n: big) { a = 1; b = -1; c = 0.25; }) ]",
+    // Contexts of many paths, which are first met in neither their own order
+    // nor that of the names. The derivation made of them drops the output
+    // dependencies: Nix hashes those otherwise while its store, read-only here,
+    // lacks the `.drv` files (see `STORE_CASES` in differential.rs).
+    r#"let
+      drv = name: derivation { inherit name; builder = "/bin/sh"; system = "x86_64-linux"; outputs = [ "out" "dev" ]; };
+      paths = map drv [ "z" "m" "a" "q" "b" "y" "c" ];
+      text = builtins.concatStringsSep ":" (map (d: "${d.dev}${d}${d.drvPath}") paths);
+      more = builtins.appendContext text {
+        "/nix/store/00000000000000000000000000000000-first.drv" = { outputs = [ "z" "a" ]; allOutputs = true; };
+        "/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-last" = { path = true; };
+      };
+    in [
+      (builtins.getContext text)
+      (builtins.getContext more)
+      (builtins.getContext (builtins.unsafeDiscardOutputDependency more))
+      (builtins.getContext (builtins.addDrvOutputDependencies (builtins.unsafeDiscardOutputDependency (drv "d").drvPath)))
+      (builtins.getContext (builtins.substring 3 9 more))
+      (builtins.getContext (builtins.replaceStrings [ "-z" ] [ "${drv "r"}" ] text))
+      (builtins.hasContext (builtins.unsafeDiscardStringContext more))
+      (derivation { name = "user"; builder = "/bin/sh"; system = "x86_64-linux"; text = builtins.unsafeDiscardOutputDependency text; args = [ "${drv "r"}" ]; }).drvPath
+      (builtins.toJSON paths)
+    ]"#,
+    // The error names the first path of the context.
+    r#"let drv = name: derivation { inherit name; builder = "/bin/sh"; system = "x86_64-linux"; }; in builtins.match "${drv "z"}${drv "m"}${drv "a"}${drv "q"}" "x""#,
 ];
 
 fn managed(host: &TestHost, config: Config, expression: &str, stress: bool) -> Outcome {
@@ -32,6 +61,7 @@ fn managed(host: &TestHost, config: Config, expression: &str, stress: bool) -> O
             trace_collections: false,
             threshold_bytes: 4096,
             chunk_bytes: 1024,
+            ..GcConfig::default()
         },
     )
     .unwrap();

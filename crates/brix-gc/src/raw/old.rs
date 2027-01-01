@@ -8,6 +8,8 @@
 
 use super::*;
 
+mod slots;
+use slots::{SlotRecords, Slots};
 #[cfg(not(target_family = "wasm"))]
 mod parallel;
 #[cfg(not(target_family = "wasm"))]
@@ -20,6 +22,11 @@ pub(super) use maintenance::Maintenance;
 const LIVE: u8 = 1;
 const MARK: u8 = 2;
 const DIRTY: u8 = 4;
+// Set while a pruned collection marks, on an object some owner may read any
+// field of. Reclaiming a page resets its survivors to LIVE. A minor collection
+// reclaims none and leaves the bit on objects it promoted; only majors ask
+// about those again, and `forget_claims` clears it for them first.
+const ALL_FIELDS: u8 = 8;
 const END: usize = usize::MAX;
 const CLASSES: usize = usize::BITS as usize * 4;
 // Index virtual-address granules, not individual objects. Slabs can be
@@ -109,12 +116,12 @@ struct Page {
     bin: usize,
     stride: usize,
     reciprocal: u64,
-    flags: Vec<u8>,
+    flags: Slots<u8>,
     // Objects of this kind differ in size, so their logical lengths are
     // recorded in one of the two fields below. Fixed kinds use neither.
     variable: bool,
     // One length per slot of a variable slab with two or more slots.
-    lengths: Vec<u16>,
+    lengths: Slots<u16>,
     // The length of the only object of a single-slot variable slab.
     single_length: usize,
     free: usize,
@@ -124,6 +131,9 @@ struct Page {
     next_free: usize,
     next_dirty: usize,
     dirty: bool,
+    // Compaction moved objects out of this page, so it has been written to
+    // although `bump` may say that no slot was ever used.
+    vacated: bool,
 }
 
 impl Page {
@@ -245,6 +255,7 @@ impl Compaction {
 }
 
 pub(super) struct OldHeap {
+    budget: Arc<BlockBudget>,
     pages: Vec<Page>,
     // Open-addressed page index: one entry per virtual-address granule/slab
     // overlap, rather than per object. Always less than half full.
@@ -275,7 +286,7 @@ impl OldHeap {
             } else {
                 Self::class_stride(bin % CLASSES)?
             };
-            let lease = (chunk_bytes.clamp(64, SLAB_LIMIT) / stride).clamp(1, parallel::LAB);
+            let lease = Self::slab_slots(stride, chunk_bytes).min(parallel::LAB);
             // Large single-slot slabs have no partial lease, hence no slack.
             *demand = demand
                 .checked_add(workers * (lease - 1))
@@ -297,7 +308,7 @@ impl OldHeap {
         }
         count
     }
-    pub fn new(kinds: usize, chunk_bytes: usize) -> Result<Self> {
+    pub fn new(kinds: usize, chunk_bytes: usize, budget: Arc<BlockBudget>) -> Result<Self> {
         let mut bins = reserved(
             kinds
                 .checked_mul(CLASSES)
@@ -309,6 +320,7 @@ impl OldHeap {
             free: 0,
         });
         Ok(Self {
+            budget,
             pages: Vec::new(),
             lookup: Vec::new(),
             bins,
@@ -345,6 +357,52 @@ impl OldHeap {
             let class = size_class(extent);
             Ok((kind * CLASSES + class, Self::class_stride(class)?))
         }
+    }
+
+    /// Objects per slab. Bounds the size of slabs, so that compaction can return
+    /// empty ones even when only a handful of a formerly large graph is alive.
+    fn slab_slots(stride: usize, chunk_bytes: usize) -> usize {
+        (chunk_bytes.clamp(64, SLAB_LIMIT) / stride).max(1)
+    }
+
+    /// The most bytes in slabs that [`OldHeap::reserve`] takes beyond what would
+    /// do if every slab were full: one object for each bin, and the slack for the
+    /// workers.
+    pub fn partial_slabs(spaces: &[Space], chunk_bytes: usize, workers: usize) -> Result<usize> {
+        let mut demands: Vec<usize> = reserved(spaces.len() * CLASSES)?;
+        demands.resize(spaces.len() * CLASSES, 0);
+        let mut slots = Vec::new();
+        for (kind, space) in spaces.iter().enumerate() {
+            // A fixed-size kind has one bin.
+            let classes = space.fixed_size.map_or(CLASSES, |_| 1);
+            for class in 0..classes {
+                let stride = match space.fixed_size {
+                    Some(bytes) => Self::bin(kind, space, bytes)?.1,
+                    None => Self::class_stride(class)?,
+                };
+                if stride > SLAB_LIMIT {
+                    break;
+                }
+                // The lowest classes are for sizes that no object has.
+                if stride >= size_of::<usize>() {
+                    let bin = kind * CLASSES + class;
+                    demands[bin] = 1;
+                    slots.push((bin, Self::slab_slots(stride, chunk_bytes)));
+                }
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if workers > 1 {
+            Self::worker_slack(&mut demands, spaces, chunk_bytes, workers)?;
+        }
+        let _ = workers;
+        let slabs: usize = slots
+            .iter()
+            .map(|&(bin, slots)| demands[bin].div_ceil(slots))
+            .sum();
+        // A slab of this size or less takes one block.
+        const { assert!(SLAB_LIMIT == BLOCK) };
+        Ok(slabs * BLOCK)
     }
 
     fn class_stride(class: usize) -> Result<usize> {
@@ -411,7 +469,9 @@ impl OldHeap {
             .len()
             .checked_add(added.len())
             .ok_or(Error::AllocationTooLarge)?;
-        if pages != 0 && pages - 1 > (usize::MAX >> self.slot_bits) {
+        // The top bit of a work item is not part of its slot's number: see
+        // `REMEMBERED` in raw/parallel.rs.
+        if pages != 0 && pages - 1 > (usize::MAX >> 1 >> self.slot_bits) {
             return Err(Error::AllocationTooLarge);
         }
         #[cfg(test)]
@@ -481,34 +541,29 @@ impl OldHeap {
             } else {
                 Self::class_stride(bin % CLASSES)?
             };
-            // Bound slab size so compaction can return empty pages even when
-            // only a handful of a formerly large graph remains alive.
-            let slots = (chunk_bytes.clamp(64, SLAB_LIMIT) / stride).max(1);
+            let slots = Self::slab_slots(stride, chunk_bytes);
             let page_count = needed.div_ceil(slots);
             #[cfg(test)]
             reservation_checkpoint()?;
             added
                 .try_reserve(page_count)
                 .map_err(|_| Error::OutOfMemory)?;
+            let variable = space.fixed_size.is_none();
+            let shared_lengths = if variable && slots > 1 { slots } else { 0 };
+            let mut records = SlotRecords::new(slots, shared_lengths);
             while needed != 0 {
                 let bytes = slots.checked_mul(stride).ok_or(Error::AllocationTooLarge)?;
                 let alignment = space.alignment.max(if bytes >= 1 << 20 { 4096 } else { 1 });
                 let layout = Layout::from_size_align(bytes, alignment)
                     .map_err(|_| Error::AllocationTooLarge)?;
-                let mut flags = reserved(slots)?;
-                flags.resize(slots, 0);
-                let variable = space.fixed_size.is_none();
-                let shared_lengths = if variable && slots > 1 { slots } else { 0 };
-                let mut lengths = reserved(shared_lengths)?;
-                lengths.resize(shared_lengths, 0);
+                let (flags, lengths) = records.take(needed.div_ceil(slots))?;
                 #[cfg(test)]
                 reservation_checkpoint()?;
-                // SAFETY: layout is nonempty and validated.
-                let pointer = Pointer::new(unsafe { alloc(layout) }).ok_or(Error::OutOfMemory)?;
+                let run = Run::allocate(&self.budget, space.region, layout)?;
+                run.set_old();
                 let page = Page {
                     chunk: Chunk {
-                        pointer,
-                        layout,
+                        run,
                         used: 0,
                         first_variable: 0,
                     },
@@ -526,6 +581,7 @@ impl OldHeap {
                     next_free: END,
                     next_dirty: END,
                     dirty: false,
+                    vacated: false,
                 };
                 added.push(page);
                 needed = needed.saturating_sub(slots);
@@ -689,6 +745,44 @@ impl OldHeap {
         let fresh = *flag & MARK == 0;
         *flag |= MARK;
         Some(((index << self.slot_bits) | slot, fresh))
+    }
+
+    /// See [`Tracer::claim_all_fields`].
+    pub fn claim_all_fields(&mut self, survivor: Pointer) -> bool {
+        let Some((index, slot)) = self.locate(survivor) else {
+            return false;
+        };
+        let flag = &mut self.pages[index].flags[slot];
+        debug_assert_ne!(*flag & LIVE, 0);
+        let fresh = *flag & ALL_FIELDS == 0;
+        *flag |= ALL_FIELDS;
+        fresh
+    }
+
+    /// Before a pruned major collection: drop the claims that minor ones made on
+    /// objects of these kinds. They would pass for requests of this collection,
+    /// which nobody has made yet. Slots never used have none, and their flags must
+    /// not be written to (see `slots`).
+    pub fn forget_claims(&mut self, kinds: &[usize]) {
+        for page in &mut self.pages {
+            if kinds.contains(&page.kind) {
+                for flag in &mut page.flags[..page.bump] {
+                    *flag &= !ALL_FIELDS;
+                }
+            }
+        }
+    }
+
+    /// Whether the old object at `pointer` was reached in this major
+    /// collection; `None` if the pointer is not into the old generation.
+    #[inline]
+    pub fn is_marked(&self, pointer: Pointer) -> Option<bool> {
+        let (index, slot) = self.locate(pointer)?;
+        Some(self.pages[index].flags[slot] & MARK != 0)
+    }
+
+    pub fn page_kind(&self, page: usize) -> usize {
+        self.pages[page].kind
     }
 
     #[inline]
@@ -964,6 +1058,7 @@ impl OldHeap {
         }
         for page in &mut self.pages {
             page.free = END;
+            page.vacated |= page.bump != 0;
             page.bump = page
                 .flags
                 .iter()
@@ -991,8 +1086,15 @@ impl OldHeap {
     /// Runs after tracing/weak repair, when no scratch entry still needs page
     /// indices. Uses page counters only, never scans old payloads or slots.
     pub fn release_empty_pages(&mut self) {
-        self.pages
-            .retain(|page| page.free_count != page.flags.len());
+        self.pages.retain_mut(|page| {
+            let empty = page.free_count == page.flags.len();
+            // Promotion reserves a slot for every young object, so many pages
+            // are never used.
+            if empty && page.bump == 0 && !page.vacated {
+                page.chunk.run.set_unwritten();
+            }
+            !empty
+        });
         // Page indices can change only after all tracing and weak repair ends.
         self.lookup.fill(END);
         for bin in &mut self.bins {
@@ -1043,7 +1145,7 @@ impl OldHeap {
             + self
                 .pages
                 .iter()
-                .map(|p| p.flags.capacity() + p.lengths.capacity() * size_of::<u16>())
+                .map(|p| p.flags.len() + p.lengths.len() * size_of::<u16>())
                 .sum::<usize>()
     }
 
@@ -1069,13 +1171,16 @@ mod tests {
     fn size_classes_preserve_alignment_and_bound_rounding() {
         unsafe fn trace(_: Pointer, _: usize, _: &mut Tracer<'_>) {}
         for alignment in [1, 4, 8, 16, 64, 4096] {
-            let space = Space::new(&Descriptor {
-                name: "variable",
-                fixed_size: None,
-                alignment,
-                trace,
-                drop: None,
-            })
+            let space = Space::new(
+                &Descriptor {
+                    name: "variable",
+                    fixed_size: None,
+                    alignment,
+                    trace,
+                    drop: None,
+                },
+                Region::Other,
+            )
             .unwrap();
             for bytes in 0..16_385 {
                 let extent = round_up(bytes.max(1), space.alignment)
@@ -1110,8 +1215,8 @@ mod tests {
                 trace,
                 drop: None,
             }];
-            let spaces = [Space::new(&descriptors[0]).unwrap()];
-            let mut heap = OldHeap::new(1, SLAB_LIMIT).unwrap();
+            let spaces = [Space::new(&descriptors[0], Region::Other).unwrap()];
+            let mut heap = OldHeap::new(1, SLAB_LIMIT, BlockBudget::new(None)).unwrap();
             let mut demands = heap.demands().unwrap();
             demands[OldHeap::bin(0, &spaces[0], bytes).unwrap().0] = 1;
             heap.reserve(&demands, &spaces, SLAB_LIMIT).unwrap();
@@ -1135,6 +1240,55 @@ mod tests {
             );
             assert_eq!(heap.object(end, &descriptors), None, "{bytes} bytes");
         }
+    }
+
+    /// How many of the pages that hold these bytes have memory.
+    #[cfg(target_os = "linux")]
+    fn present_pages(bytes: &[u8]) -> usize {
+        use std::os::unix::fs::FileExt;
+        let page = rustix::param::page_size();
+        let pagemap = std::fs::File::open("/proc/self/pagemap").unwrap();
+        let range = bytes.as_ptr_range();
+        let pages = range.start.addr() / page..range.end.addr().div_ceil(page);
+        pages
+            .filter(|number| {
+                let mut entry = [0; 8];
+                pagemap
+                    .read_exact_at(&mut entry, *number as u64 * 8)
+                    .unwrap();
+                u64::from_le_bytes(entry) >> 63 != 0
+            })
+            .count()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_records_of_slabs_reserved_in_vain_take_no_memory() {
+        unsafe fn trace(_: Pointer, _: usize, _: &mut Tracer<'_>) {}
+        let descriptor = Descriptor {
+            name: "pruned",
+            fixed_size: Some(16),
+            alignment: 8,
+            trace,
+            drop: None,
+        };
+        let spaces = [Space::new(&descriptor, Region::Other).unwrap()];
+        let mut heap = OldHeap::new(1, SLAB_LIMIT, BlockBudget::new(None)).unwrap();
+        let mut demands = heap.demands().unwrap();
+        demands[OldHeap::bin(0, &spaces[0], 16).unwrap().0] = 100_000;
+        heap.reserve(&demands, &spaces, SLAB_LIMIT).unwrap();
+        let (first, _) = heap.allocate(0, &spaces[0], 16, false);
+        assert!(heap.claim_all_fields(first));
+        heap.forget_claims(&[0]);
+        assert!(heap.claim_all_fields(first), "the claim was forgotten");
+        let present: Vec<_> = heap
+            .pages
+            .iter()
+            .map(|page| present_pages(&page.flags))
+            .collect();
+        // A page of memory can have the flags of two slabs.
+        assert!(present.len() > 20 && present[0] > 0, "{present:?}");
+        assert!(present[2..].iter().all(|&pages| pages == 0), "{present:?}");
     }
 
     #[test]

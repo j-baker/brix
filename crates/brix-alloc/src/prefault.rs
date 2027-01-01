@@ -17,6 +17,11 @@
 //! before, which bounds the resident memory a huge, mostly unused final
 //! chunk can cost.
 //!
+//! The garbage collector's nursery chunks do not come from the global
+//! allocator, but from a range of addresses that `brix-gc` maps itself. It
+//! hands each new chunk to the function that [`set_policy`] installs there,
+//! and the chunk is then treated like any large allocation.
+//!
 //! Nothing is populated until [`set_policy`] (or `brix_alloc::init`)
 //! selects a policy: that is where the kernel's support is checked and the
 //! helper thread is started, so the allocation path itself never spawns,
@@ -115,6 +120,7 @@ pub fn set_policy(policy: Policy) -> Result<(), String> {
         background::start()?;
     }
     POLICY.store(policy as u8, Ordering::Release);
+    brix_gc::range::install_prefault(prefault_block);
     Ok(())
 }
 
@@ -211,6 +217,13 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Prefaulting<A> {
 #[inline]
 fn fresh_range(p: usize, old_size: usize, new_size: usize) -> Option<(usize, usize)> {
     (new_size >= THRESHOLD && new_size > old_size).then(|| (p + old_size, new_size - old_size))
+}
+
+/// Pre-faults a block that has not been written yet, if it is large enough.
+fn prefault_block(start: usize, len: usize) {
+    if let Some((start, len)) = fresh_range(start, 0, len) {
+        prefault(start, len);
+    }
 }
 
 /// Populates the top of `[start, start + len)` according to the policy.

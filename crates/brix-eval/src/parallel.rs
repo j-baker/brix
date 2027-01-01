@@ -11,13 +11,24 @@
 
 #[cfg(brix_parallel)]
 pub(crate) mod jobs;
-pub(crate) mod publication;
 #[cfg(brix_parallel)]
 pub(crate) mod sparks;
 pub(crate) mod wait;
 pub(crate) mod world;
 
 use std::num::NonZeroU32;
+
+/// No machine has more. Cells have room for far higher numbers.
+pub(crate) const MAX_WORKERS: u32 = 32_766;
+
+/// What became of an attempt to evaluate a cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Claim<S> {
+    /// The suspension, which the cell no longer holds.
+    Acquired(S),
+    Running(WorkerId),
+    Ready,
+}
 
 /// A worker identity within one evaluation runtime. Zero is reserved for
 /// unpublished cells. Slots keep their identity across batches and may be
@@ -28,7 +39,7 @@ pub(crate) struct WorkerId(NonZeroU32);
 impl WorkerId {
     pub fn from_index(index: usize) -> Self {
         let raw = u32::try_from(index).expect("worker index fits u32");
-        assert!(raw < publication::MAX_WORKERS);
+        assert!(raw < MAX_WORKERS);
         Self(NonZeroU32::new(raw + 1).unwrap())
     }
 

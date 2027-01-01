@@ -700,6 +700,7 @@ mod tests {
         config.gc.stress = true;
         config.gc.chunk_bytes = 256;
         config.gc.threshold_bytes = 1024;
+        config.gc.major_threshold_bytes = None;
         let session = crate::Session::new(config).unwrap();
         let root = session
             .eval_expr_cursor(

@@ -29,7 +29,7 @@ The ordinary facade session and CLI now use this entry point. Internally,
 `managed_heap` implements generative scopes,
 rooted snapshots and vectors with stable direct slots. The original design
 sketch below records the intended borrowing rules; its names are not a promise
-of the current public API. The facade configures a 4 GiB initial nursery,
+of the current public API. The facade configures a 2 GiB initial nursery,
 512 MiB nursery after the first successful collection, and 2 MiB chunks;
 constructing `GcEvaluator` directly with `GcConfig::default()`
 uses the smaller raw collector defaults. These thresholds trigger collection

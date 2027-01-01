@@ -18,7 +18,7 @@ doctest = false
 [dependencies]
 brix-syntax.workspace = true
 # The real file system (`FsAccessor`): local flakes, the store directory.
-brix-store = { workspace = true, features = ["std-fs"] }
+brix-store = { workspace = true, features = ["std-fs", "compress"] }
 brix-eval = { package = "brix-eval-parallel", path = "../brix-eval-parallel" }
 # The fetchers. A host without them (wasm, say) builds on brix-eval and
 # brix-flake directly, with its own `brix_eval::Host`.

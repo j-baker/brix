@@ -50,6 +50,7 @@ const _: () = ();
 
 use crate::runtime::rc::Rc;
 
+use crate::context_table::{ContextItem, ContextTable};
 use crate::managed_eval::{allocation, Code, Machine};
 use crate::managed_heap::{self, CellKind, Heap, Lease, RootedAttr, ValueView};
 use crate::managed_language::Language;
@@ -445,7 +446,7 @@ macro_rules! runtime_methods {
             context: &[GcContext],
         ) -> Result<GcHandle<$heap>> {
             let identity = self.identity.clone();
-            let context = owned_context(context);
+            let context = number_context(self.machine.heap.context_table(), context);
             self.machine.with_roots(|machine, roots| {
                 let value =
                     crate::managed_builtins_strings::string(machine, roots, bytes, &context)?;
@@ -458,8 +459,9 @@ macro_rules! runtime_methods {
         }
         #[cfg(not(brix_parallel))]
         pub fn realise_context(&self, context: &[GcContext], is_ifd: bool) -> Result<()> {
-            let context = owned_context(context);
-            let borrowed = crate::managed_builtins_strings::borrowed_context(&context)?;
+            let table = self.machine.heap.context_table();
+            let context = number_context(table, context);
+            let borrowed = crate::managed_builtins_strings::borrowed_context(table, &context)?;
             self.legacy().realise_context(&borrowed, is_ifd)
         }
 
@@ -468,8 +470,9 @@ macro_rules! runtime_methods {
             if context.is_empty() {
                 return Ok(());
             }
-            let owned = owned_context(context);
-            let borrowed = crate::managed_builtins_strings::borrowed_context(&owned)?;
+            let table = self.machine.heap.context_table().clone();
+            let context = number_context(&table, context);
+            let borrowed = crate::managed_builtins_strings::borrowed_context(&table, &context)?;
             let language = &self.language;
             self.machine
                 .heap
@@ -750,18 +753,20 @@ macro_rules! runtime_methods {
                 // Materialization returns an owned snapshot; lazy host trees
                 // have their own shared resolution cache.
                 #[cfg(not(brix_parallel))]
-                machine.heap.store(value.cell.root(), string);
+                allocation(machine.heap.store(value.cell.root(), string))?;
+                let table = machine.heap.context_table();
+                let text = |path| table.path_text(path).to_vec();
                 let context = context
                     .into_iter()
-                    .map(|entry| match entry {
-                        strings::OwnedContext::Opaque(path) => GcContext::Opaque(path),
-                        strings::OwnedContext::DrvDeep(path) => GcContext::DrvDeep(path),
-                        strings::OwnedContext::Built { drv, output } => {
-                            GcContext::Built { drv, output }
-                        }
-                        strings::OwnedContext::Path(path) => GcContext::Path(path),
-                        strings::OwnedContext::LazyHash { .. }
-                        | strings::OwnedContext::LazyPath(_) => {
+                    .map(|item| match item {
+                        ContextItem::Opaque(path) => GcContext::Opaque(text(path)),
+                        ContextItem::DrvDeep(path) => GcContext::DrvDeep(text(path)),
+                        ContextItem::Built { drv, output } => GcContext::Built {
+                            drv: text(drv),
+                            output: table.output_name(output).to_vec(),
+                        },
+                        ContextItem::Path(path) => GcContext::Path(text(path)),
+                        ContextItem::LazyHash { .. } | ContextItem::LazyPath(_) => {
                             unreachable!("context is resolved")
                         }
                     })
@@ -985,8 +990,25 @@ macro_rules! runtime_methods {
         pub fn collect(&mut self) -> Result<()> {
             allocation(self.machine.heap.collect())
         }
+        /// Collect the nursery, as running out of its budget does: a major
+        /// collection if the old generation is due for one.
+        pub fn collect_minor(&mut self) -> Result<()> {
+            allocation(self.machine.heap.collect_minor())
+        }
         pub fn gc_stats(&self) -> &GcStats {
             self.machine.heap.stats()
+        }
+        /// What the loaded code and its compiled expressions take in memory.
+        pub fn code_memory(&self) -> crate::CodeMemory {
+            self.language.code_memory()
+        }
+        /// How many store paths string contexts name, and how often.
+        pub fn context_stats(&self) -> crate::ContextStats {
+            self.machine.heap.context_stats()
+        }
+        /// All bytes ever allocated in the managed heap, by every worker.
+        pub fn allocated_bytes(&mut self) -> usize {
+            self.machine.heap.allocated_bytes()
         }
         pub fn heap_bytes(&self) -> usize {
             self.machine.heap.used_bytes()
@@ -1077,7 +1099,7 @@ impl<'a> GcEvaluator<'a> {
                 evaluator.config.eval_cores as usize
             }
             .max(1);
-            if workers >= crate::parallel::publication::MAX_WORKERS as usize {
+            if workers >= crate::parallel::MAX_WORKERS as usize {
                 return Err(EvalError::new(
                     ErrorKind::Eval,
                     "too many evaluation workers",
@@ -1457,18 +1479,17 @@ pub enum GcContext {
     Path(Vec<u8>),
 }
 
-fn owned_context(context: &[GcContext]) -> Vec<crate::managed_builtins_strings::OwnedContext> {
-    use crate::managed_builtins_strings::OwnedContext as C;
+fn number_context(table: &ContextTable, context: &[GcContext]) -> Vec<ContextItem> {
     context
         .iter()
         .map(|c| match c {
-            GcContext::Opaque(p) => C::Opaque(p.clone()),
-            GcContext::DrvDeep(p) => C::DrvDeep(p.clone()),
-            GcContext::Built { drv, output } => C::Built {
-                drv: drv.clone(),
-                output: output.clone(),
+            GcContext::Opaque(p) => ContextItem::Opaque(table.path_from_text(p)),
+            GcContext::DrvDeep(p) => ContextItem::DrvDeep(table.path_from_text(p)),
+            GcContext::Built { drv, output } => ContextItem::Built {
+                drv: table.path_from_text(drv),
+                output: table.output(output),
             },
-            GcContext::Path(p) => C::Path(p.clone()),
+            GcContext::Path(p) => ContextItem::Path(table.path_from_text(p)),
         })
         .collect()
 }
@@ -1505,14 +1526,7 @@ impl<'v, 'h> GcStringView<'v, 'h> {
         self.value.bytes()
     }
     pub fn has_context(self) -> bool {
-        self.value.contexts().any(|context| {
-            matches!(
-                context,
-                managed_heap::ContextView::Opaque(_)
-                    | managed_heap::ContextView::DrvDeep(_)
-                    | managed_heap::ContextView::Built { .. }
-            )
-        })
+        self.value.contexts().iter().any(|item| item.is_real())
     }
 }
 
@@ -1622,6 +1636,7 @@ mod tests {
                 trace_collections: false,
                 threshold_bytes: 1024,
                 stress: true,
+                ..GcConfig::default()
             },
         )
         .unwrap()

@@ -35,6 +35,7 @@ mod closure;
 mod code;
 mod coerce;
 mod compile;
+mod context_table;
 pub mod cpus;
 mod env;
 mod error;
@@ -93,13 +94,14 @@ pub type Arena = runtime::Bump;
 
 pub use brix_syntax::printer::print_attribute_name;
 pub use builtins::strings::{parse_drv_name, parse_drv_name_str};
-pub use code::LinkedCode;
+pub use code::{CodeMemory, LinkedCode};
 pub use coerce::Coercion;
+pub use context_table::ContextStats;
 pub use error::{
     best_suggestions, best_suggestions_bytes, format_suggestions, format_suggestions_bytes,
     scored_suggestions, scored_suggestions_bytes, Error, ErrorKind, EvalError, Position,
 };
-pub use evaluator::{Config, Evaluator, LookupPathElem};
+pub use evaluator::{Config, Evaluator, LookupPathElem, PruneEnvironments};
 pub use host::{
     BuildRequest, EvalStoreView, FetchAttr, FetchError, FetchRequest, FetchedFile, FetchedTree,
     Host, NullHost, SourceNar,

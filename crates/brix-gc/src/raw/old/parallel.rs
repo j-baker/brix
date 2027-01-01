@@ -246,6 +246,19 @@ impl<'a> ParallelOld<'a> {
         Some(((index << self.slot_bits) | slot, fresh))
     }
 
+    /// See [`Tracer::claim_all_fields`]. Relaxed: the winner needs nothing
+    /// from the losers, and it reads only the payload, which relocation has
+    /// already published to it.
+    pub fn claim_all_fields(&self, survivor: Pointer) -> bool {
+        let Some((index, slot)) = self.locate(survivor) else {
+            return false;
+        };
+        let flag = self.pages[index].flag(slot);
+        let observed = flag.load(Ordering::Relaxed);
+        debug_assert_ne!(observed & LIVE, 0);
+        observed & ALL_FIELDS == 0 && flag.fetch_or(ALL_FIELDS, Ordering::Relaxed) & ALL_FIELDS == 0
+    }
+
     #[inline]
     pub fn allocate(
         &self,
@@ -436,9 +449,9 @@ mod tests {
                 trace,
                 drop: None,
             }];
-            let spaces = [Space::new(&descriptors[0]).unwrap()];
+            let spaces = [Space::new(&descriptors[0], Region::Other).unwrap()];
             let extent = spaces[0].extent_known(BYTES);
-            let mut heap = OldHeap::new(1, 4096).unwrap();
+            let mut heap = OldHeap::new(1, 4096, BlockBudget::new(None)).unwrap();
             let bin = OldHeap::bin(0, &spaces[0], BYTES).unwrap().0;
             let mut demands = vec![0; CLASSES];
             demands[bin] = OBJECTS;

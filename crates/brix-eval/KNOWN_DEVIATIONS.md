@@ -10,6 +10,23 @@ line.
 
 ## Language and evaluator
 
+### Long strings
+
+A string or path of 2 GiB or more is an error, because its length is stored
+in 31 bits. Nix has no such limit.
+
+### More than 1 GiB of source
+
+Positions are missing from a file that is loaded when the files before it have
+used up 1 GiB: errors do not say where they are, and
+`builtins.unsafeGetAttrPos` is `null`. Nix has room for 4 GiB, and also goes on
+without positions after that. A small program can get there too, as
+`scopedImport` loads its file again on every call and each one counts.
+
+Evaluation is otherwise the same, with one exception: brix tells by positions
+whether a path literal belongs to the file it is used in, so a `flake.nix` loaded
+that late cannot have `inputs.<name>.url = ./dir;` mean a directory of its own.
+
 ### Regular expressions
 
 Nix uses `std::regex` with `std::regex::extended` (POSIX ERE,

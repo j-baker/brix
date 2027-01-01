@@ -524,9 +524,19 @@ fn attrs<'r, 'h>(
             named.sort_by_key(|&(name, _)| name);
             named.dedup_by_key(|&mut (name, _)| name);
             let mut attrs = Vec::with_capacity(named.len());
+            // The attributes get new names, so their positions are looked up now.
+            // Most come from one expression.
+            let mut last = (SrcPos::NONE, SrcPos::NONE);
             for (name, b) in named {
                 let attr = required(l, m, r, b, sym::VALUE, "in a {name=...; value=...;} pair")?;
-                attrs.push(RootedAttr { name, ..attr });
+                if last.0 != attr.pos {
+                    last = (attr.pos, l.legacy().look_up(attr.pos));
+                }
+                attrs.push(RootedAttr {
+                    name,
+                    pos: last.1,
+                    value: attr.value,
+                });
             }
             set(m, r, attrs)
         }
@@ -1240,6 +1250,7 @@ mod tests {
                     trace_collections: false,
                     threshold_bytes: 1024,
                     stress,
+                    ..brix_gc::Config::default()
                 },
                 |heap| {
                     let mut machine = Machine::new(heap);
@@ -1409,7 +1420,7 @@ mod tests {
         let host = crate::NullHost;
         let legacy = crate::Evaluator::new(&arena, crate::Config::default(), &host);
         let language = Language::new(legacy);
-        with_owned_heap(brix_gc::Config { workers: 0, chunk_bytes: 256, steady_threshold_bytes: None, trace_collections: false, threshold_bytes: 1024, stress: true }, |heap| {
+        with_owned_heap(brix_gc::Config { workers: 0, chunk_bytes: 256, steady_threshold_bytes: None, trace_collections: false, threshold_bytes: 1024, stress: true, ..brix_gc::Config::default() }, |heap| {
             let mut machine = Machine::new(heap);
             for (source, expected) in [
                 ("builtins.add 9223372036854775807 1", "integer overflow in adding 9223372036854775807 + 1"),

@@ -35,7 +35,7 @@ fn main() {
             println!(
                 "\n{}:\n{}",
                 store_dir.display(path),
-                bstr::BStr::new(&drv.to_aterm(&store_dir).expect("serialisable"))
+                bstr::BStr::new(&drv.to_aterm())
             );
         }
     }

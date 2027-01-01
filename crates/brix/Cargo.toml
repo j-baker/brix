@@ -16,7 +16,8 @@ external-programs = ["brix-flake/external-programs"]
 [dependencies]
 brix-syntax.workspace = true
 # The real file system (`FsAccessor`): local flakes, the store directory.
-brix-store = { workspace = true, features = ["std-fs"] }
+# Derivations are compressed in memory.
+brix-store = { workspace = true, features = ["std-fs", "compress"] }
 brix-eval.workspace = true
 # The fetchers. A host without them (wasm, say) builds on brix-eval and
 # brix-flake directly, with its own `brix_eval::Host`.

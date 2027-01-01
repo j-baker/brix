@@ -1,5 +1,9 @@
 //! Movable evaluator storage and its exact tracing descriptors.
 //!
+//! Every object starts on a multiple of 8, on wasm32 too, so that four bytes can
+//! name it ([`brix_gc::compressed`]). Where the fields of a type do not ask for
+//! that, `align(8)` does.
+//!
 //! These types contain no references into the managed heap. Access is through
 //! the rooted evaluator interface; collection only reads and rewrites raw
 //! pointer fields. Permanent code/primop pointers and owned error `Rc`s are
@@ -9,25 +13,32 @@
 #![allow(dead_code)] // The managed evaluator interface is integrated separately.
 
 use std::alloc::{Layout, LayoutError};
-#[cfg(brix_parallel)]
-use std::cell::UnsafeCell;
-#[cfg(brix_parallel)]
-use std::mem::MaybeUninit;
 use std::mem::{align_of, size_of};
 use std::ptr::{addr_of_mut, from_mut, NonNull};
 
+use brix_gc::compressed::{self, Compressed};
 use brix_gc::raw::{Descriptor, Tracer};
-use brix_store::AccessorId;
 
-#[cfg(brix_parallel)]
-use crate::parallel::{
-    publication::{Publication, State},
-    WorkerId,
-};
+use super::attributes::{self, RawBindings, RawNode};
+pub(crate) use super::cell::RawCell;
+use super::cell::{trace_cell, trace_closure, RawClosure, RawNumber};
+use super::lists::{self, RawList};
+use super::strings::{self, RawContext, RawPath, RawStr};
+use super::{cell_word, environments};
 use crate::symbol::Symbol;
-use crate::value::{GlobalNode, SrcPos};
+use crate::value::{GlobalNode, Source};
 
 pub(crate) type CellPtr = NonNull<RawCell>;
+
+/// A [`CellPtr`] in four bytes, as heap objects store it. The target has to be in
+/// heap memory, whether or not the collector manages it.
+pub(crate) type CellRef = Compressed<RawCell>;
+
+/// A pointer to an environment in four bytes, as its children store it.
+pub(crate) type EnvRef = Compressed<RawEnv>;
+
+/// A pointer to a node of a large set in four bytes.
+pub(crate) type NodeRef = Compressed<RawNode>;
 
 /// A possibly interior slice. Empty slices have an aligned dangling pointer,
 /// never an allocation's one-past-end address, and are not traced.
@@ -62,288 +73,54 @@ impl<T> RawSlice<T> {
     }
 }
 
-/// The parallel build needs a defined layout, because its [`RawCell`] stores a
-/// value as separate words: the tag is byte 0, a boolean is byte 1, a node is
-/// bytes 4 to 8, and every other payload is the word at 8. `node` is declared
-/// before `env` to take that place; the other order would need 24 bytes.
-#[cfg_attr(brix_parallel, repr(u8))]
+/// A value as roots and local variables hold it, with ordinary pointers. Cells hold
+/// a [`cell_word::Word`].
+///
+/// The layout is defined, and the tags are those of the words, because
+/// `Word::snapshot` assembles a value from its parts. `node` is declared before
+/// `env` to take the place next to the tag; the other order would need 24 bytes.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RawValue {
-    Int(i64),
-    Float(f64),
-    Bool(bool),
-    Null,
-    String(NonNull<RawStr>),
-    Path(NonNull<RawPath>),
-    Attrs(NonNull<RawBindings>),
-    List(NonNull<RawList>),
+    Null = 0,
+    Int(i64) = cell_word::INT as u8,
+    Float(f64) = cell_word::NUMBER as u8,
+    Bool(bool) = cell_word::CONST as u8,
+    String(NonNull<RawStr>) = cell_word::STRING as u8,
+    Path(NonNull<RawPath>) = cell_word::PATH as u8,
+    Attrs(NonNull<RawBindings>) = cell_word::ATTRS as u8,
+    List(NonNull<RawList>) = cell_word::LIST as u8,
     Lambda {
         node: GlobalNode,
         env: NonNull<RawEnv>,
-    },
-    /// Permanent, evaluator-owned primop metadata. Never traced.
-    PrimOp(usize),
-    PrimOpApp(NonNull<RawApp>),
+    } = cell_word::LAMBDA as u8,
+    /// The number of a built-in function. Never traced.
+    PrimOp(usize) = cell_word::PRIMOP as u8,
+    PrimOpApp(NonNull<RawApp>) = cell_word::PRIMOP_APP as u8,
+    Failed(NonNull<RawError>) = cell_word::FAILED as u8,
+    Blackhole = cell_word::HOLE as u8,
     Thunk {
         node: GlobalNode,
         env: NonNull<RawEnv>,
-    },
-    App(NonNull<RawApp>),
-    Blackhole,
-    Failed(NonNull<RawError>),
+    } = cell_word::THUNK as u8,
+    App(NonNull<RawApp>) = cell_word::APP as u8,
 }
 
-#[repr(C)]
-#[cfg(not(brix_parallel))]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RawCell {
-    pub value: RawValue,
-}
-
-#[cfg(not(brix_parallel))]
-impl RawCell {
-    pub const fn new(value: RawValue) -> Self {
-        Self { value }
-    }
-    #[inline]
-    pub fn load(&self) -> RawValue {
-        self.value
-    }
-    #[inline]
-    pub fn load_for_whnf(&self) -> RawValue {
-        self.value
-    }
-}
-
-/// A [`RawValue`] split into the words a parallel cell stores. The parts a
-/// variant does not use are its padding, hence uninitialized.
-#[cfg(brix_parallel)]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ValueWords {
-    head: MaybeUninit<u32>,
-    node: MaybeUninit<u32>,
-    payload: MaybeUninit<u64>,
-}
-
-#[cfg(brix_parallel)]
-impl ValueWords {
-    /// The words of `value` and its head as an integer: the tag in the low
-    /// byte and, above it, a boolean's bit. Padding never reaches the integer.
-    #[inline(always)]
-    const fn split(value: RawValue) -> (u32, Self) {
-        // SAFETY: a repr(u8) enum starts with its initialized tag byte.
-        let tag = unsafe { (&raw const value).cast::<u8>().read() };
-        let boolean = match value {
-            RawValue::Bool(boolean) => boolean as u32,
-            _ => 0,
-        };
-        // SAFETY: both types have the same size (the transmute checks it), and
-        // every byte pattern, initialized or not, is a valid ValueWords.
-        let words = unsafe { std::mem::transmute::<RawValue, ValueWords>(value) };
-        ((tag as u32) | (boolean << 8), words)
-    }
-
-    /// # Safety
-    /// `head`, `node` and `payload` must come from one call of `split`, whose
-    /// managed pointer may have been relocated since.
-    #[inline(always)]
-    unsafe fn join(head: u32, node: MaybeUninit<u32>, payload: MaybeUninit<u64>) -> RawValue {
-        let words = Self {
-            head: MaybeUninit::new(head),
-            node,
-            payload,
-        };
-        // SAFETY: the caller's words are a RawValue's own bytes, except for
-        // padding, which is now initialized.
-        unsafe { std::mem::transmute::<ValueWords, RawValue>(words) }
-    }
-}
-
-/// A value and its publication state in 16 bytes. The first word holds the
-/// value's head and, in the bits the head leaves free, the state. Mutators
-/// access it only atomically, except to initialize a cell nobody else can
-/// see: while the cell is running, waiters change it. The owner of a running
-/// cell may write the other two words, and everyone else may read them after
-/// acquiring a state that allows it.
-///
-/// The tag byte and the payload word are where a [`RawValue`] has them, so one
-/// tracer serves cells and rooted value snapshots.
-#[cfg(brix_parallel)]
-#[repr(C)]
-pub(crate) struct RawCell {
-    pub publication: Publication,
-    node: UnsafeCell<MaybeUninit<u32>>,
-    payload: UnsafeCell<MaybeUninit<u64>>,
-}
-
-#[cfg(brix_parallel)]
-impl RawCell {
-    #[inline]
-    pub const fn new(value: RawValue) -> Self {
-        let (head, words) = ValueWords::split(value);
-        Self {
-            publication: match value {
-                RawValue::Thunk { .. } | RawValue::App(_) => Publication::suspended(head),
-                _ => Publication::ready(head),
-            },
-            node: UnsafeCell::new(words.node),
-            payload: UnsafeCell::new(words.payload),
-        }
-    }
-
-    /// # Safety
-    /// `head` must come from this cell's publication word, in a state which
-    /// keeps every other thread from writing the cell until this returns:
-    /// published, under inspection by this thread, or owned by it.
-    #[inline(always)]
-    unsafe fn value(&self, head: u32) -> RawValue {
-        // SAFETY: the caller excludes writers, and acquiring the state made
-        // the node and payload written with this head visible.
-        unsafe { ValueWords::join(head, self.node.get().read(), self.payload.get().read()) }
-    }
-
-    /// The whole value in one read. Assembling it from the cell's words would
-    /// have callers, which copy values whole, wait for several smaller stores.
-    ///
-    /// # Safety
-    /// The cell must have been observed as published.
-    #[inline(always)]
-    unsafe fn published_value(&self) -> RawValue {
-        // SAFETY: a published cell is immutable, so this does not race with
-        // the atomic word. Its bytes are those of a RawValue except for the
-        // state, which is in bytes 2 and 3: padding in every variant.
-        unsafe { std::ptr::from_ref(self).cast::<RawValue>().read() }
-    }
-
-    /// A running cell is observed as a blackhole without reading its changing
-    /// payload. Only the force owner may read the original suspension.
-    #[inline(always)]
-    pub fn load(&self) -> RawValue {
-        match self.publication.published() {
-            // SAFETY: just observed as published.
-            Some(_) => unsafe { self.published_value() },
-            None => self.load_unpublished(),
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn load_unpublished(&self) -> RawValue {
-        loop {
-            // SAFETY: an inspected suspension cannot be claimed meanwhile.
-            let inspected = self.publication.inspect(|head| unsafe { self.value(head) });
-            match inspected {
-                Ok(value) => return value,
-                Err(State::Running(_)) => return RawValue::Blackhole,
-                // Published since the caller looked.
-                Err(State::Ready) => {
-                    if self.publication.published().is_some() {
-                        // SAFETY: just observed as published.
-                        return unsafe { self.published_value() };
-                    }
-                }
-                Err(State::Suspended) => unreachable!("a suspension is inspected"),
-            }
-        }
-    }
-
-    /// Like `load`, but any unpublished cell reads as a blackhole: the caller
-    /// only distinguishes values in WHNF from everything else.
-    #[inline(always)]
-    pub fn load_for_whnf(&self) -> RawValue {
-        match self.publication.published() {
-            // SAFETY: just observed as published.
-            Some(_) => unsafe { self.published_value() },
-            None => RawValue::Blackhole,
-        }
-    }
-
-    /// The suspension which the calling worker `owner` has claimed.
-    #[inline]
-    pub fn load_owned(&self, owner: WorkerId) -> RawValue {
-        let head = self.publication.owned(owner);
-        // SAFETY: only the owner, which is the caller, writes a running cell.
-        unsafe { self.value(head) }
-    }
-
-    /// Replace the running cell's suspension with `value` and give up its
-    /// ownership: a suspension can be claimed again, and anything else is the
-    /// cell's final value. Returns whether to notify the wait registry.
-    ///
-    /// # Safety
-    /// The calling worker must be `owner`. Roots and the write barrier are the
-    /// caller's responsibility.
-    #[inline]
-    pub unsafe fn publish_owned(&self, owner: WorkerId, value: RawValue) -> bool {
-        // Checks the ownership before anything is written.
-        self.publication.owned(owner);
-        let (head, words) = ValueWords::split(value);
-        // SAFETY: nobody else reads or writes these words of a running cell.
-        // The first word is left to the release below, which publishes the new
-        // head and state together and keeps a concurrent waiter's mark.
-        unsafe {
-            self.node.get().write(words.node);
-            self.payload.get().write(words.payload);
-        }
-        if matches!(value, RawValue::Thunk { .. } | RawValue::App(_)) {
-            self.publication.abandon(owner, head)
-        } else {
-            self.publication.finish(owner, head)
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RawStr {
-    pub bytes: RawSlice<u8>,
-    pub context: RawSlice<RawContext>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum RawContext {
-    LazyHash {
-        offset: u32,
-        tree: u32,
-    },
-    LazyPath(u32),
-    Opaque(RawSlice<u8>),
-    DrvDeep(RawSlice<u8>),
-    Built {
-        drv: RawSlice<u8>,
-        output: RawSlice<u8>,
-    },
-    Path(RawSlice<u8>),
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RawPath {
-    pub accessor: AccessorId,
-    pub path: RawSlice<u8>,
-    pub literal: Option<GlobalNode>,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RawList {
-    pub elems: RawSlice<CellPtr>,
-}
-
-/// Both suspended applications and partial primop applications.
-#[repr(C)]
+/// Both suspended applications and partial primop applications. No object can be
+/// smaller: the collector leaves an address of 8 bytes in what it has moved.
+#[repr(C, align(8))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RawApp {
-    pub fun: CellPtr,
-    pub arg: CellPtr,
+    pub fun: CellRef,
+    pub arg: CellRef,
 }
 
-/// A frame's `len` cell pointers follow this header in the same allocation.
-#[repr(C)]
+/// A frame's `len` slots, each a [`CellRef`], follow this header in the same
+/// allocation. After an odd number of them come 4 unused bytes.
+#[repr(C, align(8))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RawEnv {
-    pub up: Option<NonNull<RawEnv>>,
+    pub up: Option<EnvRef>,
     pub len: u32,
 }
 
@@ -354,103 +131,60 @@ pub(crate) struct RawEnv {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RawEnvOne {
     pub header: RawEnv,
-    pub value: CellPtr,
+    pub value: CellRef,
 }
 
 pub(crate) const ENV_SLOTS_OFFSET: usize = size_of::<RawEnv>();
 
 impl RawEnv {
     pub fn layout(len: usize) -> Result<Layout, LayoutError> {
-        let (layout, _) = Layout::new::<Self>().extend(Layout::array::<CellPtr>(len)?)?;
+        let (layout, _) = Layout::new::<Self>().extend(Layout::array::<CellRef>(len)?)?;
         Ok(layout.pad_to_align())
+    }
+
+    /// The first slot of an environment. That of an empty one is past its end.
+    #[inline(always)]
+    pub fn slots(env: NonNull<Self>) -> NonNull<CellRef> {
+        // SAFETY: every environment's allocation includes the whole header.
+        unsafe { env.cast::<u8>().add(ENV_SLOTS_OFFSET).cast() }
     }
 }
 
-/// Shared header. Flat bindings have inline attributes; a tree has a root.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RawBindings {
-    pub pos: SrcPos,
-    pub len: u32,
-}
-
-pub(crate) const FLAT_ATTRS_OFFSET: usize =
-    size_of::<RawBindings>().next_multiple_of(align_of::<RawAttr>());
-
-impl RawBindings {
-    pub fn flat_layout(len: usize) -> Result<Layout, LayoutError> {
-        let (layout, _) = Layout::new::<Self>().extend(Layout::array::<RawAttr>(len)?)?;
-        Ok(layout.pad_to_align())
-    }
-}
-
-#[repr(C)]
+/// A set of more attributes than a block holds: see `attributes`.
+#[repr(C, align(8))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RawTreeBindings {
     pub header: RawBindings,
-    pub root: NonNull<RawNode>,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RawAttr {
-    pub name: Symbol,
-    pub pos: SrcPos,
-    pub value: CellPtr,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum RawNode {
-    Leaf(RawSlice<RawAttr>),
-    Inner {
-        children: RawSlice<NonNull<RawNode>>,
-        firsts: RawSlice<Symbol>,
-    },
+    pub root: NodeRef,
 }
 
 /// `crate::Error` is `Rc<EvalError>`: moving this wrapper transfers its one
 /// strong reference; only an unreachable/final wrapper runs its destructor.
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Debug)]
 pub(crate) struct RawError {
     pub error: crate::Error,
 }
 
-// `ValueWords::split` puts the tag in the low bits of a cell's first word, and
-// the collector reads it as the cell's first byte.
-#[cfg(all(brix_parallel, not(target_endian = "little")))]
-compile_error!("the parallel evaluator's cell layout needs a little-endian target");
-
 const _: () = {
     assert!(size_of::<RawValue>() == 16);
-    assert!(size_of::<RawCell>() == 16);
-    #[cfg(brix_parallel)]
-    {
-        assert!(align_of::<RawCell>() == align_of::<RawValue>());
-        assert!(std::mem::offset_of!(RawCell, publication) == 0);
-        assert!(std::mem::offset_of!(RawCell, node) == std::mem::offset_of!(ValueWords, node));
-        assert!(
-            std::mem::offset_of!(RawCell, payload) == std::mem::offset_of!(ValueWords, payload)
-        );
-        // The only word that can hold a managed pointer is the payload.
-        assert!(size_of::<usize>() == size_of::<u64>());
-    }
-    assert!(size_of::<RawAttr>() == 8 + size_of::<usize>());
-    assert!(size_of::<RawTreeBindings>() == 8 + size_of::<usize>());
-    assert!(size_of::<Option<NonNull<RawEnv>>>() == size_of::<usize>());
-    assert!(ENV_SLOTS_OFFSET % align_of::<CellPtr>() == 0);
+    assert!(size_of::<RawCell>() == 8);
+    assert!(size_of::<RawNumber>() == 8);
+    assert!(size_of::<RawClosure>() == 8);
+    assert!(size_of::<RawTreeBindings>() == 16);
+    assert!(size_of::<RawApp>() == 8);
+    assert!(size_of::<RawEnv>() == 8);
+    assert!(ENV_SLOTS_OFFSET == 8);
     assert!(std::mem::offset_of!(RawEnvOne, header) == 0);
     assert!(std::mem::offset_of!(RawEnvOne, value) == ENV_SLOTS_OFFSET);
-    assert!(size_of::<RawEnvOne>() == ENV_SLOTS_OFFSET + size_of::<CellPtr>());
+    assert!(size_of::<RawEnvOne>() == 16);
     assert!(align_of::<RawEnvOne>() == align_of::<RawEnv>());
-    assert!(FLAT_ATTRS_OFFSET == 8);
-    assert!(size_of::<RawError>() == size_of::<usize>());
+    assert!(size_of::<RawError>() == 8);
 };
 
 // Layouts traced through another kind's descriptor, destructured here with no
 // `..` so adding a field fails to compile until the shared tracer is extended.
-// trace_env walks RawEnvOne through its RawEnv prefix plus the slot array;
-// trace_cell finds a RawValue's tag and pointer in either RawCell variant.
+// trace_env walks RawEnvOne through its RawEnv prefix plus the slot array.
 const _: () = {
     #[allow(unused)]
     fn env_one(
@@ -458,19 +192,6 @@ const _: () = {
             header: _,
             value: _,
         }: &RawEnvOne,
-    ) {
-    }
-    #[cfg(not(brix_parallel))]
-    #[allow(unused)]
-    fn cell(RawCell { value: _ }: &RawCell) {}
-    #[cfg(brix_parallel)]
-    #[allow(unused)]
-    fn cell(
-        RawCell {
-            publication: _,
-            node: _,
-            payload: _,
-        }: &RawCell,
     ) {
     }
 };
@@ -488,10 +209,9 @@ pub(crate) const ERROR: usize = 9;
 pub(crate) const BYTES: usize = 10;
 pub(crate) const CONTEXTS: usize = 11;
 pub(crate) const ATTRS: usize = 12;
-pub(crate) const CELLS: usize = 13;
-pub(crate) const NODES: usize = 14;
-pub(crate) const SYMBOLS: usize = 15;
-pub(crate) const ENV_ONE: usize = 16;
+pub(crate) const ENV_ONE: usize = 13;
+pub(crate) const NUMBER: usize = 14;
+pub(crate) const CLOSURE: usize = 15;
 
 const fn fixed<T>(
     name: &'static str,
@@ -510,38 +230,52 @@ const fn variable<T>(
     name: &'static str,
     trace: unsafe fn(NonNull<u8>, usize, &mut Tracer<'_>),
 ) -> Descriptor {
+    // The elements can be smaller than what a compressed pointer needs.
+    let alignment = if align_of::<T>() > compressed::ALIGNMENT {
+        align_of::<T>()
+    } else {
+        compressed::ALIGNMENT
+    };
     Descriptor {
         name,
         fixed_size: None,
-        alignment: align_of::<T>(),
+        alignment,
         trace,
         drop: None,
     }
 }
 
-pub(crate) static DESCRIPTORS: [Descriptor; 17] = [
+pub(crate) static DESCRIPTORS: [Descriptor; 16] = [
     fixed::<RawCell>("cell", trace_cell),
-    fixed::<RawStr>("string", trace_string),
-    fixed::<RawPath>("path", trace_path),
-    fixed::<RawList>("list", trace_list),
+    variable::<RawStr>("string", strings::trace_string),
+    variable::<RawPath>("path", strings::trace_nothing),
+    variable::<RawList>("list", lists::trace_list),
     fixed::<RawApp>("application", trace_app),
     variable::<RawEnv>("environment", trace_env),
-    // Inline attributes require their alignment even though the header has 4.
-    variable::<RawAttr>("flat bindings", trace_flat_bindings),
+    variable::<RawBindings>("flat bindings", trace_block),
     fixed::<RawTreeBindings>("tree bindings", trace_tree_bindings),
-    fixed::<RawNode>("bindings node", trace_node),
+    variable::<RawNode>("bindings node", trace_node),
     Descriptor {
         drop: Some(drop_error),
         ..fixed::<RawError>("error", trace_none)
     },
     variable::<u8>("bytes", trace_none),
-    variable::<RawContext>("contexts", trace_contexts),
-    variable::<RawAttr>("attributes", trace_attrs),
-    variable::<CellPtr>("cell edges", trace_cell_edges),
-    variable::<NonNull<RawNode>>("node edges", trace_node_edges),
-    variable::<Symbol>("symbols", trace_none),
+    variable::<RawContext>("contexts", strings::trace_nothing),
+    variable::<RawBindings>("attributes", trace_block),
     fixed::<RawEnvOne>("single-slot environment", trace_env),
+    fixed::<RawNumber>("number", trace_none),
+    fixed::<RawClosure>("closure", trace_closure),
 ];
+
+// A compressed pointer can name an object of any kind, on every target. An object
+// whose size is no multiple of 8 would put the next one at an address that cannot be stored.
+const _: () = {
+    let mut kind = 0;
+    while kind < DESCRIPTORS.len() {
+        assert!(DESCRIPTORS[kind].is_compressible());
+        kind += 1;
+    }
+};
 
 // All trace callbacks receive initialized payloads of their declared kind.
 // Reads copy pointer/scalar values into locals; only raw writes modify the
@@ -554,16 +288,15 @@ pub(crate) static DESCRIPTORS: [Descriptor; 17] = [
 
 /// Exact tracing for one field of a managed object. Every field type that can
 /// appear in a traced layout chooses its behavior here once; `trace_fields!`
-/// fails to compile when a struct gains a field, forcing that choice. The
-/// root registry's slice descriptors delegate here too, so slice
-/// canonicalization has a single implementation.
+/// fails to compile when a struct gains a field, forcing that choice. The root
+/// registry's descriptors delegate here too.
 pub(super) trait TraceField {
     unsafe fn trace_field(slot: *mut Self, tracer: &mut Tracer<'_>);
 }
 
 /// Edges pointing at the start of their target's allocation, relocated through
-/// the generic owner lookup. `CellPtr` and `NonNull<RawApp>` are excluded:
-/// they use the cheaper fixed-kind relocation below.
+/// the generic owner lookup. `NonNull<RawApp>` is excluded: it uses the cheaper
+/// fixed-kind relocation below, as the compressed edges do.
 macro_rules! trace_owner_pointer {
     ($($ty:ty),+ $(,)?) => {$(
         impl TraceField for NonNull<$ty> {
@@ -577,21 +310,22 @@ macro_rules! trace_owner_pointer {
     )+};
 }
 
-trace_owner_pointer!(
-    RawStr,
-    RawPath,
-    RawBindings,
-    RawList,
-    RawEnv,
-    RawError,
-    RawNode
-);
+trace_owner_pointer!(RawStr, RawPath, RawBindings, RawList, RawEnv, RawError);
 
-impl TraceField for CellPtr {
+impl TraceField for CellRef {
     #[inline(always)]
     unsafe fn trace_field(slot: *mut Self, tracer: &mut Tracer<'_>) {
         // SAFETY: these fields always point to the start of a CELL allocation.
-        unsafe { slot.write(tracer.relocate_fixed::<RawCell, CELL>(slot.read())) };
+        unsafe { slot.write(tracer.relocate_compressed::<RawCell, CELL>(slot.read())) };
+    }
+}
+
+impl TraceField for NodeRef {
+    #[inline(always)]
+    unsafe fn trace_field(slot: *mut Self, tracer: &mut Tracer<'_>) {
+        // SAFETY: these fields always point to the start of a node. It is a NODE or,
+        // if it is a leaf, an ATTRS, so its kind is looked up.
+        unsafe { slot.write(tracer.relocate_compressed_any(slot.read())) };
     }
 }
 
@@ -604,14 +338,14 @@ impl TraceField for NonNull<RawApp> {
     }
 }
 
-impl TraceField for Option<NonNull<RawEnv>> {
+impl TraceField for Option<EnvRef> {
     #[inline(always)]
     unsafe fn trace_field(slot: *mut Self, tracer: &mut Tracer<'_>) {
-        // SAFETY: an initialized optional parent edge; None traces nothing.
+        // SAFETY: an initialized optional parent edge; None traces nothing. The
+        // parent is an ENV or an ENV_ONE, so its kind is looked up.
         unsafe {
-            if let Some(mut parent) = slot.read() {
-                trace_in_place(&mut parent, tracer);
-                slot.write(Some(parent));
+            if let Some(parent) = slot.read() {
+                slot.write(Some(tracer.relocate_compressed_any(parent)));
             }
         }
     }
@@ -650,10 +384,8 @@ macro_rules! trace_nothing {
 
 trace_nothing! {
     Symbol: "interned id into permanent symbol storage",
-    SrcPos: "scalar source position",
-    AccessorId: "scalar store accessor id",
+    Source: "names a place in the program",
     GlobalNode: "id of a permanent compiled-code node",
-    Option<GlobalNode>: "id of a permanent compiled-code node",
     u32: "plain scalar",
 }
 
@@ -668,29 +400,6 @@ impl TraceField for RawBindings {
         unsafe {
             TraceField::trace_field(addr_of_mut!((*slot).pos), tracer);
             TraceField::trace_field(addr_of_mut!((*slot).len), tracer);
-        }
-    }
-}
-
-impl TraceField for RawAttr {
-    #[inline(always)]
-    unsafe fn trace_field(slot: *mut Self, tracer: &mut Tracer<'_>) {
-        // Exhaustive: a new attribute field must choose its tracing here.
-        #[allow(unused)]
-        fn exhaustive(
-            RawAttr {
-                name: _,
-                pos: _,
-                value: _,
-            }: &RawAttr,
-        ) {
-        }
-        // SAFETY: an initialized attribute; each field is visited in place and
-        // only the cell edge is rewritten.
-        unsafe {
-            TraceField::trace_field(addr_of_mut!((*slot).name), tracer);
-            TraceField::trace_field(addr_of_mut!((*slot).pos), tracer);
-            TraceField::trace_field(addr_of_mut!((*slot).value), tracer);
         }
     }
 }
@@ -720,32 +429,24 @@ macro_rules! trace_fields {
     };
 }
 
-/// Also traces rooted `RawValue` snapshots, which have no publication state.
-/// So the first word is never interpreted beyond the tag, and never written:
-/// in a parallel cell it holds the state (a running or awaited cell stays so
-/// across a collection), and copying a whole RawValue need not preserve it.
-/// The edge of a running cell is its original suspension, which its owner
-/// keeps rooted anyway.
-unsafe fn trace_cell(object: NonNull<u8>, _: usize, tracer: &mut Tracer<'_>) {
+/// Traces a rooted value snapshot. `cell::trace_cell` is its counterpart for cells.
+pub(super) unsafe fn trace_raw_value(value: NonNull<RawValue>, tracer: &mut Tracer<'_>) {
     // SAFETY: matching the place reads its tag and, in the active variant
     // only, borrows the pointer field, which becomes a raw slot before any
     // relocation; an Int's bits are not examined even when they resemble an
     // allocated address. Mutators are stopped, so nothing changes the tag.
     // No wildcard arm: a new variant must choose its tracing here.
     unsafe {
-        match *object.cast::<RawValue>().as_ptr() {
+        match *value.as_ptr() {
             RawValue::String(ref mut p) => TraceField::trace_field(from_mut(p), tracer),
             RawValue::Path(ref mut p) => TraceField::trace_field(from_mut(p), tracer),
             RawValue::Attrs(ref mut p) => TraceField::trace_field(from_mut(p), tracer),
             RawValue::List(ref mut p) => TraceField::trace_field(from_mut(p), tracer),
-            RawValue::Lambda {
-                ref mut env,
-                node: _,
+            RawValue::Lambda { ref mut env, node } | RawValue::Thunk { ref mut env, node } => {
+                let edge = *env;
+                TraceField::trace_field(from_mut(env), tracer);
+                environments::trace_captured(edge, *env, node, tracer);
             }
-            | RawValue::Thunk {
-                ref mut env,
-                node: _,
-            } => TraceField::trace_field(from_mut(env), tracer),
             // Both variants point to the exact start of an APP allocation.
             RawValue::PrimOpApp(ref mut p) | RawValue::App(ref mut p) => {
                 TraceField::trace_field(from_mut(p), tracer)
@@ -761,110 +462,67 @@ unsafe fn trace_cell(object: NonNull<u8>, _: usize, tracer: &mut Tracer<'_>) {
     }
 }
 
-trace_fields!(trace_string, RawStr { bytes, context });
-trace_fields!(
-    trace_path,
-    RawPath {
-        accessor,
-        path,
-        literal
-    }
-);
-trace_fields!(trace_list, RawList { elems });
 trace_fields!(trace_app, RawApp { fun, arg });
 trace_fields!(trace_tree_bindings, RawTreeBindings { header, root });
 
+/// Traces the parent and every slot, unless this collection prunes environments:
+/// then it traces the parent only, and writes nothing, as closures that other
+/// threads are tracing read the environment. `environments::relink_env` rewrites
+/// it afterwards.
 unsafe fn trace_env(object: NonNull<u8>, _: usize, tracer: &mut Tracer<'_>) {
+    let pruning = environments::pruning(tracer);
+    if pruning.is_some() && !tracer.is_remembered() {
+        // SAFETY: an initialized header. No `..`: a new field has to be traced
+        // here, and rewritten in `relink_env`.
+        unsafe {
+            let RawEnv { up, len: _ } = object.cast::<RawEnv>().read();
+            if let Some(up) = up {
+                tracer.relocate(up.get().cast());
+            }
+        }
+        return;
+    }
     // SAFETY: the initialized header is followed by len initialized cell edges.
     // The exhaustive header rebuild means a new RawEnv field must be traced.
     unsafe {
         let p = object.cast::<RawEnv>().as_ptr();
         let RawEnv { mut up, len } = p.read();
+        let edge = up;
         trace_in_place(&mut up, tracer);
         p.write(RawEnv { up, len });
-        let edges = object.as_ptr().add(ENV_SLOTS_OFFSET).cast::<CellPtr>();
+        // Only reached by an environment that was old before a minor collection.
+        // Closures made in it may not have changed since, and then nobody has
+        // seen them: they can read anything in a parent it was given later.
+        if let Some(((environments, edge), up)) = pruning.zip(edge).zip(up) {
+            environments::request_whole_chain(environments, edge.get(), up.get(), tracer);
+        }
+        let slots = RawEnv::slots(object.cast()).as_ptr();
         for i in 0..len as usize {
-            TraceField::trace_field(edges.add(i), tracer);
+            TraceField::trace_field(slots.add(i), tracer);
         }
     }
 }
 
-unsafe fn trace_flat_bindings(object: NonNull<u8>, _: usize, tracer: &mut Tracer<'_>) {
-    // SAFETY: the header is followed by len initialized RawAttrs; the header's
-    // own fields are visited through its exhaustive TraceField.
+/// A flat set or a leaf. Its attributes' keys and the sources after them are numbers.
+unsafe fn trace_block(object: NonNull<u8>, _: usize, tracer: &mut Tracer<'_>) {
+    // SAFETY: an initialized block. Each value is visited in place.
     unsafe {
         TraceField::trace_field(object.cast::<RawBindings>().as_ptr(), tracer);
-        let len = addr_of_mut!((*object.cast::<RawBindings>().as_ptr()).len).read() as usize;
-        let attrs = object.as_ptr().add(FLAT_ATTRS_OFFSET).cast::<RawAttr>();
-        for i in 0..len {
-            TraceField::trace_field(attrs.add(i), tracer);
+        let (attrs, len) = attributes::attrs_of(object.cast());
+        for index in 0..len {
+            let attr = attrs.as_ptr().add(index);
+            TraceField::trace_field(addr_of_mut!((*attr).value), tracer);
         }
     }
 }
 
+/// An inner node. Leaves are blocks.
 unsafe fn trace_node(object: NonNull<u8>, _: usize, tracer: &mut Tracer<'_>) {
-    // SAFETY: copy the discriminated node to a local before relocating slices.
-    // No wildcard arm: a new variant must choose its tracing here.
+    // SAFETY: an initialized inner node. Each child is visited in place.
     unsafe {
-        let p = object.cast::<RawNode>().as_ptr();
-        let mut node = p.read();
-        match &mut node {
-            RawNode::Leaf(attrs) => trace_in_place(attrs, tracer),
-            RawNode::Inner { children, firsts } => {
-                trace_in_place(children, tracer);
-                trace_in_place(firsts, tracer);
-            }
-        }
-        p.write(node);
-    }
-}
-
-unsafe fn trace_contexts(object: NonNull<u8>, bytes: usize, tracer: &mut Tracer<'_>) {
-    // SAFETY: payload is a whole number of initialized context elements; only
-    // active variants contain edges. The local copies have no destructors.
-    // No wildcard arm: a new variant must choose its tracing here.
-    unsafe {
-        for i in 0..bytes / size_of::<RawContext>() {
-            let p = object.cast::<RawContext>().as_ptr().add(i);
-            let mut context = p.read();
-            match &mut context {
-                RawContext::Opaque(path) | RawContext::DrvDeep(path) | RawContext::Path(path) => {
-                    trace_in_place(path, tracer)
-                }
-                RawContext::Built { drv, output } => {
-                    trace_in_place(drv, tracer);
-                    trace_in_place(output, tracer);
-                }
-                RawContext::LazyHash { offset: _, tree: _ } | RawContext::LazyPath(_) => {}
-            }
-            p.write(context);
-        }
-    }
-}
-
-unsafe fn trace_attrs(object: NonNull<u8>, bytes: usize, tracer: &mut Tracer<'_>) {
-    // SAFETY: every whole RawAttr in the payload is initialized.
-    unsafe {
-        for i in 0..bytes / size_of::<RawAttr>() {
-            TraceField::trace_field(object.cast::<RawAttr>().as_ptr().add(i), tracer);
-        }
-    }
-}
-
-unsafe fn trace_cell_edges(object: NonNull<u8>, bytes: usize, tracer: &mut Tracer<'_>) {
-    // SAFETY: every whole cell pointer in the payload is initialized.
-    unsafe {
-        for i in 0..bytes / size_of::<CellPtr>() {
-            TraceField::trace_field(object.cast::<CellPtr>().as_ptr().add(i), tracer);
-        }
-    }
-}
-
-unsafe fn trace_node_edges(object: NonNull<u8>, bytes: usize, tracer: &mut Tracer<'_>) {
-    // SAFETY: every whole node pointer in the payload is initialized.
-    unsafe {
-        for i in 0..bytes / size_of::<NonNull<RawNode>>() {
-            TraceField::trace_field(object.cast::<NonNull<RawNode>>().as_ptr().add(i), tracer);
+        let (children, len) = attributes::children_of(object.cast());
+        for index in 0..len {
+            TraceField::trace_field(children.as_ptr().add(index), tracer);
         }
     }
 }
@@ -890,8 +548,15 @@ mod tests {
     use super::*;
     use std::rc::Rc;
 
+    use super::super::attributes::{block_bytes, inner_bytes, view_node, write_inner};
+    use super::super::attributes::{Attributes, NodeView, RawAttr, SourceList};
+    use super::super::cell::{word_for, Word};
+    use super::super::strings::RawPlace;
+    use crate::context_table::{ContextItem, ContextTable};
     use crate::error::{ErrorKind, EvalError};
+    use crate::value::SrcPos;
     use brix_gc::raw::RawHeap;
+    use brix_store::AccessorId;
 
     fn heap() -> RawHeap {
         RawHeap::new(
@@ -934,7 +599,10 @@ mod tests {
     }
 
     unsafe fn cell(heap: &mut RawHeap, value: RawValue) -> CellPtr {
-        unsafe { put(heap, CELL, RawCell::new(value)) }
+        unsafe {
+            let word = word_for(heap, value).unwrap();
+            put(heap, CELL, RawCell::new(word))
+        }
     }
 
     unsafe fn env(
@@ -947,53 +615,67 @@ mod tests {
                 .allocate_slow(ENV, RawEnv::layout(values.len()).unwrap().size())
                 .unwrap();
             p.cast::<RawEnv>().as_ptr().write(RawEnv {
-                up,
+                up: up.map(EnvRef::new),
                 len: values.len() as u32,
             });
-            std::ptr::copy_nonoverlapping(
-                values.as_ptr(),
-                p.as_ptr().add(ENV_SLOTS_OFFSET).cast(),
-                values.len(),
-            );
+            for (index, &value) in values.iter().enumerate() {
+                let slot = RawEnv::slots(p.cast()).add(index);
+                slot.write(CellRef::new(value));
+            }
             p.cast()
         }
     }
 
-    unsafe fn flat(heap: &mut RawHeap, attrs: &[RawAttr]) -> NonNull<RawBindings> {
+    /// A flat set or leaf, whose attributes all have sources of their own.
+    unsafe fn block(
+        heap: &mut RawHeap,
+        kind: usize,
+        attrs: impl ExactSizeIterator<Item = (Symbol, CellPtr)>,
+    ) -> (NonNull<RawBindings>, usize) {
         unsafe {
-            let p = heap
-                .allocate_slow(
-                    FLAT_BINDINGS,
-                    RawBindings::flat_layout(attrs.len()).unwrap().size(),
-                )
-                .unwrap();
-            p.cast::<RawBindings>().as_ptr().write(RawBindings {
-                pos: SrcPos(7),
-                len: attrs.len() as u32,
-            });
-            std::ptr::copy_nonoverlapping(
-                attrs.as_ptr(),
-                p.as_ptr().add(FLAT_ATTRS_OFFSET).cast(),
-                attrs.len(),
-            );
-            p.cast()
+            let len = attrs.len();
+            let bytes = block_bytes(len, len + 1).unwrap();
+            let p = heap.allocate_slow(kind, bytes).unwrap();
+            let out = attributes::attrs_start(p.cast());
+            let mut sources = SourceList::default();
+            for (index, (name, value)) in attrs.enumerate() {
+                let source = sources.number(SrcPos::at(name.0 + 20).source());
+                out.add(index)
+                    .write(RawAttr::new(name, source, CellRef::new(value)));
+            }
+            sources.finish(p.cast(), len, SrcPos::at(7).source());
+            (p.cast(), bytes)
         }
     }
 
     unsafe fn list(heap: &mut RawHeap, values: &[CellPtr]) -> CellPtr {
         unsafe {
-            let elems = array(heap, CELLS, values);
-            let list = put(heap, LIST, RawList { elems });
+            let list = list_object(heap, values);
             cell(heap, RawValue::List(list))
         }
     }
 
-    unsafe fn elements(root: CellPtr) -> RawSlice<CellPtr> {
+    unsafe fn list_object(heap: &mut RawHeap, values: &[CellPtr]) -> NonNull<RawList> {
         unsafe {
-            let RawValue::List(list) = root.as_ptr().read().value else {
+            let bytes = RawList::bytes(values.len()).unwrap();
+            let list = heap.allocate_slow(LIST, bytes).unwrap().cast();
+            let elements = RawList::start(list, values.len());
+            for (index, &value) in values.iter().enumerate() {
+                elements.add(index).write(CellRef::new(value));
+            }
+            list
+        }
+    }
+
+    unsafe fn elements(root: CellPtr) -> Vec<CellPtr> {
+        unsafe {
+            let RawValue::List(list) = root.as_ref().load() else {
                 panic!("expected list")
             };
-            list.as_ptr().read().elems
+            RawList::elements(list)
+                .iter()
+                .map(|cell| cell.get())
+                .collect()
         }
     }
 
@@ -1014,44 +696,35 @@ mod tests {
         // root is accessed across a collection. Local scalar metadata survives.
         unsafe {
             let mut heap = heap();
-            let mut permanent_primop = 0_u8;
-            let permanent = NonNull::from(&mut permanent_primop).cast::<()>();
+            const PRIMOP: usize = u32::MAX as usize;
             let error = EvalError::new(ErrorKind::Eval, "remembered failure");
             let mut root = cell(&mut heap, RawValue::Null);
             let bytes = array(&mut heap, BYTES, b"/shared/path");
-            let contexts = array(
-                &mut heap,
-                CONTEXTS,
-                &[
-                    RawContext::LazyHash { offset: 1, tree: 2 },
-                    RawContext::LazyPath(3),
-                    RawContext::Opaque(bytes),
-                    RawContext::DrvDeep(bytes),
-                    RawContext::Built {
-                        drv: bytes,
-                        output: bytes,
-                    },
-                    RawContext::Path(bytes),
-                ],
-            );
+            let context_table = ContextTable::new();
+            let path_id = context_table.path_from_text(b"/shared/path");
+            let context_items = [
+                ContextItem::LazyHash { offset: 1, tree: 2 },
+                ContextItem::LazyPath(3),
+                ContextItem::Opaque(path_id),
+                ContextItem::DrvDeep(path_id),
+                ContextItem::Built {
+                    drv: path_id,
+                    output: context_table.output(b"/shared/path"),
+                },
+                ContextItem::Path(path_id),
+            ];
+            let context_bytes = RawContext::bytes(context_items.len()).unwrap();
+            let contexts = heap.allocate_slow(CONTEXTS, context_bytes).unwrap();
+            let contexts = RawContext::write(contexts.cast(), &context_items);
             let string = put(
                 &mut heap,
                 STRING,
-                RawStr {
-                    bytes,
-                    context: contexts,
-                },
+                RawStr::outside(Some(contexts), RawPlace::new(bytes.ptr, 0), 12),
             );
             let string_cell = cell(&mut heap, RawValue::String(string));
-            let path = put(
-                &mut heap,
-                PATH,
-                RawPath {
-                    accessor: AccessorId(7),
-                    path: bytes,
-                    literal: Some(GlobalNode(23)),
-                },
-            );
+            let path_bytes = RawPath::bytes(b"/a/path".len()).unwrap();
+            let path = heap.allocate_slow(PATH, path_bytes).unwrap().cast();
+            RawPath::write(path, AccessorId(7), b"/a/path");
             let path_cell = cell(&mut heap, RawValue::Path(path));
             let failed = put(
                 &mut heap,
@@ -1065,8 +738,8 @@ mod tests {
                 &mut heap,
                 APP,
                 RawApp {
-                    fun: root,
-                    arg: failed_cell,
+                    fun: CellRef::new(root),
+                    arg: CellRef::new(failed_cell),
                 },
             );
             let app_cell = cell(&mut heap, RawValue::App(application));
@@ -1087,37 +760,23 @@ mod tests {
                     node: GlobalNode(12),
                 },
             );
-            let attrs: Vec<_> = (0..65)
-                .map(|i| RawAttr {
-                    name: Symbol(i),
-                    pos: SrcPos(i + 20),
-                    value: if i % 2 == 0 { lambda } else { path_cell },
-                })
-                .collect();
-            let flat = flat(&mut heap, &attrs[..2]);
+            let attr = |i| (Symbol(i), if i % 2 == 0 { lambda } else { path_cell });
+            let (flat, flat_bytes) = block(&mut heap, FLAT_BINDINGS, (0..2).map(attr));
             let flat_cell = cell(&mut heap, RawValue::Attrs(flat));
-            let attrs = array(&mut heap, ATTRS, &attrs);
-            let left = put(&mut heap, NODE, RawNode::Leaf(RawSlice::new(attrs.ptr, 32)));
-            let right = put(
-                &mut heap,
-                NODE,
-                RawNode::Leaf(RawSlice::new(
-                    NonNull::new_unchecked(attrs.ptr.as_ptr().add(32)),
-                    33,
-                )),
-            );
-            let children = array(&mut heap, NODES, &[left, right]);
-            let firsts = array(&mut heap, SYMBOLS, &[Symbol(0), Symbol(32)]);
-            let node = put(&mut heap, NODE, RawNode::Inner { children, firsts });
+            let (left, left_bytes) = block(&mut heap, ATTRS, (0..32).map(attr));
+            let (right, right_bytes) = block(&mut heap, ATTRS, (32..65).map(attr));
+            let children = [left, right].map(|leaf| NodeRef::new(leaf.cast()));
+            let node = heap.allocate_slow(NODE, inner_bytes(2)).unwrap().cast();
+            write_inner(node, &children);
             let tree = put(
                 &mut heap,
                 TREE_BINDINGS,
                 RawTreeBindings {
                     header: RawBindings {
-                        pos: SrcPos(9),
+                        pos: SrcPos::at(9).source(),
                         len: 65,
                     },
-                    root: node,
+                    root: NodeRef::new(node),
                 },
             );
             let tree_cell = cell(&mut heap, RawValue::Attrs(tree.cast()));
@@ -1139,13 +798,17 @@ mod tests {
                 RawValue::Bool(true),
                 RawValue::Null,
                 RawValue::Blackhole,
-                RawValue::PrimOp(permanent.as_ptr() as usize),
+                RawValue::PrimOp(PRIMOP),
+                // Too large for a cell.
+                RawValue::Thunk {
+                    env: frame,
+                    node: GlobalNode(u32::MAX),
+                },
             ] {
                 values.push(cell(&mut heap, value));
             }
-            let elems = array(&mut heap, CELLS, &values);
-            let root_list = put(&mut heap, LIST, RawList { elems });
-            root.as_ptr().write(RawCell::new(RawValue::List(root_list)));
+            let root_list = list_object(&mut heap, &values);
+            RawCell::set(root, Word::encode(RawValue::List(root_list)).unwrap());
             // Exact survivor accounting per kind, checked after each cycle: an
             // untraced edge leaves its target dead and shrinks a kind's
             // occupancy; a false retention inflates it. Occupancy counts each
@@ -1158,48 +821,30 @@ mod tests {
                 (bytes.max(1) + prefix).next_multiple_of(alignment)
             }
             let env = |len| extent(align_of::<RawEnv>(), RawEnv::layout(len).unwrap().size());
-            let expected_occupancy: [(usize, usize); 17] = [
-                (CELL, 16 * size_of::<RawCell>()),
-                (STRING, size_of::<RawStr>()),
-                (PATH, size_of::<RawPath>()),
-                (LIST, size_of::<RawList>()),
+            let expected_occupancy: [(usize, usize); 16] = [
+                (CELL, 17 * size_of::<RawCell>()),
+                (STRING, extent(align_of::<RawStr>(), size_of::<RawStr>())),
+                (PATH, extent(align_of::<RawPath>(), path_bytes)),
+                (
+                    LIST,
+                    extent(align_of::<RawList>(), RawList::bytes(17).unwrap()),
+                ),
                 (APP, size_of::<RawApp>()),
                 (ENV, env(1) + env(2)),
-                (
-                    FLAT_BINDINGS,
-                    extent(
-                        align_of::<RawAttr>(),
-                        RawBindings::flat_layout(2).unwrap().size(),
-                    ),
-                ),
+                (FLAT_BINDINGS, extent(align_of::<RawBindings>(), flat_bytes)),
                 (TREE_BINDINGS, size_of::<RawTreeBindings>()),
-                (NODE, 3 * size_of::<RawNode>()),
+                (NODE, extent(align_of::<RawNode>(), inner_bytes(2))),
                 (ERROR, size_of::<RawError>()),
                 (BYTES, extent(1, b"/shared/path".len())),
-                (
-                    CONTEXTS,
-                    extent(align_of::<RawContext>(), 6 * size_of::<RawContext>()),
-                ),
+                (CONTEXTS, extent(align_of::<RawContext>(), context_bytes)),
                 (
                     ATTRS,
-                    extent(align_of::<RawAttr>(), 65 * size_of::<RawAttr>()),
-                ),
-                (
-                    CELLS,
-                    extent(align_of::<CellPtr>(), 16 * size_of::<CellPtr>()),
-                ),
-                (
-                    NODES,
-                    extent(
-                        align_of::<NonNull<RawNode>>(),
-                        2 * size_of::<NonNull<RawNode>>(),
-                    ),
-                ),
-                (
-                    SYMBOLS,
-                    extent(align_of::<Symbol>(), 2 * size_of::<Symbol>()),
+                    extent(align_of::<RawBindings>(), left_bytes)
+                        + extent(align_of::<RawBindings>(), right_bytes),
                 ),
                 (ENV_ONE, 0),
+                (NUMBER, size_of::<RawNumber>()),
+                (CLOSURE, size_of::<RawClosure>()),
             ];
             for iteration in 0..3 {
                 let old_address = root.as_ptr() as usize;
@@ -1213,34 +858,21 @@ mod tests {
                 }
                 assert_eq!(Rc::strong_count(&error), 2);
                 let elems = elements(root);
-                let at = |i| elems.ptr.as_ptr().add(i).read().as_ptr().read().value;
-                assert_eq!(elems.ptr.as_ptr().add(9).read(), root);
+                let at = |i: usize| elems[i].as_ref().load();
+                assert_eq!(elems[9], root);
                 let RawValue::String(string) = at(0) else {
                     panic!("string")
                 };
-                let string = string.as_ptr().read();
+                let text = RawStr::text(string);
                 assert_eq!(
-                    std::slice::from_raw_parts(string.bytes.ptr.as_ptr(), string.bytes.len),
+                    std::slice::from_raw_parts(text.ptr.as_ptr(), text.len),
                     b"/shared/path"
                 );
-                assert_eq!(string.context.len, 6);
-                for i in 2..6 {
-                    let context = string.context.ptr.as_ptr().add(i).read();
-                    match context {
-                        RawContext::Opaque(p) | RawContext::DrvDeep(p) | RawContext::Path(p) => {
-                            assert_eq!(p.ptr, string.bytes.ptr)
-                        }
-                        RawContext::Built { drv, output } => {
-                            assert_eq!(drv.ptr, string.bytes.ptr);
-                            assert_eq!(output.ptr, drv.ptr);
-                        }
-                        _ => panic!("context variant"),
-                    }
-                }
+                assert_eq!(RawContext::items(string.as_ref().context), context_items);
                 let RawValue::Path(path) = at(1) else {
                     panic!("path")
                 };
-                assert_eq!(path.as_ptr().read().path.ptr, string.bytes.ptr);
+                assert_eq!(RawPath::text(path), b"/a/path");
                 let RawValue::Failed(failed) = at(2) else {
                     panic!("failed")
                 };
@@ -1248,7 +880,7 @@ mod tests {
                 let RawValue::App(app) = at(3) else {
                     panic!("app")
                 };
-                assert_eq!(app.as_ptr().read().fun, root);
+                assert_eq!(app.as_ptr().read().fun.get(), root);
                 let RawValue::PrimOpApp(partial) = at(4) else {
                     panic!("partial")
                 };
@@ -1266,60 +898,50 @@ mod tests {
                 };
                 assert_eq!(thunk_env, env);
                 assert_eq!(node, GlobalNode(12));
-                let slots = env.as_ptr().byte_add(ENV_SLOTS_OFFSET).cast::<CellPtr>();
-                assert_eq!(slots.read(), elems.ptr.as_ptr().read());
-                assert_eq!(slots.add(1).read(), elems.ptr.as_ptr().add(3).read());
-                let parent = env.as_ptr().read().up.unwrap();
-                assert_eq!(
-                    parent
-                        .as_ptr()
-                        .byte_add(ENV_SLOTS_OFFSET)
-                        .cast::<CellPtr>()
-                        .read(),
-                    root
-                );
+                let slots = RawEnv::slots(env);
+                assert_eq!(slots.read().get(), elems[0]);
+                assert_eq!(slots.add(1).read().get(), elems[3]);
+                let parent = env.as_ptr().read().up.unwrap().get();
+                assert_eq!(RawEnv::slots(parent).read().get(), root);
                 let RawValue::Attrs(flat) = at(7) else {
                     panic!("flat")
                 };
-                assert_eq!(flat.as_ptr().read().len, 2);
-                assert_eq!(
-                    flat.as_ptr()
-                        .byte_add(FLAT_ATTRS_OFFSET)
-                        .cast::<RawAttr>()
-                        .read()
-                        .value,
-                    elems.ptr.as_ptr().add(5).read()
-                );
+                let check = |block: Attributes<'_>, names: std::ops::Range<u32>| {
+                    assert_eq!(block.attrs.len(), names.len());
+                    for (attr, name) in block.attrs.iter().zip(names) {
+                        assert_eq!(attr.name(), Symbol(name));
+                        let source = SrcPos::at(name + 20).source();
+                        assert_eq!(block.sources.of(attr), source);
+                        let value = elems[if name % 2 == 0 { 5 } else { 1 }];
+                        assert_eq!(attr.value.get(), value);
+                    }
+                    assert_eq!(block.own_pos(), SrcPos::at(7).source());
+                };
+                check(Attributes::new(flat), 0..2);
                 let RawValue::Attrs(tree) = at(8) else {
                     panic!("tree")
                 };
                 let tree = tree.cast::<RawTreeBindings>().as_ptr().read();
-                let RawNode::Inner { children, firsts } = tree.root.as_ptr().read() else {
+                let NodeView::Inner { children, firsts } = view_node(tree.root.get()) else {
                     panic!("inner")
                 };
-                assert_eq!(firsts.ptr.as_ptr().add(1).read(), Symbol(32));
-                let RawNode::Leaf(left) = children.ptr.as_ptr().read().as_ptr().read() else {
-                    panic!("left")
-                };
-                let RawNode::Leaf(right) = children.ptr.as_ptr().add(1).read().as_ptr().read()
-                else {
-                    panic!("right")
-                };
-                assert_eq!(right.ptr.as_ptr(), left.ptr.as_ptr().add(32));
-                assert_eq!(
-                    left.ptr.as_ptr().read().value,
-                    elems.ptr.as_ptr().add(5).read()
-                );
-                assert_eq!(
-                    right.ptr.as_ptr().add(1).read().value,
-                    elems.ptr.as_ptr().add(1).read()
-                );
+                assert_eq!(firsts, [Symbol(0), Symbol(32)]);
+                for (child, names) in children.iter().zip([0..32, 32..65]) {
+                    let NodeView::Leaf(leaf) = view_node(child.get()) else {
+                        panic!("leaf")
+                    };
+                    check(leaf, names);
+                }
                 assert!(matches!(at(10), RawValue::Int(42)));
                 assert!(matches!(at(11), RawValue::Float(f) if f == 1.5));
                 assert!(matches!(at(12), RawValue::Bool(true)));
                 assert!(matches!(at(13), RawValue::Null));
                 assert!(matches!(at(14), RawValue::Blackhole));
-                assert!(matches!(at(15), RawValue::PrimOp(p) if p == permanent.as_ptr() as usize));
+                assert!(matches!(at(15), RawValue::PrimOp(PRIMOP)));
+                let RawValue::Thunk { env: boxed, node } = at(16) else {
+                    panic!("boxed thunk")
+                };
+                assert_eq!((boxed, node), (env, GlobalNode(u32::MAX)));
             }
             drop(heap);
             assert_eq!(Rc::strong_count(&error), 1);
@@ -1327,12 +949,10 @@ mod tests {
     }
 
     #[test]
-    fn interior_and_empty_slices_preserve_sharing_without_false_roots() {
-        // Empty slices deliberately name a dead owner's start here; tracing
-        // must canonicalize them without looking up or retaining that owner.
+    fn outside_texts_preserve_sharing_and_inside_texts_are_not_roots() {
         unsafe {
             let mut heap = heap();
-            let error = EvalError::new(ErrorKind::Eval, "not rooted by an empty slice");
+            let error = EvalError::new(ErrorKind::Eval, "not rooted by a text");
             let dead = put(
                 &mut heap,
                 ERROR,
@@ -1340,58 +960,48 @@ mod tests {
                     error: error.clone(),
                 },
             );
-            let bytes = array(&mut heap, BYTES, b"abcdef");
-            let part = RawSlice::new(NonNull::new_unchecked(bytes.ptr.as_ptr().add(2)), 3);
-            let s1 = put(
-                &mut heap,
-                STRING,
-                RawStr {
-                    bytes,
-                    context: RawSlice::empty(),
-                },
-            );
-            let s2 = put(
-                &mut heap,
-                STRING,
-                RawStr {
-                    bytes: part,
-                    context: RawSlice::empty(),
-                },
-            );
-            let empty = put(
-                &mut heap,
-                STRING,
-                RawStr {
-                    bytes: RawSlice {
-                        ptr: dead.cast(),
-                        len: 0,
-                    },
-                    context: RawSlice::empty(),
-                },
-            );
-            let a = cell(&mut heap, RawValue::String(s1));
-            let b = cell(&mut heap, RawValue::String(s2));
-            let c = cell(&mut heap, RawValue::String(empty));
-            // An integer with the dead object's address is not a root either.
+            let bytes = array(&mut heap, BYTES, b"abcdef").ptr;
+            let whole = RawStr::outside(None, RawPlace::new(bytes, 0), 6);
+            let whole = put(&mut heap, STRING, whole);
+            let part = RawStr::outside(None, RawPlace::new(bytes, 2), 3);
+            let part = put(&mut heap, STRING, part);
+            // A text that is the reference an outside text would have here.
+            let fake = compressed::Compressed::new(dead);
+            let fake: [u8; 4] = std::mem::transmute(fake);
+            let size = RawStr::bytes_with_text_inside(4).unwrap();
+            let inside = heap.allocate_slow(STRING, size).unwrap().cast();
+            RawStr::write_inside(inside, None, 4, |text| text.cast().write(fake));
+            // A part of a text that is inside another string.
+            let of_inside = RawStr::outside(None, RawPlace::new(inside.cast(), 9), 2);
+            let of_inside = put(&mut heap, STRING, of_inside);
+            let a = cell(&mut heap, RawValue::String(whole));
+            let b = cell(&mut heap, RawValue::String(part));
+            let c = cell(&mut heap, RawValue::String(inside));
+            let d = cell(&mut heap, RawValue::String(of_inside));
+            // Integers with the dead object's address, or what a cell would have for
+            // it, are not roots either.
             let bits = cell(&mut heap, RawValue::Int(dead.as_ptr() as usize as i64));
-            let mut root = list(&mut heap, &[a, b, c, bits]);
-            collect(&mut heap, &mut root);
-            assert_eq!(Rc::strong_count(&error), 1);
-            let elems = elements(root);
-            let string = |i| {
-                let RawValue::String(p) = elems.ptr.as_ptr().add(i).read().as_ptr().read().value
-                else {
-                    panic!("string")
+            let reference = i64::from(u32::from_ne_bytes(fake));
+            let reference = cell(&mut heap, RawValue::Int(reference));
+            let mut root = list(&mut heap, &[a, b, c, d, bits, reference]);
+            for _ in 0..3 {
+                collect(&mut heap, &mut root);
+                assert_eq!(Rc::strong_count(&error), 1);
+                let elems = elements(root);
+                let text = |i: usize| {
+                    let RawValue::String(p) = elems[i].as_ref().load() else {
+                        panic!("string")
+                    };
+                    let text = RawStr::text(p);
+                    std::slice::from_raw_parts(text.ptr.as_ptr(), text.len)
                 };
-                p.as_ptr().read()
-            };
-            let a = string(0).bytes;
-            let b = string(1).bytes;
-            assert_eq!(b.ptr.as_ptr(), a.ptr.as_ptr().add(2));
-            assert_eq!(std::slice::from_raw_parts(b.ptr.as_ptr(), b.len), b"cde");
-            assert_eq!(string(2).bytes.ptr, NonNull::dangling());
-            assert_eq!(string(2).bytes.len, 0);
-            assert_eq!(RawSlice::new(a.ptr, 0).ptr, NonNull::dangling());
+                assert_eq!(text(0), b"abcdef");
+                assert_eq!(text(1), b"cde");
+                assert!(std::ptr::eq(text(1), &text(0)[2..5]));
+                assert_eq!(text(2), fake);
+                assert_eq!(text(3), &fake[1..3]);
+                assert!(std::ptr::eq(text(3), &text(2)[1..3]));
+            }
         }
     }
 
@@ -1431,394 +1041,6 @@ mod tests {
             );
             drop(heap);
             assert_eq!(Rc::strong_count(&error), 1);
-        }
-    }
-}
-
-/// The parallel cell: its packed words, and its state across collections.
-#[cfg(all(test, brix_parallel))]
-mod parallel_tests {
-    use super::*;
-    use crate::parallel::{publication::Claim, wait::WaitRegistry};
-    use brix_gc::raw::RawHeap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// A pointer that is stored and compared, never dereferenced.
-    fn fake<T>(address: usize) -> NonNull<T> {
-        NonNull::new(std::ptr::without_provenance_mut(address)).unwrap()
-    }
-
-    /// One value of every variant, with the extremes of scalar payloads.
-    fn every_variant() -> Vec<RawValue> {
-        // No wildcard arm: a new variant must be added to the list below.
-        #[allow(unused)]
-        fn exhaustive(value: RawValue) {
-            match value {
-                RawValue::Int(_)
-                | RawValue::Float(_)
-                | RawValue::Bool(_)
-                | RawValue::Null
-                | RawValue::String(_)
-                | RawValue::Path(_)
-                | RawValue::Attrs(_)
-                | RawValue::List(_)
-                | RawValue::Lambda { .. }
-                | RawValue::PrimOp(_)
-                | RawValue::PrimOpApp(_)
-                | RawValue::Thunk { .. }
-                | RawValue::App(_)
-                | RawValue::Blackhole
-                | RawValue::Failed(_) => {}
-            }
-        }
-        vec![
-            RawValue::Int(0),
-            RawValue::Int(-1),
-            RawValue::Int(i64::MIN),
-            RawValue::Float(-0.0),
-            RawValue::Float(f64::MAX),
-            RawValue::Bool(false),
-            RawValue::Bool(true),
-            RawValue::Null,
-            RawValue::String(fake(0x1000)),
-            RawValue::Path(fake(0x2000)),
-            RawValue::Attrs(fake(0x3000)),
-            RawValue::List(fake(0x4000)),
-            RawValue::Lambda {
-                env: fake(0x5000),
-                node: GlobalNode(u32::MAX),
-            },
-            RawValue::PrimOp(usize::MAX),
-            RawValue::PrimOpApp(fake(0x6000)),
-            RawValue::Thunk {
-                env: fake(0x7000),
-                node: GlobalNode(u32::MAX - 1),
-            },
-            RawValue::App(fake(0x8000)),
-            RawValue::Blackhole,
-            RawValue::Failed(fake(0x9000)),
-        ]
-    }
-
-    fn is_suspension(value: RawValue) -> bool {
-        matches!(value, RawValue::Thunk { .. } | RawValue::App(_))
-    }
-
-    /// The derived output names the variant and every field, including a
-    /// float's sign and a pointer's address.
-    fn shown(value: RawValue) -> String {
-        format!("{value:?}")
-    }
-
-    #[test]
-    fn every_value_survives_the_packed_cell() {
-        let a = WorkerId::from_index(0);
-        let b = WorkerId::from_index(1);
-        for value in every_variant() {
-            let cell = RawCell::new(value);
-            assert_eq!(shown(cell.load()), shown(value));
-            if !is_suspension(value) {
-                assert_eq!(cell.publication.state(), State::Ready);
-                assert_eq!(shown(cell.load_for_whnf()), shown(value));
-                assert_eq!(cell.publication.claim(a), Claim::Ready);
-                continue;
-            }
-            assert_eq!(cell.publication.state(), State::Suspended);
-            assert_eq!(shown(cell.load_for_whnf()), "Blackhole");
-            // Claiming and awaiting keep the suspension for its owner alone.
-            assert_eq!(cell.publication.claim(a), Claim::Acquired);
-            assert!(cell.publication.mark_awaited(a));
-            assert_eq!(cell.publication.claim(b), Claim::Running(a));
-            assert_eq!(shown(cell.load()), "Blackhole");
-            assert_eq!(shown(cell.load_for_whnf()), "Blackhole");
-            assert_eq!(shown(cell.load_owned(a)), shown(value));
-        }
-    }
-
-    #[test]
-    fn every_value_can_replace_either_suspension() {
-        let a = WorkerId::from_index(0);
-        let suspensions = every_variant().into_iter().filter(|&v| is_suspension(v));
-        for suspension in suspensions {
-            for value in every_variant() {
-                for awaited in [false, true] {
-                    let cell = RawCell::new(suspension);
-                    assert_eq!(cell.publication.claim(a), Claim::Acquired);
-                    if awaited {
-                        assert!(cell.publication.mark_awaited(a));
-                    }
-                    // SAFETY: this thread acts as worker `a`.
-                    assert_eq!(unsafe { cell.publish_owned(a, value) }, awaited);
-                    assert_eq!(shown(cell.load()), shown(value));
-                    let state = if is_suspension(value) {
-                        State::Suspended
-                    } else {
-                        State::Ready
-                    };
-                    assert_eq!(cell.publication.state(), state);
-                }
-            }
-        }
-    }
-
-    /// A cell shared by this module's threads.
-    struct SharedCell(RawCell);
-    // SAFETY: the publication protocol, which the test exercises, orders every
-    // access to the payload; the payloads are never dereferenced.
-    unsafe impl Sync for SharedCell {}
-    impl SharedCell {
-        fn get(&self) -> &RawCell {
-            &self.0
-        }
-    }
-
-    /// Workers take turns evaluating one cell, abandoning it with a different
-    /// suspension each time, while the others read it and sleep on it. A lost
-    /// awaited bit hangs the test; a torn cell fails `check`.
-    #[test]
-    fn contended_cell_is_never_torn_and_never_loses_a_waiter() {
-        const WORKERS: usize = 4;
-        const ROUNDS: usize = 20_000;
-        const LAST: i64 = -7;
-        // Each suspension's fields all derive from its round number, and the
-        // two kinds use different addresses.
-        fn suspension(round: usize) -> RawValue {
-            if round % 2 == 0 {
-                RawValue::Thunk {
-                    env: fake(0x10_0000 + 16 * round),
-                    node: GlobalNode(round as u32),
-                }
-            } else {
-                RawValue::App(fake(0x1000_0000 + 16 * round))
-            }
-        }
-        /// Whether the value is one that some worker published, whole.
-        fn whole(value: RawValue) -> bool {
-            match value {
-                RawValue::Thunk { env, node } => {
-                    node.0 % 2 == 0 && env == fake(0x10_0000 + 16 * node.0 as usize)
-                }
-                RawValue::App(app) => {
-                    (0x1000_0000..0x1000_0000 + 16 * ROUNDS).contains(&app.addr().get())
-                }
-                RawValue::Blackhole => true,
-                RawValue::Int(value) => value == LAST,
-                _ => false,
-            }
-        }
-        let cell = SharedCell(RawCell::new(suspension(0)));
-        let round = AtomicUsize::new(1);
-        let registry = WaitRegistry::new(WORKERS);
-        // Counted instead of asserted in the threads: a panicking owner would
-        // leave the others asleep.
-        let torn = AtomicUsize::new(0);
-        let check = |value: RawValue| {
-            if !whole(value) {
-                torn.fetch_add(1, Ordering::Relaxed);
-            }
-        };
-        std::thread::scope(|scope| {
-            for index in 0..WORKERS {
-                let (cell, round, registry) = (&cell, &round, &registry);
-                let (torn, check) = (&torn, &check);
-                scope.spawn(move || {
-                    let me = WorkerId::from_index(index);
-                    let cell = cell.get();
-                    loop {
-                        check(cell.load());
-                        match cell.publication.claim(me) {
-                            Claim::Acquired => {
-                                let original = cell.load_owned(me);
-                                check(original);
-                                if !is_suspension(original) {
-                                    torn.fetch_add(1, Ordering::Relaxed);
-                                }
-                                let next = round.fetch_add(1, Ordering::Relaxed);
-                                if next % 8 == 0 {
-                                    // Let the others reach the running cell.
-                                    std::thread::yield_now();
-                                }
-                                let value = if next < ROUNDS {
-                                    suspension(next)
-                                } else {
-                                    RawValue::Int(LAST)
-                                };
-                                // SAFETY: this thread is worker `me`.
-                                if unsafe { cell.publish_owned(me, value) } {
-                                    registry.notify(me);
-                                }
-                            }
-                            Claim::Running(owner) => {
-                                let ticket = registry
-                                    .register(me, owner, || cell.publication.mark_awaited(owner))
-                                    .unwrap();
-                                if let Some(ticket) = ticket {
-                                    ticket.wait().unwrap();
-                                }
-                            }
-                            Claim::Ready => {
-                                check(cell.load_for_whnf());
-                                break;
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        assert_eq!(torn.into_inner(), 0);
-        assert_eq!(round.into_inner(), ROUNDS + 1);
-        assert!(matches!(cell.get().load(), RawValue::Int(LAST)));
-    }
-
-    /// Copies `value` to a new object of the given kind.
-    unsafe fn put<T>(heap: &mut RawHeap, kind: usize, value: T) -> NonNull<T> {
-        // SAFETY: the caller passes the kind whose descriptor describes T.
-        unsafe {
-            let p = heap
-                .allocate_slow(kind, size_of::<T>())
-                .unwrap()
-                .cast::<T>();
-            p.as_ptr().write(value);
-            p
-        }
-    }
-
-    #[test]
-    fn collections_relocate_edges_and_keep_every_state() {
-        let a = WorkerId::from_index(0);
-        let b = WorkerId::from_index(1);
-        // Both the serial and the parallel collector copy and trace cells.
-        for workers in [1, 2] {
-            let mut heap = RawHeap::new(
-                brix_gc::Config {
-                    chunk_bytes: 256,
-                    workers,
-                    ..Default::default()
-                },
-                &DESCRIPTORS,
-            )
-            .unwrap();
-            // SAFETY: every object is initialized before the next heap call,
-            // with the kind of its type, and the allocations never collect.
-            // Only `cells` and `snapshot` are used after a collection, which
-            // relocates them as its roots.
-            unsafe {
-                // heap_layout's tracers only touch the object they are given.
-                heap.enable_parallel_tracing();
-                let env = |heap: &mut RawHeap, up| {
-                    let frame = heap
-                        .allocate_slow(ENV, RawEnv::layout(0).unwrap().size())
-                        .unwrap()
-                        .cast::<RawEnv>();
-                    frame.as_ptr().write(RawEnv { up, len: 0 });
-                    frame
-                };
-                let shared = env(&mut heap, None);
-                // Reachable only through the running thunk.
-                let captured = env(&mut heap, Some(shared));
-                let lambda = RawCell::new(RawValue::Lambda {
-                    env: shared,
-                    node: GlobalNode(1),
-                });
-                let lambda = put(&mut heap, CELL, lambda);
-                let application = RawApp {
-                    fun: lambda,
-                    arg: lambda,
-                };
-                let application = put(&mut heap, APP, application);
-                let thunk = |env, node| RawValue::Thunk {
-                    env,
-                    node: GlobalNode(node),
-                };
-                let mut cells = [lambda; 7];
-                for (slot, value) in cells[1..].iter_mut().zip([
-                    thunk(shared, 2),
-                    RawValue::App(application),
-                    thunk(captured, 3),
-                    RawValue::App(application),
-                    RawValue::Bool(true),
-                    RawValue::Blackhole,
-                ]) {
-                    *slot = put(&mut heap, CELL, RawCell::new(value));
-                }
-                let [_, _, _, running, awaited, _, _] = cells;
-                assert_eq!(running.as_ref().publication.claim(a), Claim::Acquired);
-                assert_eq!(awaited.as_ref().publication.claim(b), Claim::Acquired);
-                assert!(awaited.as_ref().publication.mark_awaited(b));
-                // A value root is traced by the same function as a cell.
-                let mut snapshot = thunk(shared, 4);
-
-                for major in [false, true, false, true] {
-                    let before = cells[0];
-                    let roots = |tracer: &mut Tracer<'_>| {
-                        for cell in &mut cells {
-                            let mut raw = cell.cast::<u8>();
-                            tracer.visit(&mut raw);
-                            *cell = raw.cast();
-                        }
-                        let value = NonNull::from(&mut snapshot).cast();
-                        (DESCRIPTORS[CELL].trace)(value, size_of::<RawValue>(), tracer);
-                    };
-                    if major {
-                        heap.collect(roots, |_| {}).unwrap();
-                    } else {
-                        heap.collect_minor(roots, |_| {}).unwrap();
-                        // Later collections may leave old objects in place.
-                        if heap.stats().collections == 1 {
-                            assert_ne!(cells[0], before);
-                        }
-                    }
-
-                    let [lambda, thunk, app, running, awaited, boolean, hole] =
-                        cells.map(|cell| cell.as_ref());
-                    let RawValue::Lambda {
-                        env: shared,
-                        node: GlobalNode(1),
-                    } = lambda.load()
-                    else {
-                        panic!("lambda")
-                    };
-                    assert_eq!(shared.as_ref().up, None);
-                    assert_eq!(thunk.publication.state(), State::Suspended);
-                    assert!(matches!(
-                        thunk.load(),
-                        RawValue::Thunk { env, node: GlobalNode(2) } if env == shared
-                    ));
-                    assert_eq!(app.publication.state(), State::Suspended);
-                    let RawValue::App(application) = app.load() else {
-                        panic!("application")
-                    };
-                    assert_eq!(application.as_ref().fun, cells[0]);
-                    assert_eq!(application.as_ref().arg, cells[0]);
-                    assert_eq!(running.publication.state(), State::Running(a));
-                    assert!(matches!(running.load(), RawValue::Blackhole));
-                    let RawValue::Thunk {
-                        env: captured,
-                        node: GlobalNode(3),
-                    } = running.load_owned(a)
-                    else {
-                        panic!("running thunk")
-                    };
-                    assert_eq!(captured.as_ref().up, Some(shared));
-                    assert_eq!(awaited.publication.state(), State::Running(b));
-                    assert!(matches!(
-                        awaited.load_owned(b),
-                        RawValue::App(p) if p == application
-                    ));
-                    assert!(matches!(boolean.load_for_whnf(), RawValue::Bool(true)));
-                    assert!(matches!(hole.load_for_whnf(), RawValue::Blackhole));
-                    assert!(matches!(
-                        snapshot,
-                        RawValue::Thunk { env, node: GlobalNode(4) } if env == shared
-                    ));
-                }
-                // The collections kept the one waiter's mark, and added none.
-                let [_, _, _, running, awaited, _, _] = cells.map(|cell| cell.as_ref());
-                assert!(!running.publish_owned(a, RawValue::Bool(false)));
-                assert!(awaited.publish_owned(b, RawValue::Int(5)));
-                assert!(matches!(running.load(), RawValue::Bool(false)));
-                assert!(matches!(awaited.load(), RawValue::Int(5)));
-            }
         }
     }
 }

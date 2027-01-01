@@ -1,8 +1,9 @@
 //! Root-aware builtin dispatch and shared forcing/coercion operations.
 #![allow(dead_code)]
 
+use crate::context_table::ContextItem;
 use crate::error::{msg, ErrorKind};
-use crate::managed_builtins_strings::{self as strings, OwnedContext};
+use crate::managed_builtins_strings as strings;
 use crate::managed_eval::{allocation, Machine};
 use crate::managed_heap::{BindingsRoot, CellRoot, Roots, ValueRoot, ValueView};
 use crate::managed_language::Language;
@@ -16,16 +17,7 @@ pub(crate) fn show_type(value: ValueView<'_, '_>) -> &'static str {
         ValueView::Float(_) => "a float",
         ValueView::Bool(_) => "a Boolean",
         ValueView::Null => "null",
-        ValueView::String(s)
-            if s.contexts().any(|c| {
-                matches!(
-                    c,
-                    crate::managed_heap::ContextView::Opaque(_)
-                        | crate::managed_heap::ContextView::DrvDeep(_)
-                        | crate::managed_heap::ContextView::Built { .. }
-                )
-            }) =>
-        {
+        ValueView::String(s) if s.contexts().iter().any(|item| item.is_real()) => {
             "a string with context"
         }
         ValueView::String(_) => "a string",
@@ -178,14 +170,19 @@ pub(crate) fn force_string_no_ctx_value<'r, 'h>(
     };
     // Only diagnostics need owned context bytes. Inspect the original order
     // directly while the heap is immutably borrowed; no collection can overlap.
+    let table = machine.heap.context_table();
     for c in string.contexts() {
         let dir = language.legacy().config.store_dir.as_str();
-        let display = match c {
-            crate::managed_heap::ContextView::Opaque(p) => msg!(dir, "/", p),
-            crate::managed_heap::ContextView::DrvDeep(p) => msg!(dir, "/", p, " (deep)"),
-            crate::managed_heap::ContextView::Built { drv, output } => {
-                msg!(dir, "/", drv, "^", output)
-            }
+        let display = match *c {
+            ContextItem::Opaque(p) => msg!(dir, "/", table.path_text(p)),
+            ContextItem::DrvDeep(p) => msg!(dir, "/", table.path_text(p), " (deep)"),
+            ContextItem::Built { drv, output } => msg!(
+                dir,
+                "/",
+                table.path_text(drv),
+                "^",
+                table.output_name(output)
+            ),
             _ => continue,
         };
         return Err(language
@@ -296,43 +293,20 @@ pub(crate) fn coerce_with_context<'r, 'h>(
                     let text = ev.path_text(&p)?.into_owned();
                     if accessor == ev.root_accessor {
                         if let Some(store) = ev.maybe_store_path(&text) {
+                            let path = machine.heap.context_table().path(&store);
                             return strings::string(
                                 machine,
                                 out,
                                 &text,
-                                &[OwnedContext::Path(store.as_str().as_bytes().to_vec())],
+                                &[ContextItem::Path(path)],
                             );
                         }
                     }
                     text
                 };
-                let owned: Vec<_> = context
-                    .as_slice()
-                    .iter()
-                    .map(|c| match c {
-                        crate::value::ContextElem::LazyHash { offset, tree } => {
-                            OwnedContext::LazyHash {
-                                offset: *offset,
-                                tree: *tree,
-                            }
-                        }
-                        crate::value::ContextElem::LazyPath(t) => OwnedContext::LazyPath(*t),
-                        crate::value::ContextElem::Opaque(p) => {
-                            OwnedContext::Opaque(p.as_bytes().to_vec())
-                        }
-                        crate::value::ContextElem::DrvDeep(p) => {
-                            OwnedContext::DrvDeep(p.as_bytes().to_vec())
-                        }
-                        crate::value::ContextElem::Path(p) => {
-                            OwnedContext::Path(p.as_bytes().to_vec())
-                        }
-                        crate::value::ContextElem::Built { drv, output } => OwnedContext::Built {
-                            drv: drv.as_bytes().to_vec(),
-                            output: output.to_vec(),
-                        },
-                    })
-                    .collect();
-                strings::string(machine, out, &bytes, &owned)
+                let table = machine.heap.context_table();
+                let context: Vec<_> = context.iter().map(|elem| table.item(elem)).collect();
+                strings::string(machine, out, &bytes, &context)
             }
             ValueView::Attrs(b) => {
                 let ts = b.get(sym::TO_STRING).map(|a| a.value.root(roots));
@@ -1345,6 +1319,7 @@ fn dispatch<'r, 'h>(
                 ValueView::PrimOp(_) | ValueView::PrimOpApp(_) => {}
                 ValueView::Lambda { node, .. } => {
                     let (code, lam) = ev.lambda_def(node);
+                    let (_, id) = ev.resolve_node(node);
                     if let Some(formals) = &lam.formals {
                         for f in formals.formals {
                             let value = allocation(
@@ -1352,7 +1327,7 @@ fn dispatch<'r, 'h>(
                             )?;
                             attrs.push(crate::managed_heap::RootedAttr {
                                 name: f.name,
-                                pos: ev.src_pos(code, f.pos),
+                                pos: ev.attribute_pos(code, id, f.name, f.pos),
                                 value,
                             });
                         }

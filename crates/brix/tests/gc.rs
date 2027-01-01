@@ -18,7 +18,7 @@ fn config() -> Config {
 fn session_collects_automatically_and_preserves_retained_closures() {
     let mut config = config();
     // Exercise ordinary threshold collection without requiring the production
-    // 4 GiB of allocation in a regression test.
+    // 2 GiB of allocation in a regression test.
     config.gc.threshold_bytes = 16 * 1024 * 1024;
     let session = Session::new(config).unwrap();
     let function = session

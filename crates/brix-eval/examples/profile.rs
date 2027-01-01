@@ -13,7 +13,7 @@
 //! sampler sees more of the evaluation.
 //!
 //! Legacy evaluation remains the default. `BRIX_PROFILE_GC=1` selects the
-//! managed evaluator with the facade's 4 GiB startup / 512 MiB steady nursery budgets.
+//! managed evaluator with the facade's 2 GiB startup / 512 MiB steady nursery budgets.
 //! `BRIX_PROFILE_GC_THRESHOLD_BYTES=n` overrides that threshold (for example,
 //! `1073741824` helps isolate overhead before collection). GC statistics and
 //! runtime heap usage are printed alongside the existing allocation counters.
@@ -166,7 +166,7 @@ fn managed_config() -> Option<GcConfig> {
     };
     enabled.then(|| GcConfig {
         threshold_bytes: env_number("BRIX_PROFILE_GC_THRESHOLD_BYTES")
-            .unwrap_or(4usize.saturating_mul(1024 * 1024 * 1024)),
+            .unwrap_or(2 * 1024 * 1024 * 1024),
         steady_threshold_bytes: env_number("BRIX_PROFILE_GC_STEADY_THRESHOLD_BYTES").or_else(
             || {
                 std::env::var_os("BRIX_PROFILE_GC_THRESHOLD_BYTES")
@@ -174,6 +174,10 @@ fn managed_config() -> Option<GcConfig> {
                     .then_some(512 * 1024 * 1024)
             },
         ),
+        // As in the facade, unless the nursery is overridden.
+        major_threshold_bytes: std::env::var_os("BRIX_PROFILE_GC_THRESHOLD_BYTES")
+            .is_none()
+            .then_some(4usize.saturating_mul(1024 * 1024 * 1024)),
         ..GcConfig::default()
     })
 }

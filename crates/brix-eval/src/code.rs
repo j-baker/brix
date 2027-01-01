@@ -1,10 +1,9 @@
 //! Loaded code: [`crate::ir::Code`] moved into the evaluator's arena.
 //!
 //! Linking copies the compiled file into arena-resident slices (so the
-//! evaluator holds plain `&'a` references and nothing needs dropping) and
-//! pre-allocates a value cell for every literal node, which is what lets
-//! `maybeThunk` hand literals out without allocating.
+//! evaluator holds plain `&'a` references and nothing needs dropping).
 
+use crate::runtime::cell::OnceCell;
 use crate::runtime::Bump;
 
 use crate::ir::{
@@ -13,6 +12,11 @@ use crate::ir::{
 };
 use crate::symbol::Symbol;
 use crate::value::{CodeId, ValueRef};
+
+pub(crate) mod free_variables;
+mod memory;
+
+pub use memory::CodeMemory;
 
 /// An attribute set's bindings, arena-resident. See [`crate::ir::AttrSet`].
 ///
@@ -45,6 +49,16 @@ impl AttrSet<'_> {
             .binary_search_by_key(&name, |&i| self.attrs[i as usize].name)
             .ok()
             .map(|k| &self.attrs[self.id_order[k] as usize])
+    }
+
+    /// The position of an attribute this set defined. Only a set with a single
+    /// `${name} = value` can tell one by the name it had.
+    pub fn position_of(&self, name: Symbol) -> Pos {
+        match (self.find(name), self.dynamic_attrs) {
+            (Some(def), _) => def.pos,
+            (None, [only]) => only.pos,
+            _ => unreachable!("the set did not define this attribute"),
+        }
     }
 
     /// The definitions in symbol-id order, with their displacements.
@@ -94,6 +108,13 @@ pub struct Lambda<'a> {
 }
 
 impl Lambda<'_> {
+    /// The position of a named argument.
+    pub fn position_of(&self, name: Symbol) -> Pos {
+        let formals = self.formals.as_ref().expect("has named arguments").formals;
+        let formal = formals.iter().find(|formal| formal.name == name);
+        formal.expect("has an argument of this name").pos
+    }
+
     pub fn env_size(&self) -> usize {
         usize::from(self.arg.is_some()) + self.formals.as_ref().map_or(0, |f| f.formals.len())
     }
@@ -104,7 +125,12 @@ impl Lambda<'_> {
 /// [`crate::value::GlobalNode`] maps to its file with one table lookup
 /// (`page_table[node >> NODE_PAGE_BITS]`) and to its [`NodeId`] with one
 /// subtraction. The waste is under one page per file.
-pub const NODE_PAGE_BITS: u32 = 12;
+///
+/// Small, because most files are: with pages of 4096 nodes nearly all of the
+/// node space was waste (31.9 million node ids for a large flake check, where
+/// pages of 256 need 4.5 million), and cells have few bits for a node. The price
+/// is more entries in the tables that are indexed by page.
+pub const NODE_PAGE_BITS: u32 = 8;
 
 /// A compiled file loaded into an evaluator.
 #[derive(Debug)]
@@ -114,13 +140,14 @@ pub struct LinkedCode<'a> {
     /// multiple of `1 << NODE_PAGE_BITS`); see [`crate::value::GlobalNode`].
     pub node_base: u32,
     /// Start of this file's range in the evaluator's position space; a
-    /// node's `Pos` offset plus this is its [`crate::value::SrcPos`].
-    pub base: u32,
+    /// node's `Pos` offset plus this is its [`crate::value::SrcPos`]. `None` if
+    /// that space was full: nothing in the file has a position then.
+    pub base: Option<u32>,
     pub root: NodeId,
     pub nodes: &'a [Node],
-    /// A pre-built cell for each literal node (`Int`, `Float`, `Str`,
-    /// `Path`), `None` for other nodes.
-    pub consts: &'a [Option<ValueRef<'a>>],
+    /// A cell for each literal node, if the legacy evaluator has asked for one:
+    /// see [`crate::Evaluator::literal_cell`].
+    pub(crate) literal_cells: OnceCell<&'a [Option<ValueRef<'a>>]>,
     pub strings: &'a [&'a [u8]],
     pub attr_sets: &'a [AttrSet<'a>],
     pub lambdas: &'a [Lambda<'a>],
@@ -193,16 +220,13 @@ impl<'a> LinkedCode<'a> {
         }
     }
 
-    /// Moves `code` into the arena. `consts` must be built by the caller
-    /// (it needs the evaluator's value constructors) and have one entry per
-    /// node.
+    /// Moves `code` into the arena.
     pub(crate) fn link(
         bump: &'a Bump,
         id: CodeId,
-        base: u32,
+        base: Option<u32>,
         node_base: u32,
         code: &Code,
-        consts: &'a [Option<ValueRef<'a>>],
     ) -> &'a LinkedCode<'a> {
         // The symbol-id permutation. The compiler sorted the definitions
         // by this evaluator's own ids, so it is the identity here; modules
@@ -256,7 +280,7 @@ impl<'a> LinkedCode<'a> {
             base,
             root: code.root,
             nodes: bump.alloc_slice_copy(&code.nodes),
-            consts,
+            literal_cells: OnceCell::new(),
             strings: bump.alloc_slice_copy(&strings),
             attr_sets: bump.alloc_slice_fill_iter(attr_sets),
             lambdas: bump.alloc_slice_fill_iter(lambdas),

@@ -7,11 +7,10 @@
 
 pub mod cases;
 
-use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use brix_eval::image::{Image, ImageCompileContext};
 use brix_eval::{Arena, Config, DisplayPrefixAccessor, Evaluator, Host, SrcPos};
@@ -39,7 +38,7 @@ pub fn shown_as(at: impl AsRef<[u8]>, inner: Arc<dyn SourceAccessor>) -> Arc<dyn
 pub struct TestHost {
     root: Arc<dyn SourceAccessor>,
     allowed: Vec<CanonPath>,
-    pub stderr: RefCell<BString>,
+    pub stderr: Mutex<BString>,
 }
 
 impl TestHost {
@@ -80,12 +79,12 @@ impl TestHost {
                 .iter()
                 .map(|s| CanonPath::new(s).expect("allowed paths are absolute"))
                 .collect(),
-            stderr: RefCell::new(BString::default()),
+            stderr: Mutex::new(BString::default()),
         }
     }
 
     pub fn take_stderr(&self) -> BString {
-        std::mem::take(&mut *self.stderr.borrow_mut())
+        std::mem::take(&mut *self.stderr.lock().expect("no panic while logging"))
     }
 }
 
@@ -102,7 +101,7 @@ impl Host for TestHost {
     /// writes it: filtered (tabs expanded, escapes stripped), then a
     /// newline.
     fn log(&self, text: &[u8]) {
-        let mut stderr = self.stderr.borrow_mut();
+        let mut stderr = self.stderr.lock().expect("no panic while logging");
         stderr.extend_from_slice(&brix_eval::filter_ansi_escapes(text, true, usize::MAX));
         stderr.push(b'\n');
     }

@@ -36,6 +36,7 @@ pub mod output_names;
 pub mod setting;
 pub mod shell;
 pub mod store_path;
+pub mod stored_derivation;
 pub mod url;
 pub mod virtual_store;
 
@@ -65,6 +66,7 @@ pub use nar_info::{NarInfo, NarInfoError};
 pub use output_names::OutputNames;
 pub use setting::SettingError;
 pub use store_path::{StoreDir, StorePath, StorePathError};
+pub use stored_derivation::{DerivationStats, FullBlock, StoredDerivation};
 pub use virtual_store::{
     HashedDerivation, InputHashes, PathIngestion, StoreObject, VirtualStore, VirtualStoreError,
 };

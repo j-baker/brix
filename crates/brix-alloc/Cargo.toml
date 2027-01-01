@@ -9,6 +9,8 @@ description = "The allocator setup for brix binaries: mimalloc under an arena pr
 build = "build.rs"
 
 [dependencies]
+# Maps its own memory, and asks this crate to pre-fault its nursery chunks.
+brix-gc.workspace = true
 # Transparent huge pages are off: with the kernel's default
 # `defrag=madvise` they make faults stall on compaction once free memory
 # is fragmented (a NixOS evaluation went from 2.1 s to 3.0 s), while the

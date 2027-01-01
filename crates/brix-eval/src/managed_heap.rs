@@ -23,28 +23,44 @@ use brix_gc::raw::{RawHeap, Tracer};
 mod heap_layout;
 // Safe persistent attribute sets live inside the wall for their test-only
 // layout accesses, but must stay free of unsafe code themselves.
+#[path = "managed_heap/environments.rs"]
+mod environments;
+#[path = "managed_heap/cell.rs"]
+mod cell;
+#[path = "managed_heap/cell_word.rs"]
+mod cell_word;
 #[deny(unsafe_code)]
 #[path = "managed_bindings.rs"]
 pub(crate) mod managed_bindings;
 #[cfg(brix_parallel)]
 #[path = "parallel/heap.rs"]
 mod parallel_heap;
+#[path = "managed_heap/lists.rs"]
+mod lists;
 #[path = "managed_heap/shared_bytes.rs"]
 mod shared_bytes;
+#[path = "managed_heap/strings.rs"]
+mod strings;
 #[path = "managed_heap/weak_seen.rs"]
 mod weak_seen;
 use brix_gc::roots::{self as raw_roots, RootDescriptor, RootKind, RootRegistry};
 use brix_gc::{Config, Error, Result, Stats};
-use brix_store::AccessorId;
+use environments::Environments;
+pub(crate) use environments::{DEAD_SLOT_NODE, DEAD_SLOT_READ};
 use identity::Epoch;
 pub(crate) use identity::Identity;
-use shared_bytes::{SharedBytes, MIN_SHARED_BYTES};
+use lists::RawList;
+use shared_bytes::SharedBytes;
 use smallvec::SmallVec;
+use strings::{ContextRef, RawPath, RawStr};
 pub(crate) use weak_seen::{Address, WeakSeen};
 
+use self::attributes::*;
+use self::cell::{word_for, RawClosure, RawNumber, Word};
 use self::heap_layout::*;
+use crate::context_table::{ContextTable, ContextTableHandle};
 use crate::symbol::Symbol;
-use crate::value::{GlobalNode, SrcPos};
+use crate::value::{GlobalNode, Source, SrcPos};
 
 type Brand<'h> = PhantomData<fn(&'h ()) -> &'h ()>;
 
@@ -63,15 +79,12 @@ root_kind!(CellKind, CellPtr, 1);
 root_kind!(EnvKind, NonNull<RawEnv>, 2);
 root_kind!(BindingsKind, NonNull<RawBindings>, 3);
 root_kind!(BytesKind, RawSlice<u8>, 4);
-root_kind!(ContextKind, RawSlice<RawContext>, 5);
+root_kind!(ContextKind, Option<ContextRef>, 5);
 root_kind!(NodeKind, NonNull<RawNode>, 6);
-root_kind!(AttrsKind, RawSlice<RawAttr>, 7);
-root_kind!(NodesKind, RawSlice<NonNull<RawNode>>, 8);
+root_kind!(ClosureKind, NonNull<RawClosure>, 7);
 
 unsafe fn trace_value(pointer: NonNull<u8>, tracer: &mut Tracer<'_>) {
-    // A RawCell has its value's tag and pointer where a RawValue has them, and
-    // trace_cell touches nothing else.
-    unsafe { (DESCRIPTORS[CELL].trace)(pointer, size_of::<RawValue>(), tracer) };
+    unsafe { heap_layout::trace_raw_value(pointer.cast(), tracer) };
 }
 unsafe fn trace_pointer(pointer: NonNull<u8>, tracer: &mut Tracer<'_>) {
     unsafe {
@@ -79,10 +92,26 @@ unsafe fn trace_pointer(pointer: NonNull<u8>, tracer: &mut Tracer<'_>) {
         slot.write(tracer.relocate(slot.read()));
     }
 }
+/// A rooted environment belongs to running code, or to an operation that may run
+/// some. Which of its variables that will read is not known, so it keeps all.
+unsafe fn trace_running_env(pointer: NonNull<u8>, tracer: &mut Tracer<'_>) {
+    unsafe {
+        let edge = pointer.cast::<NonNull<RawEnv>>().read();
+        trace_pointer(pointer, tracer);
+        if let Some(environments) = environments::pruning(tracer) {
+            let env = pointer.cast::<NonNull<RawEnv>>().read();
+            environments::request_whole_chain(environments, edge, env, tracer);
+        }
+    }
+}
 unsafe fn trace_slice<T>(pointer: NonNull<u8>, tracer: &mut Tracer<'_>) {
     // A rooted slice snapshot follows the same relocation and empty-slice
     // canonicalization rules as a heap slice field; keep one implementation.
-    unsafe { heap_layout::TraceField::trace_field(pointer.cast::<RawSlice<T>>().as_ptr(), tracer) };
+    unsafe { TraceField::trace_field(pointer.cast::<RawSlice<T>>().as_ptr(), tracer) };
+}
+unsafe fn trace_context(pointer: NonNull<u8>, tracer: &mut Tracer<'_>) {
+    // The same rules as for a string's context.
+    unsafe { TraceField::trace_field(pointer.cast::<Option<ContextRef>>().as_ptr(), tracer) };
 }
 const fn descriptor<T>(trace: unsafe fn(NonNull<u8>, &mut Tracer<'_>)) -> RootDescriptor {
     RootDescriptor {
@@ -91,16 +120,15 @@ const fn descriptor<T>(trace: unsafe fn(NonNull<u8>, &mut Tracer<'_>)) -> RootDe
         trace,
     }
 }
-static ROOT_DESCRIPTORS: [RootDescriptor; 9] = [
+static ROOT_DESCRIPTORS: [RootDescriptor; 8] = [
     descriptor::<RawValue>(trace_value),
     descriptor::<CellPtr>(trace_pointer),
-    descriptor::<NonNull<RawEnv>>(trace_pointer),
+    descriptor::<NonNull<RawEnv>>(trace_running_env),
     descriptor::<NonNull<RawBindings>>(trace_pointer),
     descriptor::<RawSlice<u8>>(trace_slice::<u8>),
-    descriptor::<RawSlice<RawContext>>(trace_slice::<RawContext>),
+    descriptor::<Option<ContextRef>>(trace_context),
     descriptor::<NonNull<RawNode>>(trace_pointer),
-    descriptor::<RawSlice<RawAttr>>(trace_slice::<RawAttr>),
-    descriptor::<RawSlice<NonNull<RawNode>>>(trace_slice::<NonNull<RawNode>>),
+    descriptor::<NonNull<RawClosure>>(trace_pointer),
 ];
 
 /// Copyable alias of a root slot; its raw payload is never exposed.
@@ -202,7 +230,7 @@ impl<'r, 'h> Roots<'r, 'h> {
         self.push::<ValueKind>(RawValue::Blackhole)
     }
     pub fn empty_context(&self) -> ContextRoot<'r, 'h> {
-        self.push::<ContextKind>(RawSlice::empty())
+        self.push::<ContextKind>(None)
     }
     pub fn copy<K: RootKind>(&self, value: Root<'_, 'h, K>) -> Root<'r, 'h, K> {
         self.push::<K>(value.raw.read())
@@ -281,10 +309,16 @@ pub(crate) struct Heap<'h> {
     /// The parallel build's table is in `Shared`, so that workers share too.
     #[cfg(not(brix_parallel))]
     shared_bytes: SharedBytes,
+    /// Likewise in `Shared`.
+    #[cfg(not(brix_parallel))]
+    environments: Environments,
     empty_attrs: RefCell<Option<Lease<'h, BindingsKind>>>,
     empty_string: Option<Lease<'h, ValueKind>>,
     empty_list: Option<Lease<'h, ValueKind>>,
     stress: bool,
+    /// What the numbers in contexts stand for. Every worker's heap refers to the
+    /// same table.
+    context_table: ContextTableHandle,
     derivation_cache: RefCell<derivation_cache::DerivationCache>,
     attribute_cache: RefCell<attribute_cache::AttributeCache>,
     #[cfg(feature = "work-counters")]
@@ -313,9 +347,14 @@ pub(crate) fn with_owned_heap<R>(
 #[cfg(not(brix_parallel))]
 unsafe fn new_for_brand<'h>(config: Config) -> Result<Heap<'h>> {
     let registry = Rc::new(unsafe { RootRegistry::new(&ROOT_DESCRIPTORS) });
+    let config = Config {
+        cell_kind: Some(CELL),
+        ..config
+    };
     let mut raw = RawHeap::new(config, &DESCRIPTORS)?;
     // SAFETY: heap_layout callbacks inspect/rewrite only their own payload;
-    // outgoing managed pointers are relocated without dereferencing them.
+    // outgoing managed pointers are relocated without dereferencing them. In a
+    // pruned collection they also read environments, which nothing writes then.
     // RawError's Rc is untouched by tracing and dropped on the caller thread.
     unsafe { raw.enable_parallel_tracing() };
     let heap = Heap {
@@ -324,10 +363,12 @@ unsafe fn new_for_brand<'h>(config: Config) -> Result<Heap<'h>> {
         weak_seen: WeakSeen::default(),
         visited: Vec::new(),
         shared_bytes: SharedBytes::default(),
+        environments: Environments::new(&config)?,
         empty_attrs: RefCell::new(None),
         empty_string: None,
         empty_list: None,
         stress: config.stress,
+        context_table: ContextTableHandle::new(crate::runtime::rc::Rc::new(ContextTable::new())),
         derivation_cache: RefCell::default(),
         attribute_cache: RefCell::default(),
         #[cfg(feature = "work-counters")]
@@ -407,11 +448,25 @@ impl<'h> Heap<'h> {
             raw: unsafe { self.shared.roots.persist::<K>(root.raw.read()) },
         }
     }
+    /// Nothing that uses the table can collect.
+    #[inline]
+    pub fn context_table(&self) -> &crate::runtime::rc::Rc<ContextTable> {
+        self.context_table.table()
+    }
+    pub fn context_stats(&self) -> crate::ContextStats {
+        self.context_table.stats()
+    }
     pub fn stats(&self) -> &Stats {
         self.raw.stats()
     }
     pub fn used_bytes(&self) -> usize {
         self.raw.used_bytes()
+    }
+    /// All bytes ever allocated, by every worker. Parallel builds stop the
+    /// workers for it, so this is a safepoint.
+    #[cfg(not(brix_parallel))]
+    pub fn allocated_bytes(&mut self) -> usize {
+        self.raw.allocated_bytes()
     }
     pub fn capacity_bytes(&self) -> usize {
         self.raw.capacity_bytes()
@@ -422,16 +477,32 @@ impl<'h> Heap<'h> {
     pub fn root_slot_bytes(&self) -> usize {
         self.registry.reserved_slot_bytes()
     }
+    /// Let collections drop the variables that no code of `evaluator` can read
+    /// (see `environments`). Until this is called they keep them all.
+    pub fn follow_code(&mut self, evaluator: &crate::Evaluator<'_>) {
+        #[cfg(not(brix_parallel))]
+        self.environments.follow(evaluator);
+        #[cfg(brix_parallel)]
+        self.shared
+            .environments
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .follow(evaluator);
+    }
     pub fn collect(&mut self) -> Result<()> {
         self.collect_generation(true)
     }
-    fn collect_minor(&mut self) -> Result<()> {
+    pub fn collect_minor(&mut self) -> Result<()> {
         self.collect_generation(false)
     }
     #[cfg(not(brix_parallel))]
     fn collect_generation(&mut self, major: bool) -> Result<()> {
+        let collection = self
+            .raw
+            .next_collection(major || self.environments.majors_only());
         // Reserve every destination set before the collector mutates roots.
-        let collects_old = major || self.raw.minor_collects_old();
+        let collects_old = collection.collects_old();
+        self.environments.prepare(collects_old);
         let mut seen = self.weak_seen.prepare(collects_old);
         let mut blocks = self.shared_bytes.prepare(collects_old);
         self.visited.retain(|set| set.strong_count() != 0);
@@ -462,12 +533,11 @@ impl<'h> Heap<'h> {
                     }
                 }
             };
-            if major {
-                self.raw.collect(trace, update)
-            } else {
-                self.raw.collect_minor(trace, update)
-            }
+            let pruning = self.environments.pruning();
+            self.raw
+                .collect_pruned(collection, pruning.as_ref(), trace, update)
         };
+        self.environments.finish();
         if result.is_ok() {
             self.weak_seen.commit(seen);
             self.shared_bytes.commit(blocks);
@@ -491,8 +561,12 @@ impl<'h> Heap<'h> {
     // Address-to-integer audit: heap addresses become integers only in the
     // `identity` module (epoch-gated cache tags) and in the three `mark_*`
     // methods below, whose `weak_seen`/`Visited` sets follow relocation and
-    // drop dead entries before an address can be reused. Nothing else in the
-    // crate may extract a numeric address from the moving heap.
+    // drop dead entries before an address can be reused. The strict test mode
+    // adds `environments::Environments::requested`, which never outlives one
+    // collection: survivors do not move between marking, which fills it, and
+    // relinking, which reads it, and `finish` empties it after every collection.
+    // Nothing else in the crate may extract a numeric address from the moving
+    // heap.
     pub fn mark_visited(&self, visited: &Visited<'h>, cell: CellRoot<'_, 'h>) -> bool {
         visited.cells.borrow_mut().insert(cell.raw.read().addr())
     }
@@ -575,15 +649,52 @@ impl<'h> Heap<'h> {
         self.reserve_slow(kind, BYTES)
     }
 
+    /// Like `reserve`, for an object whose size is known only once it is written. It
+    /// is no larger than `most_bytes`.
+    fn reserve_up_to(
+        &mut self,
+        kind: usize,
+        most_bytes: usize,
+    ) -> Result<brix_gc::raw::VariableReservation<'_>> {
+        if self.stress || !self.raw.has_room(kind, most_bytes) {
+            self.make_room(self.raw.allocation_extent(kind, most_bytes)?)?;
+            #[cfg(test)]
+            if FAIL_SLOW_RESERVATION.get() {
+                return Err(Error::OutOfMemory);
+            }
+        }
+        self.raw.reserve_variable(kind, most_bytes)
+    }
+
+    /// Collect if it is time to, or if memory is short, so that objects of
+    /// `pending` bytes in all can then be allocated without collecting. True if
+    /// it did, and objects may have moved.
+    fn make_room(&mut self, pending: usize) -> Result<bool> {
+        let due = self.raw.collection_due(pending);
+        if due {
+            self.collect_minor()?;
+        }
+        if self.raw.claim(pending) {
+            return Ok(due);
+        }
+        self.compact_for(pending)?;
+        Ok(true)
+    }
+
+    /// The last resort before the heap counts as full.
+    #[cfg(not(brix_parallel))]
+    fn compact_for(&mut self, pending: usize) -> Result<()> {
+        self.collect_generation(true)?;
+        self.raw.claim_after_compaction(pending)
+    }
+
     #[cold]
     #[inline(never)]
     fn reserve_slow(&mut self, kind: usize, bytes: usize) -> Result<NonNull<u8>> {
         let extent = self.raw.allocation_extent(kind, bytes)?;
         // RawHeap owns the same immutable stress setting and includes it in
         // collection_due; repeating the wrapper's check adds no safeguard.
-        if self.raw.collection_due(extent) {
-            self.collect_minor()?;
-        }
+        self.make_room(extent)?;
         #[cfg(test)]
         if FAIL_SLOW_RESERVATION.get() {
             return Err(Error::OutOfMemory);
@@ -599,37 +710,27 @@ impl<'h> Heap<'h> {
     /// Read and classify once for callers whose fast path only accepts WHNF.
     #[inline]
     pub(crate) fn read_whnf<'v>(&'v self, cell: CellRoot<'_, 'h>) -> Option<ValueView<'v, 'h>> {
-        let value = unsafe { cell.raw.read().as_ref().load_for_whnf() };
-        match value {
-            RawValue::Thunk { .. }
-            | RawValue::App(_)
-            | RawValue::Blackhole
-            | RawValue::Failed(_) => None,
-            _ => Some(self.decode(value)),
-        }
+        // One read for both: another worker may be changing the cell.
+        let word = unsafe { cell.raw.read().as_ref().word() };
+        word.is_whnf()
+            .then(|| self.decode(unsafe { word.decode() }))
     }
     /// Inspect only the cell tag; no borrowed view or snapshot root is needed.
     #[inline]
     pub fn is_whnf(&self, cell: CellRoot<'_, 'h>) -> bool {
-        !matches!(
-            unsafe { cell.raw.read().as_ref().load_for_whnf() },
-            RawValue::Thunk { .. } | RawValue::App(_) | RawValue::Blackhole | RawValue::Failed(_)
-        )
+        unsafe { cell.raw.read().as_ref().is_whnf() }
     }
     /// Borrowed-cell counterpart of `is_whnf`: inspect the tag without
     /// decoding a value view or registering another root.
     #[inline]
     pub(crate) fn is_whnf_view(&self, cell: CellView<'_, 'h>) -> bool {
-        !matches!(
-            unsafe { cell.pointer.as_ref().load_for_whnf() },
-            RawValue::Thunk { .. } | RawValue::App(_) | RawValue::Blackhole | RawValue::Failed(_)
-        )
+        unsafe { cell.pointer.as_ref().is_whnf() }
     }
     pub fn read_view<'v>(&'v self, cell: CellView<'v, 'h>) -> ValueView<'v, 'h> {
         self.decode(unsafe { cell.pointer.as_ref().load() })
     }
     pub fn value<'r>(&self, roots: &Roots<'r, 'h>, cell: CellRoot<'_, 'h>) -> ValueRoot<'r, 'h> {
-        roots.push::<ValueKind>(unsafe { cell.raw.read().as_ref().load() })
+        roots.push::<ValueKind>(unsafe { cell.raw.read().as_ref().snapshot() })
     }
     /// Snapshot a borrowed cell directly into an independently traced value.
     /// Root registration does not collect; the view's heap borrow keeps its
@@ -639,7 +740,7 @@ impl<'h> Heap<'h> {
         roots: &Roots<'r, 'h>,
         cell: CellView<'v, 'h>,
     ) -> ValueRoot<'r, 'h> {
-        roots.push::<ValueKind>(unsafe { cell.pointer.as_ref().load() })
+        roots.push::<ValueKind>(unsafe { cell.pointer.as_ref().snapshot() })
     }
     #[inline]
     pub fn cell<'r>(
@@ -650,8 +751,40 @@ impl<'h> Heap<'h> {
         // SAFETY: CELL describes RawCell, whose Rust size includes alignment.
         let pointer =
             unsafe { self.reserve_fixed::<{ size_of::<RawCell>() }>(CELL)? }.cast::<RawCell>();
-        unsafe { pointer.as_ptr().write(RawCell::new(value.raw.read())) };
-        Ok(roots.push::<CellKind>(pointer))
+        match Word::encode(value.raw.read()) {
+            Ok(word) => {
+                unsafe { RawCell::initialize(pointer, word) };
+                Ok(roots.push::<CellKind>(pointer))
+            }
+            Err(_) => self.cell_with_box(roots, pointer, value),
+        }
+    }
+    /// The rest of making a cell whose value needs an object of its own, which may
+    /// collect. `pointer` is the cell, still uninitialized.
+    #[cold]
+    #[inline(never)]
+    fn cell_with_box<'r>(
+        &mut self,
+        roots: &Roots<'r, 'h>,
+        pointer: CellPtr,
+        value: ValueRoot<'_, 'h>,
+    ) -> Result<CellRoot<'r, 'h>> {
+        unsafe { RawCell::initialize(pointer, Word::BLACKHOLE) };
+        let cell = roots.push::<CellKind>(pointer);
+        let word = self.boxed_word(value)?;
+        self.publish_cell(cell, word);
+        Ok(cell)
+    }
+    /// The word for a value that needs an object of its own, which is made here,
+    /// after a collection if one is due. It has to be in a cell before the next.
+    #[cold]
+    #[inline(never)]
+    fn boxed_word(&mut self, value: ValueRoot<'_, 'h>) -> Result<Word> {
+        // Every kind of box has the same size.
+        const { assert!(size_of::<RawNumber>() == size_of::<RawClosure>()) };
+        let (kind, bytes) = (NUMBER, size_of::<RawNumber>());
+        self.make_room(self.raw.allocation_extent(kind, bytes)?)?;
+        unsafe { word_for(&mut self.raw, value.raw.read()) }
     }
     /// Allocate a suspension without rooting an intermediate value payload.
     #[inline]
@@ -665,651 +798,101 @@ impl<'h> Heap<'h> {
         let pointer =
             unsafe { self.reserve_fixed::<{ size_of::<RawCell>() }>(CELL)? }.cast::<RawCell>();
         // Reservation may collect; reload the environment from its root after it.
-        unsafe {
-            pointer.as_ptr().write(RawCell::new(RawValue::Thunk {
-                env: env.raw.read(),
-                node,
-            }));
+        let thunk = RawValue::Thunk {
+            node,
+            env: env.raw.read(),
+        };
+        match Word::encode(thunk) {
+            Ok(word) => {
+                unsafe { RawCell::initialize(pointer, word) };
+                Ok(roots.push::<CellKind>(pointer))
+            }
+            Err(_) => self.cell_with_box(roots, pointer, roots.push::<ValueKind>(thunk)),
         }
-        Ok(roots.push::<CellKind>(pointer))
     }
     /// The only place a published cell is overwritten; `env_set` and
     /// `env_set_up` are the environment counterparts. Together those three
     /// are the complete audited write-barrier surface of the serial heap —
     /// route every new mutation of a published object through one of them.
-    /// Immediate values and Blackhole cannot introduce an old-to-young edge,
-    /// and removing an edge needs no barrier; an existing dirty bit remains
-    /// conservative. Does not allocate or collect.
+    /// Only a word with an edge can introduce an old-to-young one, which floats and
+    /// large integers have too; removing an edge needs no barrier, and an existing
+    /// dirty bit remains conservative. Does not allocate or collect.
     #[inline]
     #[cfg(not(brix_parallel))]
-    fn publish_cell(&mut self, cell: CellRoot<'_, 'h>, value: RawValue) {
+    fn publish_cell(&mut self, cell: CellRoot<'_, 'h>, word: Word) {
         let pointer = cell.raw.read();
-        if !matches!(
-            value,
-            RawValue::Int(_)
-                | RawValue::Float(_)
-                | RawValue::Bool(_)
-                | RawValue::Null
-                | RawValue::PrimOp(_)
-                | RawValue::Blackhole
-        ) {
+        if word.has_edge() {
             self.raw.write_barrier(pointer.cast());
         }
-        unsafe { pointer.as_ptr().write(RawCell::new(value)) };
+        unsafe { RawCell::set(pointer, word) };
     }
     /// The parallel publication protocol applies the same edge test before
     /// its deferred barrier; see `parallel_heap`'s `publish`.
     #[inline]
     #[cfg(brix_parallel)]
-    fn publish_cell(&mut self, cell: CellRoot<'_, 'h>, value: RawValue) {
-        self.publish(cell, value);
+    fn publish_cell(&mut self, cell: CellRoot<'_, 'h>, word: Word) {
+        self.publish(cell, word);
     }
+    /// Gives a cell its value. If that needs memory and there is none, the cell
+    /// stays as it was, and whoever claimed it has to [`restore`](Self::restore)
+    /// it.
+    ///
+    /// Only what does not fit in a cell, as floats and large integers, needs memory,
+    /// and can make this collect. A program may compute many of those in a row
+    /// without allocating anything else.
     #[inline]
-    #[cfg(not(brix_parallel))]
-    pub fn store(&mut self, cell: CellRoot<'_, 'h>, value: ValueRoot<'_, 'h>) {
-        self.publish_cell(cell, value.raw.read());
-    }
-    /// Restore a thunk from its rooted environment and immutable code ID.
-    /// This does not allocate, collect, or require an intermediate value root.
-    #[inline]
-    #[cfg(not(brix_parallel))]
-    pub fn store_thunk(&mut self, cell: CellRoot<'_, 'h>, env: EnvRoot<'_, 'h>, node: GlobalNode) {
-        self.publish_cell(
-            cell,
-            RawValue::Thunk {
-                env: env.raw.read(),
-                node,
-            },
-        );
-    }
-    /// Blackholing writes an immediate tag and cannot collect; no temporary
-    /// value root is required. The caller roots the saved suspension separately.
-    #[inline]
-    #[cfg(not(brix_parallel))]
-    pub fn store_blackhole(&mut self, cell: CellRoot<'_, 'h>) {
-        self.publish_cell(cell, RawValue::Blackhole);
-    }
-    pub fn bytes<'r>(&mut self, roots: &Roots<'r, 'h>, bytes: &[u8]) -> Result<BytesRoot<'r, 'h>> {
-        if bytes.is_empty() {
-            return Ok(roots.push::<BytesKind>(RawSlice::empty()));
-        }
-        if bytes.len() >= MIN_SHARED_BYTES {
-            return self.large_bytes(roots, bytes);
-        }
-        let pointer = self.reserve(BYTES, bytes.len())?;
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.as_ptr(), bytes.len()) };
-        Ok(roots.push::<BytesKind>(RawSlice::new(pointer, bytes.len())))
-    }
-    /// `bytes` for contents long enough to share an equal block.
-    #[inline(never)]
-    fn large_bytes<'r>(
-        &mut self,
-        roots: &Roots<'r, 'h>,
-        bytes: &[u8],
-    ) -> Result<BytesRoot<'r, 'h>> {
-        let hash = shared_bytes::hash([bytes]);
-        if let Some(block) = self.with_shared_bytes(|table| table.candidate(hash)) {
-            // SAFETY: nothing has collected since the table gave this block.
-            if unsafe { shared_bytes::same_bytes(block, [bytes]) } {
-                return Ok(roots.push::<BytesKind>(block));
-            }
-        }
-        let pointer = self.reserve(BYTES, bytes.len())?;
-        // SAFETY: the reservation has room for exactly these bytes, and a fresh
-        // block cannot overlap the caller's.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.as_ptr(), bytes.len()) };
-        let block = RawSlice::new(pointer, bytes.len());
-        self.with_shared_bytes(|table| table.insert(hash, block));
-        Ok(roots.push::<BytesKind>(block))
-    }
-    /// Use the table of large byte blocks. `use_table` must only look up or
-    /// insert: the parallel build holds the lock for as long as it runs, and a
-    /// worker that reached a safepoint with the lock would block the collector.
-    /// The lock also orders a block's bytes, which are written before its entry
-    /// is inserted, before any read by a worker that finds the entry.
-    fn with_shared_bytes<R>(&mut self, use_table: impl FnOnce(&mut SharedBytes) -> R) -> R {
-        #[cfg(not(brix_parallel))]
-        let table = &mut self.shared_bytes;
-        #[cfg(brix_parallel)]
-        let mut guard = self
-            .shared
-            .shared_bytes
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        #[cfg(brix_parallel)]
-        let table = &mut *guard;
-        use_table(table)
-    }
-    /// Copy rooted string parts directly into one final byte allocation. Every
-    /// source is reread after reserve, which may relocate the entire input graph.
-    pub fn concat_string_bytes<'r>(
-        &mut self,
-        roots: &Roots<'r, 'h>,
-        parts: &[ValueRoot<'_, 'h>],
-    ) -> Result<BytesRoot<'r, 'h>> {
-        let total = self.concat_byte_length(parts)?;
-        if total == 0 {
-            return Ok(roots.push::<BytesKind>(RawSlice::empty()));
-        }
-        let pointer = self.reserve(BYTES, total)?;
-        unsafe { self.fill_concat_bytes(parts, pointer) };
-        Ok(roots.push::<BytesKind>(RawSlice::new(pointer, total)))
-    }
-    fn concat_byte_length(&self, parts: &[ValueRoot<'_, 'h>]) -> Result<usize> {
-        let mut total = 0usize;
-        for &part in parts {
-            let ValueView::String(string) = self.view(part) else {
-                return Err(Error::InvalidRange);
-            };
-            total = total
-                .checked_add(string.bytes().len())
-                .ok_or(Error::AllocationTooLarge)?;
-        }
-        Ok(total)
-    }
-
-    /// The bytes of a part `concat_byte_length` has validated.
-    fn concat_part<'v>(&'v self, part: ValueRoot<'_, 'h>) -> &'v [u8] {
-        let ValueView::String(string) = self.view(part) else {
-            unreachable!("validated string part")
-        };
-        string.bytes()
-    }
-
-    fn concat_hash(&self, parts: &[ValueRoot<'_, 'h>]) -> u64 {
-        shared_bytes::hash(parts.iter().map(|&part| self.concat_part(part)))
-    }
-
-    /// An existing block that holds exactly the concatenation of the parts.
-    /// The caller must root or publish it before anything that can collect.
-    fn find_concatenated(
-        &mut self,
-        hash: u64,
-        parts: &[ValueRoot<'_, 'h>],
-    ) -> Option<RawSlice<u8>> {
-        let block = self.with_shared_bytes(|table| table.candidate(hash))?;
-        let parts = parts.iter().map(|&part| self.concat_part(part));
-        // SAFETY: nothing has collected since the table gave this block.
-        unsafe { shared_bytes::same_bytes(block, parts) }.then_some(block)
-    }
-
-    // SAFETY: pointer must have room for the validated total byte length and
-    // must not overlap any source. No collection occurs inside this helper.
-    unsafe fn fill_concat_bytes(&self, parts: &[ValueRoot<'_, 'h>], pointer: NonNull<u8>) {
-        let mut offset = 0;
-        // No allocation or callback occurs until the bytes are initialized and
-        // registered. Fresh output storage cannot overlap any source allocation.
-        for &part in parts {
-            let bytes = self.concat_part(part);
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    pointer.as_ptr().add(offset),
-                    bytes.len(),
-                );
-            }
-            offset += bytes.len();
-        }
-    }
-
-    /// Build a concatenation with one collection boundary and one result root.
-    /// All inputs remain rooted; each intermediate payload is fully initialized
-    /// before the next allocation, and raw refill never invokes collection.
-    pub fn concat_strings<'r>(
-        &mut self,
-        roots: &Roots<'r, 'h>,
-        parts: &[ValueRoot<'_, 'h>],
-        segments: &[(ValueRoot<'_, 'h>, usize)],
-    ) -> Result<ValueRoot<'r, 'h>> {
-        let total = self.concat_byte_length(parts)?;
-        let count = self.validate_context_segments(segments)?;
-        let empty = total == 0 && count == 0;
-        if empty {
-            if let Some(value) = &self.empty_string {
-                return Ok(roots.copy(value.root()));
-            }
-        }
-        let mut pending = size_of::<RawStr>();
-        if total != 0 {
-            pending = pending
-                .checked_add(self.raw.allocation_extent(BYTES, total)?)
-                .ok_or(Error::AllocationTooLarge)?;
-        }
-        if count != 0 {
-            pending = pending
-                .checked_add(
-                    self.raw
-                        .allocation_extent(CONTEXTS, array_bytes::<RawContext>(count)?)?,
-                )
-                .ok_or(Error::AllocationTooLarge)?;
-        }
-        let mut context = SmallVec::<[RawContext; 4]>::new();
-        context.try_reserve(count).map_err(|_| Error::OutOfMemory)?;
-        if self.raw.collection_due(pending) {
-            self.collect_minor()?;
-        }
-        // From here until publication, all pointer-bearing scratch is private
-        // and no call can collect. Reload source edges after the preflight GC.
-        self.fill_context_segments(segments, &mut context);
-        // A block found in the table may have no other reference left. It stays
-        // valid until a collection, so until this string is published.
-        let hash = (total >= MIN_SHARED_BYTES).then(|| self.concat_hash(parts));
-        let shared = hash.and_then(|hash| self.find_concatenated(hash, parts));
-        let bytes = if total == 0 {
-            RawSlice::empty()
-        } else if let Some(block) = shared {
-            block
-        } else {
-            #[cfg(test)]
-            concat_allocation_checkpoint()?;
-            let pointer = unsafe {
-                match self.raw.try_allocate(BYTES, total) {
-                    Some(pointer) => pointer,
-                    None => self.raw.allocate_slow(BYTES, total)?,
-                }
-            };
-            unsafe { self.fill_concat_bytes(parts, pointer) };
-            let block = RawSlice::new(pointer, total);
-            if let Some(hash) = hash {
-                // If an allocation below fails, the entry names a filled block
-                // without an owner, which the next collection removes.
-                self.with_shared_bytes(|table| table.insert(hash, block));
-            }
-            block
-        };
-        let context = unsafe { self.allocate_contexts_uncollected(&context)? };
+    pub fn store(&mut self, cell: CellRoot<'_, 'h>, value: ValueRoot<'_, 'h>) -> Result<()> {
         #[cfg(test)]
-        concat_allocation_checkpoint()?;
-        // SAFETY: STRING is a sealed fixed descriptor with exactly this extent.
-        let pointer = unsafe {
-            match self
-                .raw
-                .try_allocate_known_fixed::<{ size_of::<RawStr>() }>(STRING)
-            {
-                Some(pointer) => pointer,
-                None => self.raw.allocate_slow(STRING, size_of::<RawStr>())?,
-            }
-        }
-        .cast::<RawStr>();
-        unsafe { pointer.as_ptr().write(RawStr { bytes, context }) };
-        let value = roots.push::<ValueKind>(RawValue::String(pointer));
-        if empty {
-            self.empty_string = Some(self.persist(value));
-        }
-        Ok(value)
-    }
-
-    pub fn bytes_view<'v>(&'v self, bytes: BytesRoot<'_, 'h>) -> &'v [u8] {
-        unsafe { slice(bytes.raw.read()) }
-    }
-    /// Combine context edges without copying their byte allocations. Segments
-    /// supply the output byte offset of each rooted string; context-only inputs
-    /// (such as a separator retained for an empty list) can use offset zero.
-    /// Callers that evaluate segments incrementally must also validate offsets
-    /// before evaluating later segments, to preserve language error ordering.
-    pub fn concat_string_contexts<'r>(
-        &mut self,
-        roots: &Roots<'r, 'h>,
-        segments: &[(ValueRoot<'_, 'h>, usize)],
-    ) -> Result<ContextRoot<'r, 'h>> {
-        let count = self.validate_context_segments(segments)?;
-        if count == 0 {
-            return Ok(roots.empty_context());
-        }
-        let pending = self
-            .raw
-            .allocation_extent(CONTEXTS, array_bytes::<RawContext>(count)?)?;
-        let mut context = smallvec::SmallVec::<[RawContext; 4]>::new();
-        context.try_reserve(count).map_err(|_| Error::OutOfMemory)?;
-        if self.raw.collection_due(pending) {
-            self.collect_minor()?;
-        }
-
-        self.fill_context_segments(segments, &mut context);
-        let context = unsafe { self.allocate_contexts_uncollected(&context)? };
-        Ok(roots.push::<ContextKind>(context))
-    }
-
-    fn validate_context_segments(&self, segments: &[(ValueRoot<'_, 'h>, usize)]) -> Result<usize> {
-        let mut count = 0usize;
-        for &(value, prefix) in segments {
-            let ValueView::String(string) = self.view(value) else {
-                return Err(Error::InvalidRange);
-            };
-            let context = unsafe { slice(string.pointer.as_ref().context) };
-            count = count
-                .checked_add(context.len())
-                .ok_or(Error::AllocationTooLarge)?;
-            for entry in context {
-                if let RawContext::LazyHash { offset, .. } = entry {
-                    u32::try_from(prefix)
-                        .ok()
-                        .and_then(|prefix| offset.checked_add(prefix))
-                        .ok_or(Error::AllocationTooLarge)?;
-                }
-            }
-        }
-        Ok(count)
-    }
-
-    fn fill_context_segments(
-        &self,
-        segments: &[(ValueRoot<'_, 'h>, usize)],
-        context: &mut SmallVec<[RawContext; 4]>,
-    ) {
-        // All managed pointers are loaded after the only collection point.
-        // Scratch has enough capacity, sorting invokes only this private byte
-        // comparator, and raw allocation below cannot collect or call user code.
-        for &(value, prefix) in segments {
-            let ValueView::String(string) = self.view(value) else {
-                unreachable!("validated string segment")
-            };
-            for &entry in unsafe { slice(string.pointer.as_ref().context) } {
-                context.push(match entry {
-                    RawContext::LazyHash { offset, tree } => RawContext::LazyHash {
-                        offset: offset + prefix as u32,
-                        tree,
-                    },
-                    entry => entry,
-                });
-            }
-        }
-        // The variant and field order deliberately matches OwnedContext and
-        // ContextElem. Byte contents, not pointer identity, determine equality.
-        #[derive(PartialEq, Eq, PartialOrd, Ord)]
-        enum Key<'a> {
-            LazyHash(u32, u32),
-            LazyPath(u32),
-            Opaque(&'a [u8]),
-            DrvDeep(&'a [u8]),
-            Built(&'a [u8], &'a [u8]),
-            Path(&'a [u8]),
-        }
-        // SAFETY: only initialized contexts reloaded from rooted segments enter
-        // this helper; no collecting call occurs while their slices are used.
-        unsafe fn key(entry: &RawContext) -> Key<'_> {
-            unsafe {
-                match *entry {
-                    RawContext::LazyHash { offset, tree } => Key::LazyHash(offset, tree),
-                    RawContext::LazyPath(tree) => Key::LazyPath(tree),
-                    RawContext::Opaque(path) => Key::Opaque(slice(path)),
-                    RawContext::DrvDeep(path) => Key::DrvDeep(slice(path)),
-                    RawContext::Built { drv, output } => Key::Built(slice(drv), slice(output)),
-                    RawContext::Path(path) => Key::Path(slice(path)),
-                }
-            }
-        }
-        context.sort_unstable_by(|a, b| unsafe { key(a).cmp(&key(b)) });
-        context.dedup_by(|a, b| unsafe { key(a) == key(b) });
-    }
-
-    // SAFETY: context edges must belong to this heap and remain current; no
-    // collection may occur before the returned slice is rooted or published.
-    unsafe fn allocate_contexts_uncollected(
-        &mut self,
-        context: &[RawContext],
-    ) -> Result<RawSlice<RawContext>> {
-        if context.is_empty() {
-            return Ok(RawSlice::empty());
-        }
-        let bytes = array_bytes::<RawContext>(context.len())?;
-        #[cfg(test)]
-        concat_allocation_checkpoint()?;
-        #[cfg(test)]
-        if FAIL_SLOW_RESERVATION.get() {
+        if FAIL_STORE.replace(false) {
             return Err(Error::OutOfMemory);
         }
-        let pointer = unsafe {
-            match self.raw.try_allocate(CONTEXTS, bytes) {
-                Some(pointer) => pointer,
-                None => self.raw.allocate_slow(CONTEXTS, bytes)?,
+        let word = match Word::encode(value.raw.read()) {
+            Ok(word) => word,
+            Err(_) => self.boxed_word(value)?,
+        };
+        self.publish_cell(cell, word);
+        Ok(())
+    }
+    /// Takes the suspension out of a cell and leaves a blackhole, or returns
+    /// `None` if the cell holds none. Roots what it takes, as the cell does not
+    /// keep it alive any longer. Cannot collect.
+    #[inline]
+    #[cfg(not(brix_parallel))]
+    pub fn claim<'r>(
+        &mut self,
+        roots: &Roots<'r, 'h>,
+        cell: CellRoot<'_, 'h>,
+    ) -> Option<Suspension<'r, 'h>> {
+        // A blackhole has no edge, so this needs no write barrier.
+        let suspension = unsafe { RawCell::claim(cell.raw.read()) }?;
+        Some(Suspension::root(roots, suspension))
+    }
+    /// Gives a claimed cell its suspension back, to be evaluated another time.
+    /// Neither allocates nor collects, so that it can follow any failure.
+    #[inline]
+    pub fn restore(&mut self, cell: CellRoot<'_, 'h>, suspension: Suspension<'_, 'h>) {
+        let word = match suspension {
+            Suspension::Thunk {
+                boxed: Some(closure),
+                ..
+            } => Word::boxed_thunk(closure.raw.read()),
+            Suspension::Thunk {
+                env,
+                node,
+                boxed: None,
+            } => {
+                let env = env.raw.read();
+                Word::encode(RawValue::Thunk { env, node }).expect("it has been in a cell")
             }
-        }
-        .cast::<RawContext>();
-        // The sole managed allocation is initialized completely before root
-        // publication. On failure above, no partial payload has been allocated.
-        unsafe {
-            std::ptr::copy_nonoverlapping(context.as_ptr(), pointer.as_ptr(), context.len());
-        }
-        Ok(RawSlice::new(pointer, context.len()))
-    }
-    pub fn contexts<'r>(
-        &mut self,
-        roots: &Roots<'r, 'h>,
-        contexts: &[ContextInput<'_, 'h>],
-    ) -> Result<ContextRoot<'r, 'h>> {
-        if contexts.is_empty() {
-            return Ok(roots.empty_context());
-        }
-        let pointer = self
-            .reserve(CONTEXTS, array_bytes::<RawContext>(contexts.len())?)?
-            .cast::<RawContext>();
-        for (index, context) in contexts.iter().enumerate() {
-            // Inputs are root handles; decode only after reserve may collect.
-            unsafe { pointer.as_ptr().add(index).write(context.raw()) };
-        }
-        Ok(roots.push::<ContextKind>(RawSlice::new(pointer, contexts.len())))
-    }
-    pub fn string<'r>(&mut self, roots: &Roots<'r, 'h>, bytes: &[u8]) -> Result<ValueRoot<'r, 'h>> {
-        let bytes = self.bytes(roots, bytes)?;
-        self.string_from_bytes(roots, bytes, roots.empty_context())
-    }
-    pub fn string_with_context<'r>(
-        &mut self,
-        roots: &Roots<'r, 'h>,
-        bytes: &[u8],
-        contexts: ContextRoot<'_, 'h>,
-    ) -> Result<ValueRoot<'r, 'h>> {
-        let bytes = self.bytes(roots, bytes)?;
-        self.string_from_bytes(roots, bytes, contexts)
-    }
-    pub fn string_from_bytes<'r>(
-        &mut self,
-        roots: &Roots<'r, 'h>,
-        bytes: BytesRoot<'_, 'h>,
-        context: ContextRoot<'_, 'h>,
-    ) -> Result<ValueRoot<'r, 'h>> {
-        let empty = bytes.raw.read().len == 0 && context.raw.read().len == 0;
-        if empty {
-            if let Some(value) = &self.empty_string {
-                return Ok(roots.copy(value.root()));
+            Suspension::App { saved, .. } => {
+                let RawValue::App(app) = saved.raw.read() else {
+                    unreachable!("the application that was claimed")
+                };
+                Word::app(app)
             }
-        }
-        // SAFETY: STRING has the unpadded fixed layout of RawStr.
-        let pointer =
-            unsafe { self.reserve_fixed::<{ size_of::<RawStr>() }>(STRING)? }.cast::<RawStr>();
-        unsafe {
-            pointer.as_ptr().write(RawStr {
-                bytes: bytes.raw.read(),
-                context: context.raw.read(),
-            })
         };
-        let value = roots.push::<ValueKind>(RawValue::String(pointer));
-        if empty {
-            self.empty_string = Some(self.persist(value));
-        }
-        Ok(value)
+        self.publish_cell(cell, word);
     }
-    /// Shares the byte owner and context; no unrooted interior pointer crosses GC.
-    /// Lazy-hash offset adjustment remains the evaluator's string operation.
-    pub fn substring<'r>(
-        &mut self,
-        roots: &Roots<'r, 'h>,
-        source: ValueRoot<'_, 'h>,
-        range: Range<usize>,
-    ) -> Result<ValueRoot<'r, 'h>> {
-        let context = match self.view(source) {
-            ValueView::String(string) => string.context_root(roots),
-            _ => return Err(Error::InvalidRange),
-        };
-        self.substring_with_context(roots, source, range, context)
-    }
-    /// Creates a string header over existing bytes with a replacement context.
-    /// Source and context are exact roots and are reloaded after reserve can GC.
-    pub fn substring_with_context<'r>(
-        &mut self,
-        roots: &Roots<'r, 'h>,
-        source: ValueRoot<'_, 'h>,
-        range: Range<usize>,
-        context: ContextRoot<'_, 'h>,
-    ) -> Result<ValueRoot<'r, 'h>> {
-        let len = match self.view(source) {
-            ValueView::String(s) => s.bytes().len(),
-            _ => return Err(Error::InvalidRange),
-        };
-        if range.start > range.end || range.end > len {
-            return Err(Error::InvalidRange);
-        }
-        if range.is_empty() && context.raw.read().len == 0 {
-            return self.string(roots, b"");
-        }
-        // SAFETY: STRING has the unpadded fixed layout of RawStr.
-        let pointer =
-            unsafe { self.reserve_fixed::<{ size_of::<RawStr>() }>(STRING)? }.cast::<RawStr>();
-        unsafe {
-            let RawValue::String(source) = source.raw.read() else {
-                unreachable!()
-            };
-            let source = source.as_ref();
-            // Empty slices need no byte owner; nonempty interior slices retain
-            // the original allocation through the collector's interior roots.
-            let bytes = if range.is_empty() {
-                RawSlice::empty()
-            } else {
-                RawSlice::new(
-                    NonNull::new_unchecked(source.bytes.ptr.as_ptr().add(range.start)),
-                    range.len(),
-                )
-            };
-            pointer.as_ptr().write(RawStr {
-                bytes,
-                context: context.raw.read(),
-            });
-        }
-        Ok(roots.push::<ValueKind>(RawValue::String(pointer)))
-    }
-    pub fn path<'r>(
-        &mut self,
-        roots: &Roots<'r, 'h>,
-        accessor: AccessorId,
-        path: &[u8],
-    ) -> Result<ValueRoot<'r, 'h>> {
-        let bytes = self.bytes(roots, path)?;
-        // SAFETY: PATH has the unpadded fixed layout of RawPath.
-        let pointer =
-            unsafe { self.reserve_fixed::<{ size_of::<RawPath>() }>(PATH)? }.cast::<RawPath>();
-        unsafe {
-            pointer.as_ptr().write(RawPath {
-                accessor,
-                path: bytes.raw.read(),
-                literal: None,
-            })
-        };
-        Ok(roots.push::<ValueKind>(RawValue::Path(pointer)))
-    }
-    /// Associate a freshly imported path literal with permanent code metadata.
-    pub fn set_path_literal(&mut self, value: ValueRoot<'_, 'h>, node: GlobalNode) {
-        unsafe {
-            let RawValue::Path(pointer) = value.raw.read() else {
-                panic!("path literal required")
-            };
-            (*pointer.as_ptr()).literal = Some(node);
-        }
-    }
-    pub fn list<'r>(
-        &mut self,
-        roots: &Roots<'r, 'h>,
-        elems: &[CellRoot<'_, 'h>],
-    ) -> Result<ValueRoot<'r, 'h>> {
-        if elems.is_empty() {
-            if let Some(value) = &self.empty_list {
-                return Ok(roots.copy(value.root()));
-            }
-        }
-        // The first stage is rooted as a bytes owner; its heap descriptor still
-        // knows the payload is a cell-edge array and traces all its children.
-        let data = if elems.is_empty() {
-            RawSlice::empty()
-        } else {
-            let pointer = self
-                .reserve(CELLS, array_bytes::<CellPtr>(elems.len())?)?
-                .cast::<CellPtr>();
-            for (index, cell) in elems.iter().enumerate() {
-                unsafe { pointer.as_ptr().add(index).write(cell.raw.read()) };
-            }
-            RawSlice::new(pointer.cast::<u8>(), array_bytes::<CellPtr>(elems.len())?)
-        };
-        let data = roots.push::<BytesKind>(data);
-        // SAFETY: LIST has the unpadded fixed layout of RawList.
-        let pointer =
-            unsafe { self.reserve_fixed::<{ size_of::<RawList>() }>(LIST)? }.cast::<RawList>();
-        unsafe {
-            pointer.as_ptr().write(RawList {
-                elems: RawSlice::new(data.raw.read().ptr.cast(), elems.len()),
-            })
-        };
-        let value = roots.push::<ValueKind>(RawValue::List(pointer));
-        if elems.is_empty() {
-            self.empty_list = Some(self.persist(value));
-        }
-        Ok(value)
-    }
-    /// Concatenate rooted lists without separately rooting every element.
-    /// Both input owners remain live through reservation; their relocated edge
-    /// arrays are copied only after reservation has completed.
-    pub fn concat_lists<'r>(
-        &mut self,
-        roots: &Roots<'r, 'h>,
-        left: ValueRoot<'_, 'h>,
-        right: ValueRoot<'_, 'h>,
-    ) -> Result<ValueRoot<'r, 'h>> {
-        let (left_len, right_len) = match (self.view(left), self.view(right)) {
-            (ValueView::List(left), ValueView::List(right)) => (left.len(), right.len()),
-            _ => return Err(Error::InvalidRange),
-        };
-        if left_len == 0 {
-            return Ok(roots.copy(right));
-        }
-        if right_len == 0 {
-            return Ok(roots.copy(left));
-        }
-        let len = left_len
-            .checked_add(right_len)
-            .ok_or(Error::AllocationTooLarge)?;
-        let bytes = array_bytes::<CellPtr>(len)?;
-        let edges = self.reserve(CELLS, bytes)?.cast::<CellPtr>();
-        unsafe {
-            // Reservation may have moved both lists and their cells. Reload
-            // each input from its root; no collection occurs during either copy.
-            let (RawValue::List(left), RawValue::List(right)) = (left.raw.read(), right.raw.read())
-            else {
-                unreachable!("checked list operands")
-            };
-            std::ptr::copy_nonoverlapping(
-                left.as_ref().elems.ptr.as_ptr(),
-                edges.as_ptr(),
-                left_len,
-            );
-            std::ptr::copy_nonoverlapping(
-                right.as_ref().elems.ptr.as_ptr(),
-                edges.as_ptr().add(left_len),
-                right_len,
-            );
-        }
-        // The CELLS descriptor traces the copied children if the header's
-        // allocation collects. A single owner root protects the entire array.
-        let data = roots.push::<BytesKind>(RawSlice::new(edges.cast(), bytes));
-        // SAFETY: LIST has the unpadded fixed layout of RawList.
-        let pointer =
-            unsafe { self.reserve_fixed::<{ size_of::<RawList>() }>(LIST)? }.cast::<RawList>();
-        unsafe {
-            pointer.as_ptr().write(RawList {
-                elems: RawSlice::new(data.raw.read().ptr.cast(), len),
-            });
-        }
-        Ok(roots.push::<ValueKind>(RawValue::List(pointer)))
-    }
-
     /// A single-argument lambda frame, using a fixed-size traced allocation.
     #[inline]
     pub fn env_one<'r>(
@@ -1326,10 +909,10 @@ impl<'h> Heap<'h> {
         unsafe {
             pointer.as_ptr().write(RawEnvOne {
                 header: RawEnv {
-                    up: Some(up.raw.read()),
+                    up: Some(EnvRef::new(up.raw.read())),
                     len: 1,
                 },
-                value: value.raw.read(),
+                value: CellRef::new(value.raw.read()),
             });
         }
         Ok(roots.push::<EnvKind>(pointer.cast()))
@@ -1358,10 +941,10 @@ impl<'h> Heap<'h> {
         unsafe {
             pointer.as_ptr().write(RawEnvOne {
                 header: RawEnv {
-                    up: Some(env),
+                    up: Some(EnvRef::new(env)),
                     len: 1,
                 },
-                value: value.raw.read(),
+                value: CellRef::new(value.raw.read()),
             });
         }
         Ok(roots.push::<EnvKind>(pointer.cast()))
@@ -1378,16 +961,12 @@ impl<'h> Heap<'h> {
         let pointer = self.reserve(ENV, layout.size())?.cast::<RawEnv>();
         unsafe {
             pointer.as_ptr().write(RawEnv {
-                up: up.map(|root| root.raw.read()),
+                up: up.map(|root| EnvRef::new(root.raw.read())),
                 len,
             });
-            let slots = pointer
-                .as_ptr()
-                .cast::<u8>()
-                .add(ENV_SLOTS_OFFSET)
-                .cast::<CellPtr>();
+            let slots = RawEnv::slots(pointer);
             for (index, cell) in elems.iter().enumerate() {
-                slots.add(index).write(cell.raw.read());
+                slots.add(index).write(CellRef::new(cell.raw.read()));
             }
         }
         Ok(roots.push::<EnvKind>(pointer))
@@ -1409,16 +988,12 @@ impl<'h> Heap<'h> {
         // Read both inputs only after reserve, then initialize without another
         // collecting operation before publishing the completed environment.
         unsafe {
-            let value = value.raw.read();
+            let value = CellRef::new(value.raw.read());
             pointer.as_ptr().write(RawEnv {
-                up: up.map(|root| root.raw.read()),
+                up: up.map(|root| EnvRef::new(root.raw.read())),
                 len: header_len,
             });
-            let slots = pointer
-                .as_ptr()
-                .cast::<u8>()
-                .add(ENV_SLOTS_OFFSET)
-                .cast::<CellPtr>();
+            let slots = RawEnv::slots(pointer);
             for index in 0..len {
                 slots.add(index).write(value);
             }
@@ -1439,13 +1014,9 @@ impl<'h> Heap<'h> {
                 index < pointer.as_ref().len as usize,
                 "environment slot out of bounds"
             );
-            pointer
-                .as_ptr()
-                .cast::<u8>()
-                .add(ENV_SLOTS_OFFSET)
-                .cast::<CellPtr>()
+            RawEnv::slots(pointer)
                 .add(index)
-                .write(cell.raw.read());
+                .write(CellRef::new(cell.raw.read()));
         }
     }
     /// Set a lexical parent after registering a cyclic bootstrap graph.
@@ -1453,7 +1024,7 @@ impl<'h> Heap<'h> {
     pub fn env_set_up(&mut self, env: EnvRoot<'_, 'h>, up: Option<EnvRoot<'_, 'h>>) {
         self.raw.write_barrier(env.raw.read().cast());
         unsafe {
-            (*env.raw.read().as_ptr()).up = up.map(|root| root.raw.read());
+            (*env.raw.read().as_ptr()).up = up.map(|root| EnvRef::new(root.raw.read()));
         }
     }
     pub fn thunk<'r>(
@@ -1491,7 +1062,7 @@ impl<'h> Heap<'h> {
             unsafe { self.reserve_fixed::<{ size_of::<RawCell>() }>(CELL)? }.cast::<RawCell>();
         // Publish an initialized cell before reserving the application. That
         // reservation may collect; a blackhole contains no managed edges.
-        unsafe { pointer.as_ptr().write(RawCell::new(RawValue::Blackhole)) };
+        unsafe { RawCell::initialize(pointer, Word::BLACKHOLE) };
         let cell = roots.push::<CellKind>(pointer);
         // SAFETY: APP describes the nonzero, unpadded RawApp layout.
         let app = unsafe { self.reserve_fixed::<{ size_of::<RawApp>() }>(APP)? }.cast::<RawApp>();
@@ -1501,11 +1072,11 @@ impl<'h> Heap<'h> {
         // publish_cell therefore takes its barrier only now, on the reloaded root.
         unsafe {
             app.as_ptr().write(RawApp {
-                fun: fun.raw.read(),
-                arg: arg.raw.read(),
+                fun: CellRef::new(fun.raw.read()),
+                arg: CellRef::new(arg.raw.read()),
             });
         }
-        self.publish_cell(cell, RawValue::App(app));
+        self.publish_cell(cell, Word::app(app));
         Ok(cell)
     }
 
@@ -1521,8 +1092,8 @@ impl<'h> Heap<'h> {
             unsafe { self.reserve_fixed::<{ size_of::<RawApp>() }>(APP)? }.cast::<RawApp>();
         unsafe {
             pointer.as_ptr().write(RawApp {
-                fun: fun.raw.read(),
-                arg: arg.raw.read(),
+                fun: CellRef::new(fun.raw.read()),
+                arg: CellRef::new(arg.raw.read()),
             })
         };
         Ok(roots.push::<ValueKind>(if partial {
@@ -1560,14 +1131,66 @@ impl<'h> Heap<'h> {
                 env: EnvView::new(env),
                 node,
             },
-            RawValue::Thunk { env, node } => ValueView::Thunk {
-                env: EnvView::new(env),
-                node,
-            },
+            RawValue::Thunk { env, node } => {
+                // Evaluating it panics in every build. Tests also catch code
+                // that would pass the cell on without evaluating it.
+                debug_assert!(node != DEAD_SLOT_NODE, "{DEAD_SLOT_READ}");
+                ValueView::Thunk {
+                    env: EnvView::new(env),
+                    node,
+                }
+            }
             RawValue::App(p) => ValueView::App(AppView::new(p)),
             RawValue::PrimOpApp(p) => ValueView::PrimOpApp(AppView::new(p)),
             RawValue::PrimOp(id) => ValueView::PrimOp(id),
             RawValue::Failed(p) => ValueView::Failed(unsafe { &p.as_ref().error }),
+        }
+    }
+}
+
+/// What a claimed cell was waiting to have evaluated. The roots in it are what
+/// keeps that alive until the cell has its value.
+#[derive(Clone, Copy)]
+pub(crate) enum Suspension<'r, 'h> {
+    /// The environment and the immutable node are the whole thunk.
+    Thunk {
+        env: EnvRoot<'r, 'h>,
+        node: GlobalNode,
+        /// The object that holds both, if the node does not fit in a cell: restoring
+        /// the cell must not need memory.
+        boxed: Option<Root<'r, 'h, ClosureKind>>,
+    },
+    App {
+        /// The application object itself, which restoring the cell needs in
+        /// addition to the function and the argument.
+        saved: ValueRoot<'r, 'h>,
+        fun: CellRoot<'r, 'h>,
+        arg: CellRoot<'r, 'h>,
+    },
+}
+
+impl<'r, 'h> Suspension<'r, 'h> {
+    #[inline]
+    fn root(roots: &Roots<'r, 'h>, suspension: Word) -> Self {
+        // SAFETY: just taken from a live cell.
+        let value = unsafe { suspension.decode() };
+        match value {
+            RawValue::Thunk { env, node } => Self::Thunk {
+                env: roots.push::<EnvKind>(env),
+                node,
+                boxed: suspension
+                    .boxed_closure()
+                    .map(|closure| roots.push::<ClosureKind>(closure)),
+            },
+            RawValue::App(pointer) => {
+                let app = AppView::new(pointer);
+                Self::App {
+                    saved: roots.push::<ValueKind>(value),
+                    fun: app.fun().root(roots),
+                    arg: app.arg().root(roots),
+                }
+            }
+            _ => unreachable!("only a suspension is claimed"),
         }
     }
 }
@@ -1578,38 +1201,6 @@ fn array_bytes<T>(len: usize) -> Result<usize> {
 }
 unsafe fn slice<'v, T>(value: RawSlice<T>) -> &'v [T] {
     unsafe { std::slice::from_raw_parts(value.ptr.as_ptr(), value.len) }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ContextInput<'r, 'h> {
-    LazyHash {
-        offset: u32,
-        tree: u32,
-    },
-    LazyPath(u32),
-    Opaque(BytesRoot<'r, 'h>),
-    DrvDeep(BytesRoot<'r, 'h>),
-    Path(BytesRoot<'r, 'h>),
-    Built {
-        drv: BytesRoot<'r, 'h>,
-        output: BytesRoot<'r, 'h>,
-    },
-}
-impl ContextInput<'_, '_> {
-    /// The raw payload is only current until the next collection.
-    fn raw(self) -> RawContext {
-        match self {
-            Self::LazyHash { offset, tree } => RawContext::LazyHash { offset, tree },
-            Self::LazyPath(id) => RawContext::LazyPath(id),
-            Self::Opaque(v) => RawContext::Opaque(v.raw.read()),
-            Self::DrvDeep(v) => RawContext::DrvDeep(v.raw.read()),
-            Self::Path(v) => RawContext::Path(v.raw.read()),
-            Self::Built { drv, output } => RawContext::Built {
-                drv: drv.raw.read(),
-                output: output.raw.read(),
-            },
-        }
-    }
 }
 
 macro_rules! view {
@@ -1641,10 +1232,10 @@ view!(AppView, RawApp);
 // Match RawValue's variant order so safe decoding can retain its discriminant.
 // decode still matches variants explicitly; correctness assumes no shared layout.
 pub(crate) enum ValueView<'v, 'h> {
+    Null,
     Int(i64),
     Float(f64),
     Bool(bool),
-    Null,
     String(StringView<'v, 'h>),
     Path(PathView<'v, 'h>),
     Attrs(BindingsView<'v, 'h>),
@@ -1655,101 +1246,17 @@ pub(crate) enum ValueView<'v, 'h> {
     },
     PrimOp(usize),
     PrimOpApp(AppView<'v, 'h>),
+    Failed(&'v crate::Error),
+    Blackhole,
     Thunk {
         env: EnvView<'v, 'h>,
         node: GlobalNode,
     },
     App(AppView<'v, 'h>),
-    Blackhole,
-    Failed(&'v crate::Error),
-}
-impl<'v, 'h> StringView<'v, 'h> {
-    /// Inspect only context tags; ordinary path/derivation contexts do not
-    /// affect string comparison and need no borrowed payload decoding.
-    #[inline]
-    pub(crate) fn has_lazy_hash(self) -> bool {
-        unsafe { slice(self.pointer.as_ref().context) }
-            .iter()
-            .any(|context| matches!(context, RawContext::LazyHash { .. }))
-    }
-    pub fn bytes(self) -> &'v [u8] {
-        unsafe { slice(self.pointer.as_ref().bytes) }
-    }
-    pub fn bytes_root<'r>(self, roots: &Roots<'r, 'h>) -> BytesRoot<'r, 'h> {
-        roots.push::<BytesKind>(unsafe { self.pointer.as_ref().bytes })
-    }
-    pub fn context_root<'r>(self, roots: &Roots<'r, 'h>) -> ContextRoot<'r, 'h> {
-        roots.push::<ContextKind>(unsafe { self.pointer.as_ref().context })
-    }
-    pub fn root<'r>(self, roots: &Roots<'r, 'h>) -> ValueRoot<'r, 'h> {
-        roots.push::<ValueKind>(RawValue::String(self.pointer))
-    }
-    pub fn contexts(self) -> impl Iterator<Item = ContextView<'v>> {
-        unsafe { slice(self.pointer.as_ref().context) }
-            .iter()
-            .map(|c| unsafe { ContextView::from_raw(*c) })
-    }
-}
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ContextView<'v> {
-    LazyHash { offset: u32, tree: u32 },
-    LazyPath(u32),
-    Opaque(&'v [u8]),
-    DrvDeep(&'v [u8]),
-    Path(&'v [u8]),
-    Built { drv: &'v [u8], output: &'v [u8] },
-}
-impl<'v> ContextView<'v> {
-    unsafe fn from_raw(value: RawContext) -> Self {
-        unsafe {
-            match value {
-                RawContext::LazyHash { offset, tree } => Self::LazyHash { offset, tree },
-                RawContext::LazyPath(id) => Self::LazyPath(id),
-                RawContext::Opaque(v) => Self::Opaque(slice(v)),
-                RawContext::DrvDeep(v) => Self::DrvDeep(slice(v)),
-                RawContext::Path(v) => Self::Path(slice(v)),
-                RawContext::Built { drv, output } => Self::Built {
-                    drv: slice(drv),
-                    output: slice(output),
-                },
-            }
-        }
-    }
 }
 impl<'v, 'h> CellView<'v, 'h> {
     pub fn root<'r>(self, roots: &Roots<'r, 'h>) -> CellRoot<'r, 'h> {
         roots.push::<CellKind>(self.pointer)
-    }
-}
-impl<'v, 'h> PathView<'v, 'h> {
-    pub fn literal(self) -> Option<GlobalNode> {
-        unsafe { self.pointer.as_ref().literal }
-    }
-    pub fn accessor(self) -> AccessorId {
-        unsafe { self.pointer.as_ref().accessor }
-    }
-    pub fn bytes(self) -> &'v [u8] {
-        unsafe { slice(self.pointer.as_ref().path) }
-    }
-    pub fn root<'r>(self, roots: &Roots<'r, 'h>) -> ValueRoot<'r, 'h> {
-        roots.push::<ValueKind>(RawValue::Path(self.pointer))
-    }
-}
-impl<'v, 'h> ListView<'v, 'h> {
-    pub fn len(self) -> usize {
-        unsafe { self.pointer.as_ref().elems.len }
-    }
-    pub fn is_empty(self) -> bool {
-        self.len() == 0
-    }
-    pub fn get(self, index: usize) -> Option<CellView<'v, 'h>> {
-        unsafe { slice(self.pointer.as_ref().elems) }
-            .get(index)
-            .copied()
-            .map(CellView::new)
-    }
-    pub fn root<'r>(self, roots: &Roots<'r, 'h>) -> ValueRoot<'r, 'h> {
-        roots.push::<ValueKind>(RawValue::List(self.pointer))
     }
 }
 impl<'v, 'h> EnvView<'v, 'h> {
@@ -1760,21 +1267,14 @@ impl<'v, 'h> EnvView<'v, 'h> {
         self.len() == 0
     }
     pub fn up(self) -> Option<Self> {
-        unsafe { self.pointer.as_ref().up }.map(Self::new)
+        unsafe { self.pointer.as_ref().up }.map(|up| Self::new(up.get()))
     }
     pub fn get(self, index: usize) -> Option<CellView<'v, 'h>> {
         if index >= self.len() {
             return None;
         }
-        Some(CellView::new(unsafe {
-            self.pointer
-                .as_ptr()
-                .cast::<u8>()
-                .add(ENV_SLOTS_OFFSET)
-                .cast::<CellPtr>()
-                .add(index)
-                .read()
-        }))
+        let slot = unsafe { RawEnv::slots(self.pointer).add(index).read() };
+        Some(CellView::new(slot.get()))
     }
     pub fn root<'r>(self, roots: &Roots<'r, 'h>) -> EnvRoot<'r, 'h> {
         roots.push::<EnvKind>(self.pointer)
@@ -1782,10 +1282,10 @@ impl<'v, 'h> EnvView<'v, 'h> {
 }
 impl<'v, 'h> AppView<'v, 'h> {
     pub fn fun(self) -> CellView<'v, 'h> {
-        CellView::new(unsafe { self.pointer.as_ref().fun })
+        CellView::new(unsafe { self.pointer.as_ref().fun }.get())
     }
     pub fn arg(self) -> CellView<'v, 'h> {
-        CellView::new(unsafe { self.pointer.as_ref().arg })
+        CellView::new(unsafe { self.pointer.as_ref().arg }.get())
     }
     pub fn root<'r>(self, roots: &Roots<'r, 'h>, partial: bool) -> ValueRoot<'r, 'h> {
         roots.push::<ValueKind>(if partial {
@@ -1806,32 +1306,49 @@ pub(crate) struct RootedAttr<'r, 'h> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ThunkAttr {
     pub name: Symbol,
-    pub pos: SrcPos,
     pub node: GlobalNode,
+}
+
+/// The header and size of a flat set that one expression makes. `pos` is that
+/// expression, which is then where all of the attributes come from too.
+fn plan_block(
+    pos: SrcPos,
+    names: impl ExactSizeIterator<Item = Symbol> + Clone,
+) -> Result<(Source, usize)> {
+    let pos = pos.source();
+    let len = names.len();
+    if len == 0
+        || len > crate::bindings::FLAT_MAX
+        || pos.of_set() != pos
+        || !names.clone().zip(names.skip(1)).all(|(a, b)| a < b)
+    {
+        return Err(Error::InvalidRange);
+    }
+    Ok((pos, block_bytes(len, 0)?))
+}
+
+/// The size of the objects for those of these nodes that do not fit in a cell.
+fn boxes_bytes(nodes: impl Iterator<Item = GlobalNode>) -> usize {
+    size_of::<RawClosure>() * nodes.filter(|&node| Word::needs_closure(node)).count()
 }
 
 /// A checked, bounded plan. Its fields cannot be changed after validation.
 /// A batch constructs at most 64 cells and one flat binding allocation.
 pub(crate) struct FlatThunkPlan<'a> {
     attrs: &'a [ThunkAttr],
-    pos: SrcPos,
+    pos: Source,
     binding_bytes: usize,
+    /// How much its thunks can need in addition to their cells.
+    boxes_bytes: usize,
 }
 impl<'a> FlatThunkPlan<'a> {
     pub fn new(pos: SrcPos, attrs: &'a [ThunkAttr]) -> Result<Self> {
-        if attrs.is_empty()
-            || attrs.len() > crate::bindings::FLAT_MAX
-            || !attrs.windows(2).all(|pair| pair[0].name < pair[1].name)
-        {
-            return Err(Error::InvalidRange);
-        }
-        let binding_bytes = RawBindings::flat_layout(attrs.len())
-            .map_err(|_| Error::AllocationTooLarge)?
-            .size();
+        let (pos, binding_bytes) = plan_block(pos, attrs.iter().map(|attr| attr.name))?;
         Ok(Self {
             attrs,
             pos,
             binding_bytes,
+            boxes_bytes: boxes_bytes(attrs.iter().map(|attr| attr.node)),
         })
     }
 }
@@ -1851,28 +1368,27 @@ pub(crate) enum LazyAttrSource {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LazyAttr {
     pub name: Symbol,
-    pub pos: SrcPos,
     pub source: LazyAttrSource,
 }
 pub(crate) struct FlatLazyPlan<'a> {
     attrs: &'a [LazyAttr],
-    pos: SrcPos,
+    pos: Source,
     binding_bytes: usize,
+    /// How much its thunks can need in addition to their cells.
+    boxes_bytes: usize,
 }
 impl<'a> FlatLazyPlan<'a> {
     pub fn new(pos: SrcPos, attrs: &'a [LazyAttr]) -> Result<Self> {
-        if attrs.is_empty()
-            || attrs.len() > crate::bindings::FLAT_MAX
-            || !attrs.windows(2).all(|pair| pair[0].name < pair[1].name)
-        {
-            return Err(Error::InvalidRange);
-        }
+        let (pos, binding_bytes) = plan_block(pos, attrs.iter().map(|attr| attr.name))?;
         Ok(Self {
             attrs,
             pos,
-            binding_bytes: RawBindings::flat_layout(attrs.len())
-                .map_err(|_| Error::AllocationTooLarge)?
-                .size(),
+            binding_bytes,
+            boxes_bytes: boxes_bytes(attrs.iter().filter_map(|attr| match attr.source {
+                LazyAttrSource::Thunk(node) => Some(node),
+                LazyAttrSource::Variable { fallback, .. } => Some(fallback),
+                LazyAttrSource::Literal(_) | LazyAttrSource::EmptyList => None,
+            })),
         })
     }
 }
@@ -1927,7 +1443,7 @@ impl<'h> Heap<'h> {
                 pos: view.pos(),
             }
         } else {
-            let pointer = unsafe { set.raw.read().cast::<RawTreeBindings>().as_ref().root };
+            let pointer = unsafe { set.raw.read().cast::<RawTreeBindings>().as_ref().root }.get();
             BindingsContents::Tree {
                 root: roots.push::<NodeKind>(pointer),
                 len: view.len(),
@@ -1941,23 +1457,23 @@ impl<'h> Heap<'h> {
         node: NodeRoot<'_, 'h>,
     ) -> NodeContents<'r, 'h> {
         unsafe {
-            match *node.raw.read().as_ref() {
-                RawNode::Leaf(attrs) => NodeContents::Leaf(
-                    slice(attrs)
+            match view_node(node.raw.read()) {
+                NodeView::Leaf(Attributes { attrs, sources }) => NodeContents::Leaf(
+                    attrs
                         .iter()
                         .map(|a| RootedAttr {
-                            name: a.name,
-                            pos: a.pos,
-                            value: roots.push::<CellKind>(a.value),
+                            name: a.name(),
+                            pos: SrcPos::new(sources.of(a), a.name()),
+                            value: roots.push::<CellKind>(a.value.get()),
                         })
                         .collect(),
                 ),
-                RawNode::Inner { children, firsts } => NodeContents::Inner {
-                    children: slice(children)
+                NodeView::Inner { children, firsts } => NodeContents::Inner {
+                    children: children
                         .iter()
-                        .map(|p| roots.push::<NodeKind>(*p))
+                        .map(|p| roots.push::<NodeKind>(p.get()))
                         .collect(),
-                    firsts: slice(firsts).to_vec(),
+                    firsts: firsts.to_vec(),
                 },
             }
         }
@@ -1978,14 +1494,14 @@ impl<'h> Heap<'h> {
             .checked_mul(plan.attrs.len())
             .ok_or(Error::AllocationTooLarge)?;
         let pending = cells
+            .checked_add(plan.boxes_bytes)
+            .ok_or(Error::AllocationTooLarge)?
             .checked_add(
                 self.raw
                     .allocation_extent(FLAT_BINDINGS, plan.binding_bytes)?,
             )
             .ok_or(Error::AllocationTooLarge)?;
-        if self.raw.collection_due(pending) {
-            self.collect_minor()?;
-        }
+        self.make_room(pending)?;
         // No collecting allocations or callbacks below. Each cell is fully
         // initialized before another allocation can fail. Ordinary scratch
         // storage holds at most 64 entries and cannot spill to the allocator.
@@ -1994,8 +1510,10 @@ impl<'h> Heap<'h> {
         for attr in plan.attrs {
             #[cfg(test)]
             flat_thunk_allocation_checkpoint()?;
+            let node = attr.node;
             // SAFETY: CELL is a known fixed RawCell descriptor. Both allocation
             // paths bypass collection, keeping env and prior cells stationary.
+            let word = unsafe { word_for(&mut self.raw, RawValue::Thunk { env, node })? };
             let pointer = unsafe {
                 match self
                     .raw
@@ -2006,17 +1524,8 @@ impl<'h> Heap<'h> {
                 }
             }
             .cast::<RawCell>();
-            unsafe {
-                pointer.as_ptr().write(RawCell::new(RawValue::Thunk {
-                    env,
-                    node: attr.node,
-                }))
-            };
-            attrs.push(RawAttr {
-                name: attr.name,
-                pos: attr.pos,
-                value: pointer,
-            });
+            unsafe { RawCell::initialize(pointer, word) };
+            attrs.push(RawAttr::new(attr.name, 0, CellRef::new(pointer)));
         }
         #[cfg(test)]
         flat_thunk_allocation_checkpoint()?;
@@ -2095,11 +1604,7 @@ impl<'h> Heap<'h> {
                     }
                     LazyAttrSource::EmptyList => empty,
                 };
-                attrs.push(RawAttr {
-                    name: attr.name,
-                    pos: attr.pos,
-                    value,
-                });
+                attrs.push(RawAttr::new(attr.name, 0, CellRef::new(value)));
             }
             Ok(thunks)
         }
@@ -2115,16 +1620,17 @@ impl<'h> Heap<'h> {
         let pending = (thunks.count_ones() as usize)
             .checked_mul(size_of::<RawCell>())
             .ok_or(Error::AllocationTooLarge)?
+            .checked_add(plan.boxes_bytes)
+            .ok_or(Error::AllocationTooLarge)?
             .checked_add(
                 self.raw
                     .allocation_extent(FLAT_BINDINGS, plan.binding_bytes)?,
             )
             .ok_or(Error::AllocationTooLarge)?;
-        if self.raw.collection_due(pending) {
-            // Scratch is not a root. Discard its pointers before collection and
-            // rebuild from the rooted environment and persistent leases after.
+        if self.make_room(pending)? {
+            // Scratch is not a root, so its pointers are stale. Rebuild it from
+            // the rooted environment and persistent leases.
             attrs.clear();
-            self.collect_minor()?;
             thunks = prepare(
                 self.env_view(env),
                 plan,
@@ -2149,6 +1655,8 @@ impl<'h> Heap<'h> {
             };
             #[cfg(test)]
             flat_thunk_allocation_checkpoint()?;
+            let env = environment;
+            let word = unsafe { word_for(&mut self.raw, RawValue::Thunk { env, node })? };
             let pointer = unsafe {
                 match self
                     .raw
@@ -2159,13 +1667,8 @@ impl<'h> Heap<'h> {
                 }
             }
             .cast::<RawCell>();
-            unsafe {
-                pointer.as_ptr().write(RawCell::new(RawValue::Thunk {
-                    env: environment,
-                    node,
-                }))
-            };
-            attrs[index].value = pointer;
+            unsafe { RawCell::initialize(pointer, word) };
+            attrs[index].value = CellRef::new(pointer);
         }
         #[cfg(test)]
         flat_thunk_allocation_checkpoint()?;
@@ -2201,12 +1704,13 @@ impl<'h> Heap<'h> {
         let mut missing = Vec::new();
         while !source.leaf.is_empty() {
             for attr in source.leaf {
+                let name = attr.name();
                 if names
-                    .get(attr.name.0 as usize)
+                    .get(name.0 as usize)
                     .and_then(Option::as_ref)
                     .is_none()
                 {
-                    missing.push(attr.name);
+                    missing.push(name);
                 }
             }
             source.consume(source.leaf.len());
@@ -2224,20 +1728,13 @@ impl<'h> Heap<'h> {
         function: CellRoot<'_, 'h>,
         names: &[Option<Lease<'h, CellKind>>],
     ) -> Result<BindingsRoot<'r, 'h>> {
-        const FANOUT: usize = 64;
         let len = self.bindings_view(input).len();
         if len == 0 {
             return self.alloc_flat_bindings(roots, SrcPos::NONE, &[]);
         }
         let header_len = u32::try_from(len).map_err(|_| Error::AllocationTooLarge)?;
-        fn groups(len: usize) -> impl Iterator<Item = usize> {
-            let count = len.div_ceil(FANOUT);
-            let base = len / count;
-            let extra = len % count;
-            (0..count).map(move |index| base + usize::from(index < extra))
-        }
         let flat = len <= crate::bindings::FLAT_MAX;
-        let leaf_count = len.div_ceil(FANOUT);
+        let leaf_count = len.div_ceil(LEAF_MAX);
         let mut pending = 0usize;
         let mut account = |kind, bytes, count: usize| -> Result<()> {
             let extent = self.raw.allocation_extent(kind, bytes)?;
@@ -2250,42 +1747,31 @@ impl<'h> Heap<'h> {
         account(APP, size_of::<RawApp>(), applications)?;
         account(CELL, size_of::<RawCell>(), applications)?;
         if flat {
-            account(
-                FLAT_BINDINGS,
-                RawBindings::flat_layout(len)
-                    .map_err(|_| Error::AllocationTooLarge)?
-                    .size(),
-                1,
-            )?;
+            account(FLAT_BINDINGS, block_bytes(len, 0)?, 1)?;
         } else {
-            for count in groups(len) {
-                account(ATTRS, array_bytes::<RawAttr>(count)?, 1)?;
-                account(NODE, size_of::<RawNode>(), 1)?;
+            for range in even_chunks(len, LEAF_MAX) {
+                account(ATTRS, block_bytes(range.len(), 0)?, 1)?;
             }
             let mut count = leaf_count;
             while count > 1 {
-                for children in groups(count) {
-                    account(SYMBOLS, array_bytes::<Symbol>(children)?, 1)?;
-                    account(NODES, array_bytes::<NonNull<RawNode>>(children)?, 1)?;
-                    account(NODE, size_of::<RawNode>(), 1)?;
+                for children in even_chunks(count, INNER_MAX) {
+                    account(NODE, inner_bytes(children.len()), 1)?;
                 }
-                count = count.div_ceil(FANOUT);
+                count = count.div_ceil(INNER_MAX);
             }
             account(TREE_BINDINGS, size_of::<RawTreeBindings>(), 1)?;
         }
-        let mut nodes = Vec::<NonNull<RawNode>>::new();
-        let mut parents = Vec::<NonNull<RawNode>>::new();
+        let mut nodes = Vec::<NodeRef>::new();
+        let mut parents = Vec::<NodeRef>::new();
         if !flat {
             nodes
                 .try_reserve_exact(leaf_count)
                 .map_err(|_| Error::OutOfMemory)?;
             parents
-                .try_reserve_exact(leaf_count.div_ceil(FANOUT))
+                .try_reserve_exact(leaf_count.div_ceil(INNER_MAX))
                 .map_err(|_| Error::OutOfMemory)?;
         }
-        if self.raw.collection_due(pending) {
-            self.collect_minor()?;
-        }
+        self.make_room(pending)?;
         // No collection or arbitrary callbacks below. Every allocated payload is
         // initialized before another allocation can fail. A failed batch leaves
         // only valid, unreachable objects, safe to trace or destroy afterwards.
@@ -2302,10 +1788,13 @@ impl<'h> Heap<'h> {
         // pointers stay private to this construction, whose allocator cannot GC.
         let source: BindingsView<'_, 'h> = BindingsView::new(input.raw.read());
         let mut source = BindingsLeafCursor::new(source);
-        let function = function.raw.read();
-        let mut attrs = SmallVec::<[RawAttr; FANOUT]>::new();
-        let mut name_cells = SmallVec::<[CellPtr; FANOUT]>::new();
-        for count in groups(len) {
+        let function = CellRef::new(function.raw.read());
+        let mut attrs = SmallVec::<[RawAttr; 64]>::new();
+        let mut name_cells = SmallVec::<[CellRef; 64]>::new();
+        // A flat set can be larger than a leaf.
+        let chunk = if flat { len } else { LEAF_MAX };
+        for range in even_chunks(len, chunk) {
+            let count = range.len();
             attrs.clear();
             name_cells.clear();
             while attrs.len() < count {
@@ -2316,15 +1805,12 @@ impl<'h> Heap<'h> {
                     // reserving this leaf's managed payload. Earlier apps and
                     // leaves are fully initialized even if a name is missing.
                     let name = names
-                        .get(attr.name.0 as usize)
+                        .get(attr.name().0 as usize)
                         .and_then(Option::as_ref)
                         .ok_or(Error::InvalidRange)?;
-                    name_cells.push(unsafe { name.raw.read() });
-                    attrs.push(RawAttr {
-                        name: attr.name,
-                        pos: SrcPos::NONE,
-                        value: attr.value,
-                    });
+                    name_cells.push(CellRef::new(unsafe { name.raw.read() }));
+                    // None of them has a position, so the block needs no list.
+                    attrs.push(RawAttr::new(attr.name(), 0, attr.value));
                 }
                 source.consume(take);
             }
@@ -2359,89 +1845,46 @@ impl<'h> Heap<'h> {
                         arg: *name,
                     });
                     second_app.as_ptr().write(RawApp {
-                        fun: first_cell,
+                        fun: CellRef::new(first_cell),
                         arg: attr.value,
                     });
-                    first_cell
-                        .as_ptr()
-                        .write(RawCell::new(RawValue::App(first_app)));
-                    second_cell
-                        .as_ptr()
-                        .write(RawCell::new(RawValue::App(second_app)));
-                    attr.value = second_cell;
+                    RawCell::initialize(first_cell, Word::app(first_app));
+                    RawCell::initialize(second_cell, Word::app(second_app));
+                    attr.value = CellRef::new(second_cell);
                 }
+            }
+            let kind = if flat { FLAT_BINDINGS } else { ATTRS };
+            let block = unsafe { allocate(&mut self.raw, kind, block_bytes(count, 0)?)? }
+                .cast::<RawBindings>();
+            unsafe {
+                block.write(RawBindings {
+                    pos: Source::NONE,
+                    len: count as u32,
+                });
+                attrs_start(block)
+                    .copy_from_nonoverlapping(NonNull::from(attrs.as_slice()).cast(), count);
             }
             if flat {
-                let layout = RawBindings::flat_layout(len).expect("validated flat layout");
-                let header = unsafe { allocate(&mut self.raw, FLAT_BINDINGS, layout.size())? };
-                unsafe {
-                    header.cast::<RawBindings>().as_ptr().write(RawBindings {
-                        pos: SrcPos::NONE,
-                        len: header_len,
-                    });
-                    std::ptr::copy_nonoverlapping(
-                        attrs.as_ptr(),
-                        header.as_ptr().add(FLAT_ATTRS_OFFSET).cast(),
-                        len,
-                    );
-                }
-                return Ok(roots.push::<BindingsKind>(header.cast()));
+                return Ok(roots.push::<BindingsKind>(block));
             }
-            let payload =
-                unsafe { allocate(&mut self.raw, ATTRS, array_bytes::<RawAttr>(count)?)? }
-                    .cast::<RawAttr>();
-            unsafe { std::ptr::copy_nonoverlapping(attrs.as_ptr(), payload.as_ptr(), count) };
-            let node =
-                unsafe { allocate(&mut self.raw, NODE, size_of::<RawNode>())? }.cast::<RawNode>();
-            unsafe {
-                node.as_ptr()
-                    .write(RawNode::Leaf(RawSlice::new(payload, count)))
-            };
-            nodes.push(node);
+            nodes.push(NodeRef::new(block.cast()));
         }
-        while nodes.len() > 1 {
-            parents.clear();
-            let mut offset = 0;
-            for count in groups(nodes.len()) {
-                let children = &nodes[offset..offset + count];
-                offset += count;
-                let firsts =
-                    unsafe { allocate(&mut self.raw, SYMBOLS, array_bytes::<Symbol>(count)?)? }
-                        .cast::<Symbol>();
-                for (index, child) in children.iter().enumerate() {
-                    unsafe { firsts.as_ptr().add(index).write(first_symbol(*child)) };
-                }
-                let edges = unsafe {
-                    allocate(
-                        &mut self.raw,
-                        NODES,
-                        array_bytes::<NonNull<RawNode>>(count)?,
-                    )?
-                }
-                .cast::<NonNull<RawNode>>();
-                unsafe { std::ptr::copy_nonoverlapping(children.as_ptr(), edges.as_ptr(), count) };
-                let node = unsafe { allocate(&mut self.raw, NODE, size_of::<RawNode>())? }
-                    .cast::<RawNode>();
-                unsafe {
-                    node.as_ptr().write(RawNode::Inner {
-                        children: RawSlice::new(edges, count),
-                        firsts: RawSlice::new(firsts, count),
-                    })
-                };
-                parents.push(node);
-            }
-            std::mem::swap(&mut nodes, &mut parents);
-        }
+        // SAFETY: the nodes are initialized, and the allocator gives the room.
+        let root = unsafe {
+            link_levels(&mut nodes, &mut parents, |bytes| {
+                allocate(&mut self.raw, NODE, bytes)
+            })?
+        };
         let header =
             unsafe { allocate(&mut self.raw, TREE_BINDINGS, size_of::<RawTreeBindings>())? }
                 .cast::<RawTreeBindings>();
         unsafe {
             header.as_ptr().write(RawTreeBindings {
                 header: RawBindings {
-                    pos: SrcPos::NONE,
+                    pos: Source::NONE,
                     len: header_len,
                 },
-                root: nodes[0],
+                root,
             })
         };
         Ok(roots.push::<BindingsKind>(header.cast()))
@@ -2457,7 +1900,6 @@ impl<'h> Heap<'h> {
         left: BindingsRoot<'_, 'h>,
         right: BindingsRoot<'_, 'h>,
     ) -> Result<BindingsRoot<'r, 'h>> {
-        const FANOUT: usize = 64;
         // The sum bounds the union and all output allocations. Counting exact
         // duplicate names first would traverse overlapping leaves twice. This
         // bounded batch may collect conservatively when that upper bound reaches
@@ -2470,23 +1912,11 @@ impl<'h> Heap<'h> {
         if len <= crate::bindings::FLAT_MAX {
             return Err(Error::InvalidRange);
         }
-        // Identical balanced partitions to managed_bindings::even_chunks.
-        fn groups(len: usize) -> impl Iterator<Item = Range<usize>> {
-            let count = len.div_ceil(FANOUT);
-            let base = len / count;
-            let extra = len % count;
-            let mut start = 0;
-            (0..count).map(move |index| {
-                let size = base + usize::from(index < extra);
-                let range = start..start + size;
-                start += size;
-                range
-            })
-        }
         // Count leaf boundaries only, without scanning their attributes. Every
         // reused leaf can cause at most one extra partial copied leaf. With B
-        // input leaves and T input attrs, copied leaves <= ceil(T/64)+B, and
-        // total output leaves <= ceil(T/64)+2B (also at most T nonempty leaves).
+        // input leaves and T input attrs, and at least M attrs in a full leaf,
+        // copied leaves <= ceil(T/M)+B, and total output leaves <= ceil(T/M)+2B
+        // (also at most T nonempty leaves).
         let leafs_in = |view| {
             let mut cursor = BindingsLeafCursor::new(view);
             let mut count = 0usize;
@@ -2500,7 +1930,7 @@ impl<'h> Heap<'h> {
             .checked_add(leafs_in(self.bindings_view(right)))
             .ok_or(Error::AllocationTooLarge)?;
         let copied_leaves = len
-            .div_ceil(FANOUT)
+            .div_ceil(FULL_LEAF_MIN)
             .checked_add(input_leaves)
             .ok_or(Error::AllocationTooLarge)?
             .min(len);
@@ -2508,52 +1938,43 @@ impl<'h> Heap<'h> {
             .checked_add(input_leaves)
             .ok_or(Error::AllocationTooLarge)?
             .min(len);
-        // RawAttr's size is a multiple of its descriptor alignment, so each
-        // nonempty copied array adds the same prefix/padding to its payload.
-        let leaf_overhead =
-            self.raw.allocation_extent(ATTRS, size_of::<RawAttr>())? - size_of::<RawAttr>();
-        let mut pending = array_bytes::<RawAttr>(len)?
-            .checked_add(
-                copied_leaves
-                    .checked_mul(leaf_overhead)
-                    .ok_or(Error::AllocationTooLarge)?,
-            )
+        // No leaf is larger than this, and its attributes are not if each has a
+        // source of its own.
+        let mut pending = len
+            .checked_mul(size_of::<RawAttr>() + size_of::<Source>())
             .and_then(|bytes| {
-                leaf_count
-                    .checked_mul(size_of::<RawNode>())
-                    .and_then(|nodes| bytes.checked_add(nodes))
+                let empty = self.raw.allocation_extent(ATTRS, block_bytes(0, 1).ok()?);
+                bytes.checked_add(copied_leaves.checked_mul(empty.ok()?)?)
             })
             .ok_or(Error::AllocationTooLarge)?;
-        let mut account = |kind, bytes| -> Result<()> {
-            pending = pending
-                .checked_add(self.raw.allocation_extent(kind, bytes)?)
-                .ok_or(Error::AllocationTooLarge)?;
-            Ok(())
-        };
         let mut count = leaf_count;
         while count > 1 {
-            for range in groups(count) {
-                account(SYMBOLS, array_bytes::<Symbol>(range.len())?)?;
-                account(NODES, array_bytes::<NonNull<RawNode>>(range.len())?)?;
-                account(NODE, size_of::<RawNode>())?;
+            for range in even_chunks(count, INNER_MAX) {
+                let extent = self.raw.allocation_extent(NODE, inner_bytes(range.len()))?;
+                pending = pending
+                    .checked_add(extent)
+                    .ok_or(Error::AllocationTooLarge)?;
             }
-            count = count.div_ceil(FANOUT);
+            count = count.div_ceil(INNER_MAX);
         }
-        account(TREE_BINDINGS, size_of::<RawTreeBindings>())?;
+        pending = pending
+            .checked_add(
+                self.raw
+                    .allocation_extent(TREE_BINDINGS, size_of::<RawTreeBindings>())?,
+            )
+            .ok_or(Error::AllocationTooLarge)?;
         // Reserve both work vectors before entering the batch. Their capacities
         // suffice for all levels, so construction never grows a Vec or calls
         // arbitrary code. They contain only private unrooted node pointers.
-        let mut nodes = Vec::<NonNull<RawNode>>::new();
+        let mut nodes = Vec::<NodeRef>::new();
         nodes
             .try_reserve_exact(leaf_count)
             .map_err(|_| Error::OutOfMemory)?;
-        let mut parents = Vec::<NonNull<RawNode>>::new();
+        let mut parents = Vec::<NodeRef>::new();
         parents
-            .try_reserve_exact(leaf_count.div_ceil(FANOUT))
+            .try_reserve_exact(leaf_count.div_ceil(INNER_MAX))
             .map_err(|_| Error::OutOfMemory)?;
-        if self.raw.collection_due(pending) {
-            self.collect_minor()?;
-        }
+        self.make_room(pending)?;
 
         // No collecting operation is allowed below this point until the final
         // root is published. Raw allocation preserves existing object addresses;
@@ -2577,7 +1998,7 @@ impl<'h> Heap<'h> {
         let mut left = MergeLeafCursor::new(left);
         let mut right = MergeLeafCursor::new(right);
         struct MergeDecision {
-            shared: Option<(NonNull<RawNode>, usize, usize, usize)>,
+            shared: Option<(NodeRef, usize, usize, usize)>,
             left_disjoint: bool,
             right_disjoint: bool,
         }
@@ -2596,8 +2017,10 @@ impl<'h> Heap<'h> {
                     };
                 }
             }
-            let left_disjoint = !a.is_empty() && (b.is_empty() || a[a.len() - 1].name < b[0].name);
-            let right_disjoint = !b.is_empty() && (a.is_empty() || b[b.len() - 1].name < a[0].name);
+            let left_disjoint =
+                !a.is_empty() && (b.is_empty() || a[a.len() - 1].name() < b[0].name());
+            let right_disjoint =
+                !b.is_empty() && (a.is_empty() || b[b.len() - 1].name() < a[0].name());
             let shared = if left_disjoint {
                 left_node.map(|node| (node, a.len(), 0, a.len()))
             } else if right_disjoint {
@@ -2631,54 +2054,34 @@ impl<'h> Heap<'h> {
             // Cancellation exposes no object; RawAttr owns no drop resources.
             #[cfg(test)]
             tree_merge_allocation_checkpoint()?;
-            let reservation = self
-                .raw
-                .reserve_variable(ATTRS, array_bytes::<RawAttr>(FANOUT)?)?;
-            let destination = reservation.payload().cast::<RawAttr>().as_ptr();
-            let mut written = 0usize;
+            let reservation = self.raw.reserve_variable(ATTRS, LEAF_BYTES)?;
+            // SAFETY: the room just reserved, which nobody else has seen.
+            let mut leaf = unsafe { BlockWriter::new(reservation.payload(), LEAF_BYTES) };
+            left.numbers.reset();
+            right.numbers.reset();
             loop {
                 let a = left.inner.leaf;
                 let b = right.inner.leaf;
                 if decision.left_disjoint {
-                    let take = a.len().min(FANOUT - written);
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(a.as_ptr(), destination.add(written), take);
-                    }
-                    left.consume(take);
-                    written += take;
-                    output_len += take;
+                    left.copy(a.len(), &mut leaf);
                 } else if decision.right_disjoint {
-                    let take = b.len().min(FANOUT - written);
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(b.as_ptr(), destination.add(written), take);
-                    }
-                    right.consume(take);
-                    written += take;
-                    output_len += take;
+                    right.copy(b.len(), &mut leaf);
                 } else {
                     let (mut i, mut j) = (0, 0);
-                    while i < a.len() && j < b.len() && written < FANOUT {
-                        let attr = if b[j].name <= a[i].name {
-                            i += usize::from(a[i].name == b[j].name);
-                            let attr = b[j];
+                    while i < a.len() && j < b.len() && !leaf.is_full() {
+                        if b[j].name() <= a[i].name() {
+                            i += usize::from(a[i].name() == b[j].name());
+                            leaf.push(&b[j], right.inner.sources, &mut right.numbers);
                             j += 1;
-                            attr
                         } else {
-                            let attr = a[i];
+                            leaf.push(&a[i], left.inner.sources, &mut left.numbers);
                             i += 1;
-                            attr
-                        };
-                        unsafe {
-                            destination.add(written).write(attr);
                         }
-                        written += 1;
-                        output_len += 1;
                     }
                     left.consume(i);
                     right.consume(j);
                 }
-                if written == FANOUT || (left.inner.leaf.is_empty() && right.inner.leaf.is_empty())
-                {
+                if leaf.is_full() || (left.inner.leaf.is_empty() && right.inner.leaf.is_empty()) {
                     break;
                 }
                 decision = next_run(&left, &right);
@@ -2686,77 +2089,34 @@ impl<'h> Heap<'h> {
                     break;
                 }
             }
-            // Publish only the initialized prefix, with its exact trace length,
-            // before the next fallible node allocation. The unfilled tail stays
-            // available to subsequent payloads and retains no pointer edges.
-            let payload =
-                unsafe { reservation.commit(array_bytes::<RawAttr>(written)?)? }.cast::<RawAttr>();
-            let node =
-                unsafe { allocate(&mut self.raw, NODE, size_of::<RawNode>())? }.cast::<RawNode>();
-            unsafe {
-                node.as_ptr()
-                    .write(RawNode::Leaf(RawSlice::new(payload, written)));
-            }
-            nodes.push(node);
+            // Publish only the initialized prefix, with its exact length, before
+            // the next fallible allocation. The unfilled tail stays available to
+            // subsequent payloads and retains no pointer edges.
+            output_len += leaf.len();
+            let bytes = leaf.finish()?;
+            let leaf = unsafe { reservation.commit(bytes)? };
+            nodes.push(NodeRef::new(leaf.cast()));
         }
         let header_len = u32::try_from(output_len).map_err(|_| Error::AllocationTooLarge)?;
         if output_len <= crate::bindings::FLAT_MAX {
             return Err(Error::InvalidRange);
         }
-        while nodes.len() > 1 {
-            parents.clear();
-            for range in groups(nodes.len()) {
-                let children = &nodes[range];
-                let firsts = unsafe {
-                    allocate(
-                        &mut self.raw,
-                        SYMBOLS,
-                        array_bytes::<Symbol>(children.len())?,
-                    )?
-                }
-                .cast::<Symbol>();
-                for (index, child) in children.iter().enumerate() {
-                    unsafe {
-                        firsts.as_ptr().add(index).write(first_symbol(*child));
-                    }
-                }
-                let edges = unsafe {
-                    allocate(
-                        &mut self.raw,
-                        NODES,
-                        array_bytes::<NonNull<RawNode>>(children.len())?,
-                    )?
-                }
-                .cast::<NonNull<RawNode>>();
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        children.as_ptr(),
-                        edges.as_ptr(),
-                        children.len(),
-                    );
-                }
-                let node = unsafe { allocate(&mut self.raw, NODE, size_of::<RawNode>())? }
-                    .cast::<RawNode>();
-                unsafe {
-                    node.as_ptr().write(RawNode::Inner {
-                        children: RawSlice::new(edges, children.len()),
-                        firsts: RawSlice::new(firsts, children.len()),
-                    });
-                }
-                parents.push(node);
-            }
-            std::mem::swap(&mut nodes, &mut parents);
-        }
+        // SAFETY: the nodes are initialized, and the allocator gives the room.
+        let root = unsafe {
+            link_levels(&mut nodes, &mut parents, |bytes| {
+                allocate(&mut self.raw, NODE, bytes)
+            })?
+        };
         let header =
             unsafe { allocate(&mut self.raw, TREE_BINDINGS, size_of::<RawTreeBindings>())? }
                 .cast::<RawTreeBindings>();
         unsafe {
             header.as_ptr().write(RawTreeBindings {
                 header: RawBindings {
-                    pos: SrcPos::NONE,
+                    pos: Source::NONE,
                     len: header_len,
                 },
-                root: nodes[0],
+                root,
             });
         }
         Ok(roots.push::<BindingsKind>(header.cast()))
@@ -2776,80 +2136,58 @@ impl<'h> Heap<'h> {
         if left_len > crate::bindings::FLAT_MAX || right_len > crate::bindings::FLAT_MAX {
             return Ok(None);
         }
-        // This helper is local to this operation: every call follows the flat
-        // representation check above. Its slice lifetime forbids collection.
-        fn attrs<'v, 'h>(heap: &'v Heap<'h>, set: BindingsRoot<'_, 'h>) -> &'v [RawAttr] {
-            let view = heap.bindings_view(set);
-            debug_assert!(view.len() <= crate::bindings::FLAT_MAX);
-            // SAFETY: flat constructors initialize exactly header.len attrs at
-            // this aligned offset, and the heap borrow keeps them stationary.
-            unsafe {
-                std::slice::from_raw_parts(
-                    view.pointer
-                        .as_ptr()
-                        .cast::<u8>()
-                        .add(FLAT_ATTRS_OFFSET)
-                        .cast::<RawAttr>(),
-                    view.len(),
-                )
-            }
-        }
-        let len = {
-            let left = attrs(self, left);
-            let right = attrs(self, right);
+        // Most unions fit whatever they have in common. Count the others first.
+        if left_len + right_len > crate::bindings::FLAT_MAX {
+            let left = self.bindings_view(left).block().attrs;
+            let right = self.bindings_view(right).block().attrs;
             let (mut i, mut j, mut shared) = (0, 0, 0);
             while i < left.len() && j < right.len() {
-                let (a, b) = (left[i].name, right[j].name);
+                let (a, b) = (left[i].name(), right[j].name());
                 i += usize::from(a <= b);
                 j += usize::from(b <= a);
                 shared += usize::from(a == b);
             }
-            left_len + right_len - shared
-        };
-        if len > crate::bindings::FLAT_MAX {
-            return Ok(None);
-        }
-        let layout = RawBindings::flat_layout(len).map_err(|_| Error::AllocationTooLarge)?;
-        let pointer = self
-            .reserve(FLAT_BINDINGS, layout.size())?
-            .cast::<RawBindings>();
-        // Reserve may move both operands. Reload their rooted owners here;
-        // neither these borrows nor unrooted cell pointers cross another GC.
-        let left = attrs(self, left);
-        let right = attrs(self, right);
-        let (mut i, mut j) = (0, 0);
-        // SAFETY: pointer is a fresh disjoint allocation sized for len attrs.
-        // The two sorted, unique inputs produce exactly len unique winners.
-        // Every field is initialized before the result is rooted, and no
-        // managed allocation occurs while writing the borrowed cell pointers.
-        unsafe {
-            let out = pointer
-                .as_ptr()
-                .cast::<u8>()
-                .add(FLAT_ATTRS_OFFSET)
-                .cast::<RawAttr>();
-            for index in 0..len {
-                let attr = if j < right.len() && (i == left.len() || right[j].name <= left[i].name)
-                {
-                    if i < left.len() && left[i].name == right[j].name {
-                        i += 1;
-                    }
-                    let attr = right[j];
-                    j += 1;
-                    attr
-                } else {
-                    let attr = left[i];
-                    i += 1;
-                    attr
-                };
-                out.add(index).write(attr);
+            if left_len + right_len - shared > crate::bindings::FLAT_MAX {
+                return Ok(None);
             }
-            pointer.as_ptr().write(RawBindings {
-                pos: SrcPos::NONE,
-                len: len as u32,
-            });
         }
-        Ok(Some(roots.push::<BindingsKind>(pointer)))
+        let most = (left_len + right_len).min(crate::bindings::FLAT_MAX);
+        let sources = self.bindings_view(left).block().sources.len()
+            + self.bindings_view(right).block().sources.len();
+        // The writer wants room for one source more.
+        let most_bytes = block_bytes(most, sources.min(most) + 1)?;
+        let reservation = self.reserve_up_to(FLAT_BINDINGS, most_bytes)?;
+        // That may have moved both operands. Reload their rooted owners here;
+        // neither these borrows nor unrooted cell pointers cross another GC.
+        let left: BindingsView<'_, 'h> = BindingsView::new(left.raw.read());
+        let right: BindingsView<'_, 'h> = BindingsView::new(right.raw.read());
+        let (left, right) = (left.block(), right.block());
+        let (a, b) = (left.attrs, right.attrs);
+        let (mut a_numbers, mut b_numbers) = (Renumbering::new(), Renumbering::new());
+        // SAFETY: the room just reserved, which nobody else has seen.
+        let mut block = unsafe { BlockWriter::new(reservation.payload(), most_bytes) };
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            if b[j].name() <= a[i].name() {
+                i += usize::from(a[i].name() == b[j].name());
+                block.push(&b[j], right.sources, &mut b_numbers);
+                j += 1;
+            } else {
+                block.push(&a[i], left.sources, &mut a_numbers);
+                i += 1;
+            }
+        }
+        for attr in &a[i..] {
+            block.push(attr, left.sources, &mut a_numbers);
+        }
+        for attr in &b[j..] {
+            block.push(attr, right.sources, &mut b_numbers);
+        }
+        let bytes = block.finish()?;
+        // SAFETY: the writer initialized a block of this size. No managed allocation
+        // occurred since its values were read.
+        let pointer = unsafe { reservation.commit(bytes)? };
+        Ok(Some(roots.push::<BindingsKind>(pointer.cast())))
     }
 
     pub fn alloc_flat_bindings<'r>(
@@ -2866,30 +2204,7 @@ impl<'h> Heap<'h> {
                 return Ok(roots.copy(set.root()));
             }
         }
-        validate_attrs(attrs)?;
-        let layout =
-            RawBindings::flat_layout(attrs.len()).map_err(|_| Error::AllocationTooLarge)?;
-        let pointer = self
-            .reserve(FLAT_BINDINGS, layout.size())?
-            .cast::<RawBindings>();
-        unsafe {
-            pointer.as_ptr().write(RawBindings {
-                pos,
-                len: attrs.len() as u32,
-            });
-            let out = pointer
-                .as_ptr()
-                .cast::<u8>()
-                .add(FLAT_ATTRS_OFFSET)
-                .cast::<RawAttr>();
-            for (index, attr) in attrs.iter().enumerate() {
-                out.add(index).write(RawAttr {
-                    name: attr.name,
-                    pos: attr.pos,
-                    value: attr.value.raw.read(),
-                });
-            }
-        }
+        let pointer = self.alloc_block(FLAT_BINDINGS, pos.source(), attrs)?;
         let set = roots.push::<BindingsKind>(pointer);
         if attrs.is_empty() && pos == SrcPos::NONE {
             *self.empty_attrs.borrow_mut() = Some(self.persist(set));
@@ -2901,69 +2216,66 @@ impl<'h> Heap<'h> {
         roots: &Roots<'r, 'h>,
         attrs: &[RootedAttr<'_, 'h>],
     ) -> Result<NodeRoot<'r, 'h>> {
-        if attrs.is_empty() || attrs.len() > 64 {
+        if attrs.is_empty() || attrs.len() > LEAF_MAX {
             return Err(Error::InvalidRange);
         }
+        let leaf = self.alloc_block(ATTRS, Source::NONE, attrs)?;
+        Ok(roots.push::<NodeKind>(leaf.cast()))
+    }
+
+    /// A flat set or leaf. It has to be rooted before the next collection.
+    fn alloc_block(
+        &mut self,
+        kind: usize,
+        own: Source,
+        attrs: &[RootedAttr<'_, 'h>],
+    ) -> Result<NonNull<RawBindings>> {
         validate_attrs(attrs)?;
-        let pointer = self
-            .reserve(ATTRS, array_bytes::<RawAttr>(attrs.len())?)?
-            .cast::<RawAttr>();
-        for (index, attr) in attrs.iter().enumerate() {
-            unsafe {
-                pointer.as_ptr().add(index).write(RawAttr {
-                    name: attr.name,
-                    pos: attr.pos,
-                    value: attr.value.raw.read(),
-                });
+        let mut sources = SourceList::default();
+        let numbers: SmallVec<[u8; crate::bindings::FLAT_MAX]> = attrs
+            .iter()
+            .map(|attr| sources.number(attr.pos.source_of(attr.name)))
+            .collect();
+        let bytes = block_bytes(attrs.len(), sources.header(own).entries_after())?;
+        let block = self.reserve(kind, bytes)?.cast::<RawBindings>();
+        // SAFETY: a fresh allocation of the size that these attributes need. The
+        // values are read after the collection that making it may have caused.
+        unsafe {
+            let out = attrs_start(block);
+            for (index, (attr, &number)) in attrs.iter().zip(&numbers).enumerate() {
+                let value = CellRef::new(attr.value.raw.read());
+                out.add(index).write(RawAttr::new(attr.name, number, value));
             }
+            sources.finish(block, attrs.len(), own);
         }
-        let attrs = roots.push::<AttrsKind>(RawSlice::new(pointer, attrs.len()));
-        // SAFETY: NODE has the unpadded fixed layout of RawNode.
-        let node =
-            unsafe { self.reserve_fixed::<{ size_of::<RawNode>() }>(NODE)? }.cast::<RawNode>();
-        unsafe { node.as_ptr().write(RawNode::Leaf(attrs.raw.read())) };
-        Ok(roots.push::<NodeKind>(node))
+        Ok(block)
     }
     pub fn alloc_inner<'r>(
         &mut self,
         roots: &Roots<'r, 'h>,
         children: &[NodeRoot<'_, 'h>],
     ) -> Result<NodeRoot<'r, 'h>> {
-        if children.is_empty() || children.len() > 64 {
+        if children.is_empty() || children.len() > INNER_MAX {
             return Err(Error::InvalidRange);
         }
-        let firsts: Vec<Symbol> = children
+        let firsts = |child: &NodeRoot<'_, 'h>| unsafe { first_name(child.raw.read()) };
+        if children
+            .windows(2)
+            .any(|pair| firsts(&pair[0]) >= firsts(&pair[1]))
+        {
+            return Err(Error::InvalidRange);
+        }
+        let node = self
+            .reserve(NODE, inner_bytes(children.len()))?
+            .cast::<RawNode>();
+        // Making room may have moved the children.
+        let children: SmallVec<[NodeRef; INNER_MAX]> = children
             .iter()
-            .map(|child| unsafe { first_symbol(child.raw.read()) })
+            .map(|child| NodeRef::new(child.raw.read()))
             .collect();
-        if firsts.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return Err(Error::InvalidRange);
-        }
-        let pointer = self
-            .reserve(SYMBOLS, array_bytes::<Symbol>(firsts.len())?)?
-            .cast::<Symbol>();
-        unsafe { std::ptr::copy_nonoverlapping(firsts.as_ptr(), pointer.as_ptr(), firsts.len()) };
-        let firsts_root = roots.push::<BytesKind>(RawSlice::new(
-            pointer.cast(),
-            array_bytes::<Symbol>(firsts.len())?,
-        ));
-        let pointer = self
-            .reserve(NODES, array_bytes::<NonNull<RawNode>>(children.len())?)?
-            .cast::<NonNull<RawNode>>();
-        for (index, child) in children.iter().enumerate() {
-            unsafe { pointer.as_ptr().add(index).write(child.raw.read()) };
-        }
-        let children_root = roots.push::<NodesKind>(RawSlice::new(pointer, children.len()));
-        // SAFETY: NODE has the unpadded fixed layout of RawNode.
-        let pointer =
-            unsafe { self.reserve_fixed::<{ size_of::<RawNode>() }>(NODE)? }.cast::<RawNode>();
-        unsafe {
-            pointer.as_ptr().write(RawNode::Inner {
-                children: children_root.raw.read(),
-                firsts: RawSlice::new(firsts_root.raw.read().ptr.cast(), firsts.len()),
-            })
-        };
-        Ok(roots.push::<NodeKind>(pointer))
+        // SAFETY: a fresh allocation of this size, and rooted children.
+        unsafe { write_inner(node, &children) };
+        Ok(roots.push::<NodeKind>(node))
     }
     pub fn alloc_tree_bindings<'r>(
         &mut self,
@@ -2982,8 +2294,11 @@ impl<'h> Heap<'h> {
                 .cast::<RawTreeBindings>();
         unsafe {
             pointer.as_ptr().write(RawTreeBindings {
-                header: RawBindings { pos, len },
-                root: node.raw.read(),
+                header: RawBindings {
+                    pos: pos.source(),
+                    len,
+                },
+                root: NodeRef::new(node.raw.read()),
             })
         };
         Ok(roots.push::<BindingsKind>(pointer.cast()))
@@ -2992,6 +2307,8 @@ impl<'h> Heap<'h> {
 #[cfg(test)]
 std::thread_local! {
     static FAIL_SLOW_RESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The next `store` runs out of memory.
+    pub(crate) static FAIL_STORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Fail a slow reservation after its collecting boundary, before allocating.
@@ -3130,14 +2447,47 @@ fn validate_attrs(attrs: &[RootedAttr<'_, '_>]) -> Result<()> {
         Ok(())
     }
 }
-unsafe fn first_symbol(node: NonNull<RawNode>) -> Symbol {
-    unsafe {
-        match *node.as_ref() {
-            RawNode::Leaf(attrs) => slice(attrs)[0].name,
-            RawNode::Inner { firsts, .. } => slice(firsts)[0],
-        }
-    }
+
+/// `len` things in as few groups of at most `most` as possible, of almost the same
+/// size. A set's tree has the same shape however it was made.
+pub(crate) fn even_chunks(len: usize, most: usize) -> impl Iterator<Item = Range<usize>> {
+    let chunks = len.div_ceil(most).max(1);
+    let base = len / chunks;
+    let extra = len % chunks;
+    let mut start = 0;
+    (0..chunks).map(move |index| {
+        let size = base + usize::from(index < extra);
+        let range = start..start + size;
+        start += size;
+        range
+    })
 }
+
+/// Builds the inner nodes above `nodes`, which are in order, and returns the root.
+/// `parents` is scratch space.
+///
+/// # Safety
+/// The nodes are initialized. `allocate` returns room for an inner node of the
+/// given size and does not collect.
+unsafe fn link_levels(
+    nodes: &mut Vec<NodeRef>,
+    parents: &mut Vec<NodeRef>,
+    mut allocate: impl FnMut(usize) -> Result<NonNull<u8>>,
+) -> Result<NodeRef> {
+    while nodes.len() > 1 {
+        parents.clear();
+        for range in even_chunks(nodes.len(), INNER_MAX) {
+            let children = &nodes[range];
+            let node = allocate(inner_bytes(children.len()))?.cast::<RawNode>();
+            // SAFETY: room for these children, as the caller promises.
+            unsafe { write_inner(node, children) };
+            parents.push(NodeRef::new(node));
+        }
+        std::mem::swap(nodes, parents);
+    }
+    Ok(nodes[0])
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct AttrView<'v, 'h> {
     pub name: Symbol,
@@ -3145,6 +2495,18 @@ pub(crate) struct AttrView<'v, 'h> {
     pub value: CellView<'v, 'h>,
 }
 impl<'h> AttrView<'_, 'h> {
+    /// Callers that leave the position alone do not pay for it: the optimizer drops
+    /// the reads for it.
+    #[inline(always)]
+    fn new(attr: &RawAttr, sources: Sources<'_>) -> Self {
+        let name = attr.name();
+        Self {
+            name,
+            pos: SrcPos::new(sources.of(attr), name),
+            value: CellView::new(attr.value.get()),
+        }
+    }
+
     pub fn root<'r>(self, roots: &Roots<'r, 'h>) -> RootedAttr<'r, 'h> {
         RootedAttr {
             name: self.name,
@@ -3157,7 +2519,9 @@ impl<'h> AttrView<'_, 'h> {
 /// the smaller cursor, and no cached pointer survives the input view's borrow.
 struct MergeLeafCursor<'v> {
     inner: BindingsLeafCursor<'v>,
-    current_whole: Option<NonNull<RawNode>>,
+    current_whole: Option<NodeRef>,
+    /// For the current leaf, in the leaf that is being written.
+    numbers: Renumbering,
 }
 impl<'v> MergeLeafCursor<'v> {
     fn new(view: BindingsView<'v, '_>) -> Self {
@@ -3166,6 +2530,7 @@ impl<'v> MergeLeafCursor<'v> {
         Self {
             inner,
             current_whole,
+            numbers: Renumbering::new(),
         }
     }
 
@@ -3177,10 +2542,24 @@ impl<'v> MergeLeafCursor<'v> {
         let previous_len = self.inner.leaf.len();
         self.inner.consume(count);
         self.current_whole = if count == previous_len {
+            self.numbers.reset();
             self.inner.whole_leaf_node()
         } else {
             None
         };
+    }
+
+    /// Moves up to `count` attributes of the current leaf, as many as fit.
+    fn copy(&mut self, count: usize, to: &mut BlockWriter) {
+        let mut taken = 0;
+        for attr in &self.inner.leaf[..count] {
+            if to.is_full() {
+                break;
+            }
+            to.push(attr, self.inner.sources, &mut self.numbers);
+            taken += 1;
+        }
+        self.consume(taken);
     }
 }
 
@@ -3189,23 +2568,21 @@ impl<'v> MergeLeafCursor<'v> {
 /// Its references are bounded by the input view; batching creates views only
 /// after preflight and never collects while cursors exist.
 struct BindingsLeafCursor<'v> {
-    stack: SmallVec<[(&'v RawNode, usize); 8]>,
+    /// The children of the nodes above the current leaf, and which is next.
+    stack: SmallVec<[(&'v [NodeRef], usize); 8]>,
     leaf: &'v [RawAttr],
+    sources: Sources<'v>,
 }
 impl<'v> BindingsLeafCursor<'v> {
     /// Only complete tree leaves can be reused. An interior slice would retain
     /// every cell in its allocation owner, including discarded attributes.
-    fn whole_leaf_node(&self) -> Option<NonNull<RawNode>> {
-        let &(parent, next) = self.stack.last()?;
-        let RawNode::Inner { children, .. } = parent else {
-            unreachable!("cursor parents are inner nodes")
-        };
-        let node = unsafe { slice(*children)[next - 1] };
-        let RawNode::Leaf(attrs) = (unsafe { node.as_ref() }) else {
+    fn whole_leaf_node(&self) -> Option<NodeRef> {
+        let &(children, next) = self.stack.last()?;
+        let node = children[next - 1];
+        let NodeView::Leaf(Attributes { attrs, .. }) = (unsafe { view_node(node.get()) }) else {
             unreachable!("innermost parent selects the current leaf")
         };
-        (attrs.ptr.as_ptr() == self.leaf.as_ptr().cast_mut() && attrs.len == self.leaf.len())
-            .then_some(node)
+        std::ptr::eq(attrs, self.leaf).then_some(node)
     }
 
     // Resume using only immutable symbol metadata across collections. Rebuild
@@ -3214,85 +2591,61 @@ impl<'v> BindingsLeafCursor<'v> {
         let Some(after) = after else {
             return Self::new(view);
         };
-        let mut cursor = if view.len() <= crate::bindings::FLAT_MAX {
-            Self::new(view)
-        } else {
-            let mut cursor = Self {
-                stack: SmallVec::new(),
-                leaf: &[],
-            };
-            let mut node = unsafe {
-                view.pointer
-                    .cast::<RawTreeBindings>()
-                    .as_ref()
-                    .root
-                    .as_ref()
-            };
-            loop {
-                match node {
-                    RawNode::Leaf(attrs) => {
-                        cursor.leaf = unsafe { slice(*attrs) };
+        let mut cursor = Self::empty();
+        match view.root_node() {
+            None => cursor.enter(view.block()),
+            Some(mut node) => loop {
+                match unsafe { view_node(node.get()) } {
+                    NodeView::Leaf(leaf) => {
+                        cursor.enter(leaf);
                         break;
                     }
-                    RawNode::Inner { children, firsts } => {
-                        let index = unsafe { slice(*firsts) }
-                            .partition_point(|first| *first <= after)
-                            .max(1)
-                            - 1;
-                        cursor.stack.push((node, index + 1));
-                        node = unsafe { slice(*children)[index].as_ref() };
+                    NodeView::Inner { children, firsts } => {
+                        let index = firsts.partition_point(|first| *first <= after).max(1) - 1;
+                        cursor.stack.push((children, index + 1));
+                        node = children[index];
                     }
                 }
-            }
-            cursor
-        };
-        let consumed = cursor.leaf.partition_point(|attr| attr.name <= after);
+            },
+        }
+        let consumed = cursor.leaf.partition_point(|attr| attr.name() <= after);
         cursor.consume(consumed);
         cursor
     }
 
     fn new(view: BindingsView<'v, '_>) -> Self {
-        let mut cursor = Self {
-            stack: SmallVec::new(),
-            leaf: &[],
-        };
-        if view.len() <= crate::bindings::FLAT_MAX {
-            // SAFETY: flat constructors initialize header.len attributes at
-            // this aligned offset, and the source view keeps them stationary.
-            cursor.leaf = unsafe {
-                std::slice::from_raw_parts(
-                    view.pointer
-                        .as_ptr()
-                        .cast::<u8>()
-                        .add(FLAT_ATTRS_OFFSET)
-                        .cast::<RawAttr>(),
-                    view.len(),
-                )
-            };
-        } else {
-            cursor.descend(unsafe {
-                view.pointer
-                    .cast::<RawTreeBindings>()
-                    .as_ref()
-                    .root
-                    .as_ref()
-            });
+        let mut cursor = Self::empty();
+        match view.root_node() {
+            None => cursor.enter(view.block()),
+            Some(root) => cursor.descend(root),
         }
         cursor
     }
 
-    fn descend(&mut self, mut node: &'v RawNode) {
+    fn empty() -> Self {
+        let Attributes { attrs, sources } = Attributes::EMPTY;
+        Self {
+            stack: SmallVec::new(),
+            leaf: attrs,
+            sources,
+        }
+    }
+
+    fn enter(&mut self, leaf: Attributes<'v>) {
+        self.leaf = leaf.attrs;
+        self.sources = leaf.sources;
+    }
+
+    fn descend(&mut self, mut node: NodeRef) {
         loop {
-            match node {
-                RawNode::Leaf(attrs) => {
-                    self.leaf = unsafe { slice(*attrs) };
-                    return;
-                }
-                RawNode::Inner { children, .. } => {
+            // SAFETY: the view keeps the whole tree alive and in its place.
+            match unsafe { view_node(node.get()) } {
+                NodeView::Leaf(leaf) => return self.enter(leaf),
+                NodeView::Inner { children, .. } => {
                     // Any unusually deep stack spill uses only the ordinary
                     // allocator, never a managed allocation, GC or callback.
-                    self.stack.push((node, 1));
-                    node = unsafe { slice(*children)[0].as_ref() };
+                    self.stack.push((children, 1));
+                    node = children[0];
                 }
             }
         }
@@ -3308,12 +2661,8 @@ impl<'v> BindingsLeafCursor<'v> {
 
     #[inline(never)]
     fn advance(&mut self) {
-        while let Some((node, next)) = self.stack.last_mut() {
-            let RawNode::Inner { children, .. } = node else {
-                unreachable!("inner cursor node")
-            };
-            if *next < children.len {
-                let child = unsafe { slice(*children)[*next].as_ref() };
+        while let Some((children, next)) = self.stack.last_mut() {
+            if let Some(&child) = children.get(*next) {
                 *next += 1;
                 self.descend(child);
                 return;
@@ -3326,41 +2675,40 @@ impl<'v> BindingsLeafCursor<'v> {
 pub(crate) struct BindingsIter<'v, 'h> {
     // These references are bounded by the immutable Heap borrow of the view;
     // allocation and collection require &mut Heap and cannot overlap iteration.
-    // Only inner nodes appear on the stack, with their next child index.
-    stack: SmallVec<[(&'v RawNode, usize); 8]>,
+    // The children of the nodes above the current leaf, and which is next.
+    stack: SmallVec<[(&'v [NodeRef], usize); 8]>,
     leaf: std::slice::Iter<'v, RawAttr>,
+    sources: Sources<'v>,
     remaining: usize,
     borrow: PhantomData<&'v Heap<'h>>,
 }
 impl<'v, 'h> BindingsIter<'v, 'h> {
-    fn descend(&mut self, mut node: &'v RawNode) {
+    fn enter(&mut self, leaf: Attributes<'v>) {
+        self.leaf = leaf.attrs.iter();
+        self.sources = leaf.sources;
+    }
+
+    fn descend(&mut self, mut node: NodeRef) {
         loop {
-            match node {
-                RawNode::Leaf(attrs) => {
-                    // SAFETY: node and all of its descendants belong to the
-                    // immutably borrowed heap and remain alive and stationary.
-                    self.leaf = unsafe { slice(*attrs) }.iter();
-                    return;
-                }
-                RawNode::Inner { children, .. } => {
-                    self.stack.push((node, 1));
+            // SAFETY: node and all of its descendants belong to the immutably
+            // borrowed heap and remain alive and stationary.
+            match unsafe { view_node(node.get()) } {
+                NodeView::Leaf(leaf) => return self.enter(leaf),
+                NodeView::Inner { children, .. } => {
+                    self.stack.push((children, 1));
                     // Inner construction rejects an empty child slice.
-                    node = unsafe { slice(*children)[0].as_ref() };
+                    node = children[0];
                 }
             }
         }
     }
 
     // Keep traversal out of the per-attribute fast path. Leaves contain up to
-    // 64 attributes, so this is called only at boundaries and on exhaustion.
+    // LEAF_MAX attributes, so this is called only at boundaries and on exhaustion.
     #[inline(never)]
     fn advance(&mut self) -> Option<&'v RawAttr> {
-        while let Some((node, next)) = self.stack.last_mut() {
-            let RawNode::Inner { children, .. } = node else {
-                unreachable!("only inner nodes are stacked")
-            };
-            if *next < children.len {
-                let child = unsafe { slice(*children)[*next].as_ref() };
+        while let Some((children, next)) = self.stack.last_mut() {
+            if let Some(&child) = children.get(*next) {
                 *next += 1;
                 self.descend(child);
                 // Leaf construction rejects empty attribute slices.
@@ -3380,11 +2728,7 @@ impl<'v, 'h> Iterator for BindingsIter<'v, 'h> {
             None => self.advance()?,
         };
         self.remaining -= 1;
-        Some(AttrView {
-            name: attr.name,
-            pos: attr.pos,
-            value: CellView::new(attr.value),
-        })
+        Some(AttrView::new(attr, self.sources))
     }
 
     #[inline]
@@ -3411,10 +2755,10 @@ impl<'v, 'h> BindingsView<'v, 'h> {
                 break;
             };
             pairs.push((
-                a.name,
-                b.name,
-                roots.push::<CellKind>(a.value),
-                roots.push::<CellKind>(b.value),
+                a.name(),
+                b.name(),
+                roots.push::<CellKind>(a.value.get()),
+                roots.push::<CellKind>(b.value.get()),
             ));
             left.consume(1);
             right.consume(1);
@@ -3429,42 +2773,42 @@ impl<'v, 'h> BindingsView<'v, 'h> {
         self.len() == 0
     }
     pub fn pos(self) -> SrcPos {
-        unsafe { self.pointer.as_ref().pos }
+        let source = match self.root_node() {
+            Some(_) => unsafe { self.pointer.as_ref().pos },
+            None => self.block().own_pos(),
+        };
+        SrcPos::new(source, Symbol(0))
     }
     pub fn root<'r>(self, roots: &Roots<'r, 'h>) -> BindingsRoot<'r, 'h> {
         roots.push::<BindingsKind>(self.pointer)
     }
+    /// The attributes of a flat set.
+    #[inline(always)]
+    fn block(self) -> Attributes<'v> {
+        debug_assert!(self.len() <= crate::bindings::FLAT_MAX);
+        // SAFETY: a flat set is a block, and the view carries the immutable borrow
+        // of the heap that keeps it in its place.
+        unsafe { Attributes::new(self.pointer) }
+    }
+    /// The root of the tree, if the set is not flat.
+    #[inline(always)]
+    fn root_node(self) -> Option<NodeRef> {
+        // SAFETY: a larger set than a flat one starts with a RawTreeBindings.
+        (self.len() > crate::bindings::FLAT_MAX)
+            .then(|| unsafe { self.pointer.cast::<RawTreeBindings>().as_ref().root })
+    }
     pub fn iter(self) -> BindingsIter<'v, 'h> {
-        let len = self.len();
+        let Attributes { attrs, sources } = Attributes::EMPTY;
         let mut iter = BindingsIter {
             stack: SmallVec::new(),
-            leaf: [].iter(),
-            remaining: len,
+            leaf: attrs.iter(),
+            sources,
+            remaining: self.len(),
             borrow: PhantomData,
         };
-        if len <= crate::bindings::FLAT_MAX {
-            // SAFETY: the inline attributes are initialized by the flat
-            // constructor, and the view carries their immutable heap borrow.
-            iter.leaf = unsafe {
-                std::slice::from_raw_parts(
-                    self.pointer
-                        .as_ptr()
-                        .cast::<u8>()
-                        .add(FLAT_ATTRS_OFFSET)
-                        .cast::<RawAttr>(),
-                    len,
-                )
-            }
-            .iter();
-        } else {
-            let root = unsafe {
-                self.pointer
-                    .cast::<RawTreeBindings>()
-                    .as_ref()
-                    .root
-                    .as_ref()
-            };
-            iter.descend(root);
+        match self.root_node() {
+            None => iter.enter(self.block()),
+            Some(root) => iter.descend(root),
         }
         iter
     }
@@ -3472,74 +2816,42 @@ impl<'v, 'h> BindingsView<'v, 'h> {
     /// loads, and value-only lookups need not copy the name and source position.
     #[inline]
     pub fn get(self, name: Symbol) -> Option<AttrView<'v, 'h>> {
-        self.lookup_attr(name).map(|attr| AttrView {
-            name: attr.name,
-            pos: attr.pos,
-            value: CellView::new(attr.value),
-        })
+        let (attr, block) = self.lookup_attr(name)?;
+        // SAFETY: the block that the lookup has just read.
+        let sources = unsafe { Attributes::new(block) }.sources;
+        Some(AttrView::new(attr, sources))
     }
 
-    // Return one borrowed pointer from the shared search routine, rather than
-    // writing a complete AttrView into a caller-provided return buffer.
-    fn lookup_attr(self, name: Symbol) -> Option<&'v RawAttr> {
-        let len = self.len();
-        let attrs = if len <= crate::bindings::FLAT_MAX {
-            // SAFETY: the flat header owns len initialized inline attributes.
-            // Its view bounds the returned borrow and excludes moving the heap.
-            unsafe {
-                std::slice::from_raw_parts(
-                    self.pointer
-                        .as_ptr()
-                        .cast::<u8>()
-                        .add(FLAT_ATTRS_OFFSET)
-                        .cast::<RawAttr>(),
-                    len,
-                )
-            }
-        } else {
+    // Return two pointers from the shared search routine, to the attribute and to
+    // the block it is in, rather than writing a complete AttrView into a
+    // caller-provided return buffer.
+    fn lookup_attr(self, name: Symbol) -> Option<(&'v RawAttr, NonNull<RawBindings>)> {
+        let Some(mut node) = self.root_node() else {
+            return Some((find(self.block().attrs, name)?, self.pointer));
+        };
+        loop {
             // SAFETY: this tree and every child remain stationary for 'v.
-            let mut node = unsafe {
-                self.pointer
-                    .cast::<RawTreeBindings>()
-                    .as_ref()
-                    .root
-                    .as_ref()
-            };
-            loop {
-                match node {
-                    RawNode::Leaf(attrs) => break unsafe { slice(*attrs) },
-                    RawNode::Inner { children, firsts } => {
-                        let firsts = unsafe { slice(*firsts) };
-                        // These fixed, low symbol IDs need at most four
-                        // comparisons, even in a very wide tree node.
-                        let index = if name <= crate::symbol::sym::TYPE {
-                            firsts
-                                .iter()
-                                .take_while(|first| **first <= name)
-                                .count()
-                                .checked_sub(1)?
-                        } else {
-                            firsts
-                                .partition_point(|first| *first <= name)
-                                .checked_sub(1)?
-                        };
-                        node = unsafe { slice(*children)[index].as_ref() };
-                    }
+            match unsafe { view_node(node.get()) } {
+                NodeView::Leaf(Attributes { attrs, .. }) => {
+                    return Some((find(attrs, name)?, node.get().cast()));
+                }
+                NodeView::Inner { children, firsts } => {
+                    // These fixed, low symbol IDs need at most four
+                    // comparisons, even in a very wide tree node.
+                    let index = if name <= crate::symbol::sym::TYPE {
+                        firsts
+                            .iter()
+                            .take_while(|first| **first <= name)
+                            .count()
+                            .checked_sub(1)?
+                    } else {
+                        firsts
+                            .partition_point(|first| *first <= name)
+                            .checked_sub(1)?
+                    };
+                    node = children[index];
                 }
             }
-        };
-        if name <= crate::symbol::sym::TYPE {
-            attrs
-                .iter()
-                .take_while(|attr| attr.name <= name)
-                .find(|attr| attr.name == name)
-        } else if attrs.len() <= 8 {
-            attrs.iter().find(|attr| attr.name == name)
-        } else {
-            attrs
-                .binary_search_by_key(&name, |attr| attr.name)
-                .ok()
-                .map(|index| &attrs[index])
         }
     }
 }
@@ -3548,10 +2860,24 @@ impl<'v, 'h> BindingsView<'v, 'h> {
 #[path = "managed_heap_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+mod attributes_tests;
+#[cfg(test)]
+mod boxes_tests;
+#[cfg(test)]
+mod contexts_tests;
+#[cfg(test)]
+mod edges_tests;
+#[cfg(test)]
+mod environment_slots_tests;
+#[cfg(test)]
+mod strings_tests;
+
 #[cfg(feature = "work-counters")]
 mod equality_profile;
 
 mod attribute_cache;
+pub(crate) mod attributes;
 mod derivation_cache;
 // No unsafe: identity turns addresses into integers without dereferencing.
 #[deny(unsafe_code)]

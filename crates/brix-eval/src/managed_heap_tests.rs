@@ -1,4 +1,6 @@
 use super::*;
+use crate::context_table::{ContextItem, OwnedContext as O};
+use brix_store::AccessorId;
 
 #[test]
 fn cached_out_path_tracks_cells_and_falls_back_after_collection() {
@@ -31,7 +33,7 @@ fn cached_out_path_tracks_cells_and_falls_back_after_collection() {
                         assert!(matches!(heap.read(cell), ValueView::Int(17)));
                         // Cache the cell, not a snapshot of its value: thunk forcing
                         // changes the cell in place without changing the bindings.
-                        heap.store(cell, roots.int(23));
+                        heap.store(cell, roots.int(23)).unwrap();
                         assert!(matches!(
                             heap.read_view(heap.derivation_out_path(set).unwrap()),
                             ValueView::Int(23)
@@ -45,11 +47,13 @@ fn cached_out_path_tracks_cells_and_falls_back_after_collection() {
                         let reloaded = heap.derivation_out_path(set).unwrap().root(roots);
                         assert!(heap.same_cell(cell, reloaded));
                         assert!(matches!(heap.read(reloaded), ValueView::Int(23)));
-                        heap.store(reloaded, roots.int(17));
+                        heap.store(reloaded, roots.int(17)).unwrap();
                     }
                     // A cached negative lookup must remain distinguishable from
                     // a cache miss (which also performs a fresh attribute lookup).
-                    let missing = heap.alloc_flat_bindings(roots, SrcPos(17), &[]).unwrap();
+                    let missing = heap
+                        .alloc_flat_bindings(roots, SrcPos::at(17), &[])
+                        .unwrap();
                     heap.cache_derivation(missing, true);
                     assert!(heap.derivation_out_path(missing).is_none());
                     heap.collect().unwrap();
@@ -73,7 +77,9 @@ fn derivation_cache_does_not_survive_collection_or_keep_sets_alive() {
             },
             |mut heap| {
                 heap.with_roots(|heap, roots| {
-                    let set = heap.alloc_flat_bindings(roots, SrcPos(17), &[]).unwrap();
+                    let set = heap
+                        .alloc_flat_bindings(roots, SrcPos::at(17), &[])
+                        .unwrap();
                     assert_eq!(heap.cached_derivation(set), None);
                     heap.cache_derivation(set, false);
                     assert_eq!(heap.cached_derivation(set), Some(false));
@@ -110,6 +116,7 @@ fn stress() -> Config {
         trace_collections: false,
         threshold_bytes: 512,
         stress: true,
+        ..Config::default()
     }
 }
 
@@ -120,9 +127,9 @@ fn cell_snapshot_survives_blackholing_and_moving_environment_cycle() {
             let cell = heap.cell(roots, roots.null()).unwrap();
             let env = heap.env(roots, None, &[cell]).unwrap();
             let thunk = heap.thunk(roots, env, GlobalNode(17));
-            heap.store(cell, thunk);
+            heap.store(cell, thunk).unwrap();
             let saved = heap.value(roots, cell);
-            heap.store(cell, roots.blackhole());
+            heap.store(cell, roots.blackhole()).unwrap();
             for _ in 0..12 {
                 heap.collect().unwrap();
                 assert!(matches!(heap.read(cell), ValueView::Blackhole));
@@ -133,7 +140,7 @@ fn cell_snapshot_survives_blackholing_and_moving_environment_cycle() {
                 let back = env.get(0).unwrap().root(roots);
                 assert!(heap.same_cell(back, cell));
             }
-            heap.store(cell, roots.int(42));
+            heap.store(cell, roots.int(42)).unwrap();
             heap.collect().unwrap();
             let ValueView::Thunk { env, .. } = heap.view(saved) else {
                 panic!("saved thunk")
@@ -174,20 +181,16 @@ fn strings_contexts_and_interior_slices_survive_every_allocation() {
     with_heap(stress(), |heap| {
         heap.with_roots(|heap, outer| {
             let part = heap.with_roots(|heap, roots| {
-                let drv = heap
-                    .bytes(roots, b"00000000000000000000000000000000-test.drv")
-                    .unwrap();
-                let output = heap.bytes(roots, b"out\xff").unwrap();
-                let context = heap
-                    .contexts(
-                        roots,
-                        &[
-                            ContextInput::Opaque(drv),
-                            ContextInput::Built { drv, output },
-                            ContextInput::LazyPath(3),
-                        ],
-                    )
-                    .unwrap();
+                let drv = b"00000000000000000000000000000000-test.drv".to_vec();
+                let items = heap.context_table().number(&[
+                    O::Opaque(drv.clone()),
+                    O::Built {
+                        drv,
+                        output: b"out\xff".to_vec(),
+                    },
+                    O::LazyPath(3),
+                ]);
+                let context = heap.contexts(roots, &items).unwrap();
                 let source = heap
                     .string_with_context(roots, b"prefix/hello/suffix", context)
                     .unwrap();
@@ -200,19 +203,16 @@ fn strings_contexts_and_interior_slices_survive_every_allocation() {
                     panic!("string")
                 };
                 assert_eq!(s.bytes(), b"hello");
-                let contexts: Vec<_> = s.contexts().collect();
+                let contexts = owned_contexts(heap, part);
                 assert!(matches!(
-                    contexts[0],
-                    ContextView::Opaque(b"00000000000000000000000000000000-test.drv")
+                    &contexts[0],
+                    O::Opaque(path) if path == b"00000000000000000000000000000000-test.drv"
                 ));
                 assert!(matches!(
-                    contexts[1],
-                    ContextView::Built {
-                        output: b"out\xff",
-                        ..
-                    }
+                    &contexts[1],
+                    O::Built { output, .. } if output == b"out\xff"
                 ));
-                assert!(matches!(contexts[2], ContextView::LazyPath(3)));
+                assert!(matches!(contexts[2], O::LazyPath(3)));
             }
             let empty = heap.substring(outer, part, 5..5).unwrap();
             heap.collect().unwrap();
@@ -350,6 +350,7 @@ fn bounded_churn_collects_inside_a_live_root_scope() {
             steady_threshold_bytes: None,
             trace_collections: false,
             threshold_bytes: 512,
+            ..Config::default()
         },
         |heap| {
             heap.with_roots(|heap, outer| {
@@ -436,18 +437,18 @@ fn binding_blocks_and_tree_nodes_survive_stress_and_share_children() {
                 let cell = heap.cell(roots, roots.int(i)).unwrap();
                 attrs.push(RootedAttr {
                     name: Symbol(i as u32),
-                    pos: SrcPos(i as u32),
+                    pos: SrcPos::at(i as u32),
                     value: cell,
                 });
             }
             let flat = heap
-                .alloc_flat_bindings(roots, SrcPos(5), &attrs[..3])
+                .alloc_flat_bindings(roots, SrcPos::at(5), &attrs[..3])
                 .unwrap();
             let first = heap.alloc_leaf(roots, &attrs[..40]).unwrap();
             let second = heap.alloc_leaf(roots, &attrs[40..]).unwrap();
             let node = heap.alloc_inner(roots, &[first, second]).unwrap();
             let tree = heap
-                .alloc_tree_bindings(roots, SrcPos(6), 80, node)
+                .alloc_tree_bindings(roots, SrcPos::at(6), 80, node)
                 .unwrap();
             let value = heap.bindings_value(roots, tree);
             heap.collect().unwrap();
@@ -455,7 +456,7 @@ fn binding_blocks_and_tree_nodes_survive_stress_and_share_children() {
             let ValueView::Attrs(tree_view) = heap.view(value) else {
                 panic!("attrs")
             };
-            assert_eq!(tree_view.pos(), SrcPos(6));
+            assert_eq!(tree_view.pos(), SrcPos::at(6));
             let all: Vec<_> = tree_view.iter().map(|a| a.root(roots)).collect();
             assert_eq!(all.len(), 80);
             for (i, attr) in all.iter().enumerate() {
@@ -570,15 +571,17 @@ fn canonical_empty_values_reuse_allocations_across_root_frames_and_moves() {
         }
         heap.with_roots(|heap, roots| {
             // Explicit positions and string contexts must not be discarded.
-            let positioned = heap.alloc_flat_bindings(roots, SrcPos(19), &[]).unwrap();
-            assert_eq!(heap.bindings_view(positioned).pos(), SrcPos(19));
-            let bytes = heap.bytes(roots, b"path").unwrap();
-            let context = heap.contexts(roots, &[ContextInput::Path(bytes)]).unwrap();
+            let positioned = heap
+                .alloc_flat_bindings(roots, SrcPos::at(19), &[])
+                .unwrap();
+            assert_eq!(heap.bindings_view(positioned).pos(), SrcPos::at(19));
+            let path = heap.context_table().path_from_text(b"path");
+            let context = heap.contexts(roots, &[ContextItem::Path(path)]).unwrap();
             let string = heap.string_with_context(roots, b"", context).unwrap();
             let ValueView::String(value) = heap.view(string) else {
                 panic!("string")
             };
-            assert_eq!(value.contexts().count(), 1);
+            assert_eq!(value.contexts().len(), 1);
         });
     })
     .unwrap();
@@ -636,21 +639,23 @@ fn list_concat_collects_on_the_real_heap_threshold() {
             trace_collections: false,
             threshold_bytes: 1024,
             stress: false,
+            ..Config::default()
         },
         |heap| {
             heap.with_roots(|heap, roots| {
                 let source = heap.with_roots(|heap, build| {
                     let cell = heap.cell(build, build.int(42)).unwrap();
-                    roots.copy(heap.list(build, &[cell; 64]).unwrap())
+                    roots.copy(heap.list(build, &[cell; 128]).unwrap())
                 });
                 let before = heap.stats().collections;
+                assert_eq!(before, 0, "the source alone stays below the threshold");
                 let result = heap.concat_lists(roots, source, source).unwrap();
                 assert!(heap.stats().collections > before);
                 heap.collect().unwrap();
                 let ValueView::List(list) = heap.view(result) else {
                     panic!("list")
                 };
-                assert_eq!(list.len(), 128);
+                assert_eq!(list.len(), 256);
                 for index in 0..list.len() {
                     assert!(matches!(
                         heap.read_view(list.get(index).unwrap()),
@@ -685,11 +690,11 @@ fn map_fixture<'r, 'h>(
     let attrs: Vec<_> = (0..len)
         .map(|index| RootedAttr {
             name: Symbol(index as u32),
-            pos: SrcPos(77),
+            pos: SrcPos::at(77),
             value,
         })
         .collect();
-    let input = crate::managed_bindings::from_sorted(heap, roots, &attrs, SrcPos(99)).unwrap();
+    let input = crate::managed_bindings::from_sorted(heap, roots, &attrs, SrcPos::at(99)).unwrap();
     (input, function, names)
 }
 
@@ -750,21 +755,31 @@ fn lazy_map_attrs_preserves_graph_after_inputs_and_name_leases_drop() {
 
 #[test]
 fn lazy_map_attrs_accounts_for_pending_applications_before_batch() {
+    let source_bytes = with_heap(Config::default(), |heap| {
+        heap.with_roots(|heap, roots| {
+            map_fixture(heap, roots, 129);
+            heap.used_bytes()
+        })
+    })
+    .unwrap();
+    let threshold_bytes = source_bytes + 1024;
     with_heap(
         Config {
             workers: 0,
             chunk_bytes: 128,
             steady_threshold_bytes: None,
             trace_collections: false,
-            threshold_bytes: 12 * 1024,
+            threshold_bytes,
             stress: false,
+            ..Config::default()
         },
         |heap| {
             heap.with_roots(|heap, roots| {
                 let (input, function, names) = map_fixture(heap, roots, 129);
                 let before = heap.stats().collections;
                 // Source fits below the threshold; output apps plus tree exceed it.
-                assert!(heap.used_bytes() < 12 * 1024);
+                assert!(heap.used_bytes() < threshold_bytes);
+                assert_eq!(before, 0);
                 let output = heap.map_attrs_lazy(roots, input, function, &names).unwrap();
                 assert_eq!(heap.stats().collections, before + 1);
                 check_lazy_mapping(heap, roots, output, 129);
@@ -776,7 +791,9 @@ fn lazy_map_attrs_accounts_for_pending_applications_before_batch() {
 
 #[test]
 fn partial_lazy_map_attrs_failures_leave_heap_valid() {
-    for (len, allocations) in [(1, 2), (64, 2), (65, 10)] {
+    // Cells with applications, then the set; or both for each of two leaves, then
+    // the inner node and the set.
+    for (len, allocations) in [(1, 2), (64, 2), (65, 6)] {
         with_heap(stress(), |heap| {
             heap.with_roots(|heap, roots| {
                 let (input, function, names) = map_fixture(heap, roots, len);
@@ -798,7 +815,7 @@ fn partial_lazy_map_attrs_failures_leave_heap_valid() {
                     });
                     heap.collect().unwrap();
                     assert_eq!(heap.used_bytes(), baseline, "allocation {failure}");
-                    assert_eq!(heap.bindings_view(input).pos(), SrcPos(99));
+                    assert_eq!(heap.bindings_view(input).pos(), SrcPos::at(99));
                     assert!(matches!(heap.read(function), ValueView::Bool(false)));
                 }
             });
@@ -842,7 +859,7 @@ fn lazy_map_attrs_fixed_runs_keep_objects_independently_reclaimable() {
                     ValueView::Bool(false)
                 ));
                 assert!(matches!(heap.read_view(first.arg()), ValueView::Int(0)));
-                heap.store(kept, roots.int(99));
+                heap.store(kept, roots.int(99)).unwrap();
                 heap.collect().unwrap();
                 assert_eq!(heap.used_bytes(), size_of::<RawCell>());
                 assert!(matches!(heap.read(kept), ValueView::Int(99)));
@@ -881,7 +898,7 @@ fn lazy_map_attrs_missing_names_leave_initialized_reclaimable_garbage() {
                                 assert_eq!(heap.used_bytes(), baseline);
                                 let input = heap.bindings_view(input);
                                 assert_eq!(input.len(), len);
-                                assert_eq!(input.pos(), SrcPos(99));
+                                assert_eq!(input.pos(), SrcPos::at(99));
                                 for attr in input.iter() {
                                     assert!(matches!(
                                         heap.read_view(attr.value),
@@ -1196,12 +1213,12 @@ fn tree_merge_rejects_a_flat_union_without_publishing_a_malformed_header() {
             let attrs: Vec<_> = (0..40)
                 .map(|i| RootedAttr {
                     name: Symbol(i),
-                    pos: SrcPos(i + 1),
+                    pos: SrcPos::at(i + 1),
                     value,
                 })
                 .collect();
             let set =
-                crate::managed_bindings::from_sorted(heap, roots, &attrs, SrcPos(42)).unwrap();
+                crate::managed_bindings::from_sorted(heap, roots, &attrs, SrcPos::at(42)).unwrap();
             heap.collect().unwrap();
             let occupied = heap.used_bytes();
             assert!(matches!(
@@ -1211,7 +1228,7 @@ fn tree_merge_rejects_a_flat_union_without_publishing_a_malformed_header() {
             heap.collect().unwrap();
             assert_eq!(heap.used_bytes(), occupied);
             assert_eq!(heap.bindings_view(set).len(), 40);
-            assert_eq!(heap.bindings_view(set).pos(), SrcPos(42));
+            assert_eq!(heap.bindings_view(set).pos(), SrcPos::at(42));
         });
     })
     .unwrap();
@@ -1289,12 +1306,12 @@ fn borrowed_binding_lookup_preserves_fields_and_misses_across_layouts_and_moves(
                 let attrs: Vec<_> = (0..len)
                     .map(|index| RootedAttr {
                         name: Symbol(10 + index as u32 * 2),
-                        pos: SrcPos(100 + index as u32),
+                        pos: SrcPos::at(100 + index as u32),
                         value,
                     })
                     .collect();
-                let set =
-                    crate::managed_bindings::from_sorted(heap, roots, &attrs, SrcPos(7)).unwrap();
+                let set = crate::managed_bindings::from_sorted(heap, roots, &attrs, SrcPos::at(7))
+                    .unwrap();
                 for _ in 0..2 {
                     heap.collect().unwrap();
                     let view = heap.bindings_view(set);
@@ -1304,7 +1321,7 @@ fn borrowed_binding_lookup_preserves_fields_and_misses_across_layouts_and_moves(
                         let name = Symbol(10 + index as u32 * 2);
                         let found = view.get(name).unwrap();
                         assert_eq!(found.name, name);
-                        assert_eq!(found.pos, SrcPos(100 + index as u32));
+                        assert_eq!(found.pos, SrcPos::at(100 + index as u32));
                         assert!(heap.same_cell(found.value.root(roots), value));
                         assert!(view.get(Symbol(name.0 + 1)).is_none());
                     }
@@ -1315,11 +1332,19 @@ fn borrowed_binding_lookup_preserves_fields_and_misses_across_layouts_and_moves(
     }
 }
 
+/// The set that the plans below are for, and its attributes, by name.
+const PLANNED: GlobalNode = GlobalNode(77);
+fn plan_pos() -> SrcPos {
+    SrcPos::new(Source::itself(PLANNED).unwrap(), Symbol(0))
+}
+fn planned(name: Symbol) -> SrcPos {
+    SrcPos::new(Source::defined_by(PLANNED).unwrap(), name)
+}
+
 fn thunk_plan_attrs(len: usize) -> Vec<ThunkAttr> {
     (0..len)
         .map(|i| ThunkAttr {
             name: Symbol(i as u32),
-            pos: SrcPos(100 + i as u32),
             node: GlobalNode(1000 + i as u32),
         })
         .collect()
@@ -1328,11 +1353,11 @@ fn thunk_plan_attrs(len: usize) -> Vec<ThunkAttr> {
 fn check_thunk_attrs<'h>(heap: &Heap<'h>, output: BindingsRoot<'_, 'h>, len: usize) {
     let output = heap.bindings_view(output);
     assert_eq!(output.len(), len);
-    assert_eq!(output.pos(), SrcPos(77));
+    assert_eq!(output.pos(), plan_pos());
     let mut shared_env = None;
     for (i, attr) in output.iter().enumerate() {
         assert_eq!(attr.name, Symbol(i as u32));
-        assert_eq!(attr.pos, SrcPos(100 + i as u32));
+        assert_eq!(attr.pos, planned(attr.name));
         let ValueView::Thunk { env, node } = heap.read_view(attr.value) else {
             panic!("unforced thunk")
         };
@@ -1361,6 +1386,11 @@ fn flat_thunk_plan_checks_bounds_and_order_once() {
     ));
     attrs.truncate(64);
     assert!(FlatThunkPlan::new(SrcPos::NONE, &attrs).is_ok());
+    // A position that says nothing about the attributes' positions.
+    assert!(matches!(
+        FlatThunkPlan::new(SrcPos::at(77), &attrs),
+        Err(Error::InvalidRange)
+    ));
     attrs.swap(0, 1);
     assert!(matches!(
         FlatThunkPlan::new(SrcPos::NONE, &attrs),
@@ -1394,7 +1424,6 @@ fn mixed_lazy_attrs() -> Vec<LazyAttr> {
     .enumerate()
     .map(|(index, source)| LazyAttr {
         name: Symbol(index as u32),
-        pos: SrcPos(100 + index as u32),
         source,
     })
     .collect()
@@ -1403,7 +1432,7 @@ fn mixed_lazy_attrs() -> Vec<LazyAttr> {
 #[test]
 fn mixed_flat_lazy_batch_shares_cells_and_keeps_fallback_thunks_after_moves() {
     let attrs = mixed_lazy_attrs();
-    let plan = FlatLazyPlan::new(SrcPos(77), &attrs).unwrap();
+    let plan = FlatLazyPlan::new(plan_pos(), &attrs).unwrap();
     for stress_gc in [false, true] {
         with_heap(Config { stress: stress_gc, steady_threshold_bytes: None, trace_collections: false, threshold_bytes: usize::MAX, ..stress() }, |heap| {
             heap.with_roots(|heap, roots| {
@@ -1429,9 +1458,9 @@ fn mixed_flat_lazy_batch_shares_cells_and_keeps_fallback_thunks_after_moves() {
                 for _ in 0..3 {
                     heap.collect().unwrap();
                     let view = heap.bindings_view(output);
-                    assert_eq!(view.pos(), SrcPos(77));
+                    assert_eq!(view.pos(), plan_pos());
                     assert_eq!(view.len(), 6);
-                    for (i, attr) in view.iter().enumerate() { assert_eq!(attr.pos, SrcPos(100 + i as u32)); }
+                    for attr in view.iter() { assert_eq!(attr.pos, planned(attr.name)); }
                     assert!(matches!(heap.read_view(view.get(Symbol(0)).unwrap().value), ValueView::Thunk { node: GlobalNode(100), .. }));
                     assert!(matches!(heap.read_view(view.get(Symbol(2)).unwrap().value), ValueView::Thunk { node: GlobalNode(102), .. }));
                     assert!(matches!(heap.read_view(view.get(Symbol(1)).unwrap().value), ValueView::Int(42)));
@@ -1447,7 +1476,7 @@ fn mixed_flat_lazy_batch_shares_cells_and_keeps_fallback_thunks_after_moves() {
 #[test]
 fn mixed_flat_lazy_batch_validates_inputs_and_recovers_at_every_allocation_boundary() {
     let attrs = mixed_lazy_attrs();
-    let plan = FlatLazyPlan::new(SrcPos(77), &attrs).unwrap();
+    let plan = FlatLazyPlan::new(plan_pos(), &attrs).unwrap();
     assert!(FlatLazyPlan::new(SrcPos::NONE, &[]).is_err());
     let mut unordered = attrs.clone();
     unordered.swap(0, 1);
@@ -1494,7 +1523,6 @@ fn mixed_flat_lazy_batch_budgets_only_cells_that_need_allocation() {
     let attrs: Vec<_> = (0..64)
         .map(|index| LazyAttr {
             name: Symbol(index),
-            pos: SrcPos::NONE,
             source: LazyAttrSource::Variable {
                 level: 0,
                 displ: 0,
@@ -1511,6 +1539,7 @@ fn mixed_flat_lazy_batch_budgets_only_cells_that_need_allocation() {
             trace_collections: false,
             threshold_bytes: 1536,
             stress: false,
+            ..Config::default()
         },
         |heap| {
             heap.with_roots(|heap, roots| {
@@ -1541,7 +1570,6 @@ fn mixed_flat_lazy_scratch_rebuild_handles_the_highest_mask_bit() {
     let attrs: Vec<_> = (0..64)
         .map(|index| LazyAttr {
             name: Symbol(index),
-            pos: SrcPos(index + 1),
             source: match index {
                 0 | 63 => LazyAttrSource::Thunk(GlobalNode(1000 + index)),
                 31 => LazyAttrSource::Variable {
@@ -1557,7 +1585,7 @@ fn mixed_flat_lazy_scratch_rebuild_handles_the_highest_mask_bit() {
             },
         })
         .collect();
-    let plan = FlatLazyPlan::new(SrcPos(77), &attrs).unwrap();
+    let plan = FlatLazyPlan::new(plan_pos(), &attrs).unwrap();
     for stress_gc in [false, true] {
         with_heap(Config { stress: stress_gc, steady_threshold_bytes: None, trace_collections: false, threshold_bytes: usize::MAX, ..stress() }, |heap| {
             heap.with_roots(|heap, roots| {
@@ -1642,7 +1670,7 @@ fn flat_thunk_batch_preserves_captured_environment_positions_and_laziness() {
     for stress_gc in [false, true] {
         for len in [1, 16, 64] {
             let attrs = thunk_plan_attrs(len);
-            let plan = FlatThunkPlan::new(SrcPos(77), &attrs).unwrap();
+            let plan = FlatThunkPlan::new(plan_pos(), &attrs).unwrap();
             with_heap(
                 Config {
                     stress: stress_gc,
@@ -1678,7 +1706,7 @@ fn flat_thunk_batch_preserves_captured_environment_positions_and_laziness() {
 #[test]
 fn flat_thunk_batch_accounts_for_pending_cells_and_attrs() {
     let attrs = thunk_plan_attrs(64);
-    let plan = FlatThunkPlan::new(SrcPos(77), &attrs).unwrap();
+    let plan = FlatThunkPlan::new(plan_pos(), &attrs).unwrap();
     with_heap(
         Config {
             workers: 0,
@@ -1687,6 +1715,7 @@ fn flat_thunk_batch_accounts_for_pending_cells_and_attrs() {
             trace_collections: false,
             threshold_bytes: 1024,
             chunk_bytes: 128,
+            ..Config::default()
         },
         |heap| {
             heap.with_roots(|heap, roots| {
@@ -1707,7 +1736,7 @@ fn flat_thunk_batch_accounts_for_pending_cells_and_attrs() {
 fn partial_flat_thunk_batches_are_initialized_at_every_failure_boundary() {
     for len in [3, 64] {
         let attrs = thunk_plan_attrs(len);
-        let plan = FlatThunkPlan::new(SrcPos(77), &attrs).unwrap();
+        let plan = FlatThunkPlan::new(plan_pos(), &attrs).unwrap();
         with_heap(stress(), |heap| {
             heap.with_roots(|heap, roots| {
                 let value = heap.cell(roots, roots.int(42)).unwrap();
@@ -1794,28 +1823,11 @@ fn concatenated_bytes_reservation_failure_preserves_relocated_inputs() {
     .unwrap();
 }
 
-fn owned_contexts<'h>(
-    heap: &Heap<'h>,
-    value: ValueRoot<'_, 'h>,
-) -> Vec<crate::managed_builtins_strings::OwnedContext> {
-    use crate::managed_builtins_strings::OwnedContext as O;
+fn owned_contexts<'h>(heap: &Heap<'h>, value: ValueRoot<'_, 'h>) -> Vec<O> {
     let ValueView::String(value) = heap.view(value) else {
         panic!("string")
     };
-    value
-        .contexts()
-        .map(|entry| match entry {
-            ContextView::LazyHash { offset, tree } => O::LazyHash { offset, tree },
-            ContextView::LazyPath(tree) => O::LazyPath(tree),
-            ContextView::Opaque(path) => O::Opaque(path.to_vec()),
-            ContextView::DrvDeep(path) => O::DrvDeep(path.to_vec()),
-            ContextView::Built { drv, output } => O::Built {
-                drv: drv.to_vec(),
-                output: output.to_vec(),
-            },
-            ContextView::Path(path) => O::Path(path.to_vec()),
-        })
-        .collect()
+    heap.context_table().spell_out(value.contexts())
 }
 
 #[test]
@@ -1827,31 +1839,28 @@ fn concatenated_contexts_share_bytes_sort_by_contents_and_survive_owner_drop() {
         with_heap(config, |heap| {
             heap.with_roots(|heap, roots| {
                 let (result, expected) = roots.with_roots(|temporary| {
-                    let owner = heap.string(temporary, b"!drv\xff!").unwrap();
-                    let interior = heap.substring(temporary, owner, 1..5).unwrap();
-                    let ValueView::String(interior) = heap.view(interior) else {
-                        unreachable!()
-                    };
-                    let drv = interior.bytes_root(temporary);
-                    let duplicate_drv = heap.bytes(temporary, b"drv\xff").unwrap();
-                    let out_a = heap.bytes(temporary, b"a").unwrap();
-                    let out_z = heap.bytes(temporary, b"z").unwrap();
+                    let table = heap.context_table().clone();
+                    let drv = table.path_from_text(b"drv\xff");
+                    let duplicate_drv = table.path_from_text(b"drv\xff");
+                    // Numbered against their order.
+                    let out_z = table.output(b"z");
+                    let out_a = table.output(b"a");
                     let context = heap
                         .contexts(
                             temporary,
                             &[
-                                ContextInput::Path(drv),
-                                ContextInput::Built { drv, output: out_z },
-                                ContextInput::Opaque(drv),
-                                ContextInput::LazyHash { offset: 3, tree: 9 },
-                                ContextInput::LazyHash { offset: 3, tree: 2 },
-                                ContextInput::DrvDeep(drv),
-                                ContextInput::LazyPath(7),
-                                ContextInput::Built {
+                                ContextItem::Path(drv),
+                                ContextItem::Built { drv, output: out_z },
+                                ContextItem::Opaque(drv),
+                                ContextItem::LazyHash { offset: 3, tree: 9 },
+                                ContextItem::LazyHash { offset: 3, tree: 2 },
+                                ContextItem::DrvDeep(drv),
+                                ContextItem::LazyPath(7),
+                                ContextItem::Built {
                                     drv: duplicate_drv,
                                     output: out_a,
                                 },
-                                ContextInput::Opaque(duplicate_drv),
+                                ContextItem::Opaque(duplicate_drv),
                             ],
                         )
                         .unwrap();
@@ -1860,11 +1869,7 @@ fn concatenated_contexts_share_bytes_sort_by_contents_and_survive_owner_drop() {
                         .unwrap();
                     let mut expected = owned_contexts(heap, source);
                     for entry in &mut expected {
-                        if let crate::managed_builtins_strings::OwnedContext::LazyHash {
-                            offset,
-                            ..
-                        } = entry
-                        {
+                        if let O::LazyHash { offset, .. } = entry {
                             *offset += 11;
                         }
                     }
@@ -1890,7 +1895,7 @@ fn concatenated_contexts_share_bytes_sort_by_contents_and_survive_owner_drop() {
                 }
                 let before = heap.used_bytes();
                 let empty = heap.concat_string_contexts(roots, &[]).unwrap();
-                assert_eq!(empty.raw.read().len, 0);
+                assert!(empty.raw.read().is_none());
                 assert_eq!(heap.used_bytes(), before);
             })
         })
@@ -1905,7 +1910,7 @@ fn concatenated_contexts_validate_before_gc_and_recover_from_allocation_failure(
             let context = heap
                 .contexts(
                     roots,
-                    &[ContextInput::LazyHash {
+                    &[ContextItem::LazyHash {
                         offset: u32::MAX,
                         tree: 7,
                     }],
@@ -1950,18 +1955,23 @@ fn concatenated_contexts_count_pending_extent_at_real_threshold() {
             trace_collections: false,
             threshold_bytes: 1024,
             stress: false,
+            ..Config::default()
         },
         |heap| {
             heap.with_roots(|heap, roots| {
-                let entries: Vec<_> = (0..12).map(ContextInput::LazyPath).collect();
+                // Equal contexts, but two: one that both strings share would
+                // not be copied.
+                let entries: Vec<_> = (0..24).map(ContextItem::LazyPath).collect();
                 let context = heap.contexts(roots, &entries).unwrap();
                 let source = heap.string_with_context(roots, b"", context).unwrap();
+                let context = heap.contexts(roots, &entries).unwrap();
+                let other = heap.string_with_context(roots, b"", context).unwrap();
                 let before = heap.stats().collections;
                 let result = heap
-                    .concat_string_contexts(roots, &[(source, 0), (source, 0)])
+                    .concat_string_contexts(roots, &[(source, 0), (other, 0)])
                     .unwrap();
                 assert_eq!(heap.stats().collections, before + 1);
-                assert_eq!(result.raw.read().len, 12);
+                assert_eq!(heap.context_view(result).len(), 24);
             });
         },
     )
@@ -1970,13 +1980,14 @@ fn concatenated_contexts_count_pending_extent_at_real_threshold() {
 
 #[test]
 fn fused_concat_initializes_every_failure_boundary_and_retries_after_gc() {
-    for fail_after in 0..=3 {
+    // Objects: context and string.
+    for fail_after in 0..=2 {
         with_heap(stress(), |heap| heap.with_roots(|heap, roots| {
             let left = heap.string(roots, b"left\xff").unwrap();
-            let path = heap.bytes(roots, b"drv\xff").unwrap();
+            let path = heap.context_table().path_from_text(b"drv\xff");
             let context = heap.contexts(roots, &[
-                ContextInput::Opaque(path),
-                ContextInput::LazyHash { offset: 1, tree: 7 },
+                ContextItem::Opaque(path),
+                ContextItem::LazyHash { offset: 1, tree: 7 },
             ]).unwrap();
             let right = heap.string_with_context(roots, b"right", context).unwrap();
             heap.collect().unwrap();
@@ -1984,7 +1995,7 @@ fn fused_concat_initializes_every_failure_boundary_and_retries_after_gc() {
             let collections = heap.stats().collections;
             let result = with_concat_failure(fail_after, || heap.concat_strings(roots, &[left, right], &[(right, 5)]));
             assert_eq!(heap.stats().collections, collections + 1);
-            if fail_after < 3 {
+            if fail_after < 2 {
                 assert!(matches!(result, Err(Error::OutOfMemory)));
                 heap.collect().unwrap();
                 assert_eq!(heap.used_bytes(), before, "failed output is reclaimable");
@@ -1994,10 +2005,83 @@ fn fused_concat_initializes_every_failure_boundary_and_retries_after_gc() {
             let joined = heap.concat_strings(roots, &[left, right], &[(right, 5)]).unwrap();
             assert!(matches!(heap.view(joined), ValueView::String(s) if s.bytes() == b"left\xffright"));
             assert_eq!(owned_contexts(heap, joined), vec![
-                crate::managed_builtins_strings::OwnedContext::LazyHash { offset: 6, tree: 7 },
-                crate::managed_builtins_strings::OwnedContext::Opaque(b"drv\xff".to_vec()),
+                O::LazyHash { offset: 6, tree: 7 },
+                O::Opaque(b"drv\xff".to_vec()),
             ]);
         })).unwrap();
+    }
+}
+
+/// The table of large texts gets its entry before the string that owns the text
+/// exists. Whether that is made or not, an equal string has to come out right, be
+/// it from the entry or, after a collection, without it.
+#[test]
+fn failed_large_concatenations_leave_only_usable_blocks_in_the_table() {
+    use shared_bytes::MIN_SHARED_BYTES;
+    // Collects only when told to, or no entry would live until the next attempt.
+    let config = || Config {
+        workers: 0,
+        steady_threshold_bytes: None,
+        ..Config::default()
+    };
+    let text = [&[b'x'; MIN_SHARED_BYTES - 1][..], b"right"].concat();
+    // Objects: text, context and string.
+    for fail_after in 0..=3 {
+        for collect_first in [false, true] {
+            with_heap(config(), |heap| heap.with_roots(|heap, roots| {
+                let left = heap.string(roots, &text[..MIN_SHARED_BYTES - 1]).unwrap();
+                let path = heap.context_table().path_from_text(b"drv\xff");
+                // Its offset moves, so the result needs a context of its own.
+                let context = heap.contexts(roots, &[
+                    ContextItem::Opaque(path),
+                    ContextItem::LazyHash { offset: 1, tree: 7 },
+                ]).unwrap();
+                let right = heap.string_with_context(roots, b"right", context).unwrap();
+                heap.collect().unwrap();
+                let before = heap.used_bytes();
+                let blocks = |heap: &Heap<'_>| heap.space_usage()[BYTES].1;
+                let without_block = blocks(heap);
+                let segments = [(right, MIN_SHARED_BYTES - 1)];
+                let collections = heap.stats().collections;
+                heap.with_roots(|heap, temporary| {
+                    let result = with_concat_failure(fail_after, || {
+                        heap.concat_strings(temporary, &[left, right], &segments)
+                    });
+                    assert_eq!(result.is_ok(), fail_after == 3);
+                    assert!(matches!(result, Ok(_) | Err(Error::OutOfMemory)));
+                });
+                assert_eq!(heap.stats().collections, collections);
+                let with_block = blocks(heap);
+                assert_eq!(with_block > without_block, fail_after > 0);
+                if collect_first {
+                    heap.collect().unwrap();
+                    assert_eq!(heap.used_bytes(), before, "failed output is reclaimable");
+                }
+                heap.with_roots(|heap, temporary| {
+                    for _ in 0..2 {
+                        let joined = heap
+                            .concat_strings(temporary, &[left, right], &segments)
+                            .unwrap();
+                        if fail_after > 0 && !collect_first {
+                            assert_eq!(blocks(heap), with_block, "the block is shared");
+                        }
+                        for _ in 0..2 {
+                            assert!(matches!(heap.view(joined), ValueView::String(s) if s.bytes() == text));
+                            assert_eq!(owned_contexts(heap, joined), vec![
+                                O::LazyHash { offset: MIN_SHARED_BYTES as u32, tree: 7 },
+                                O::Opaque(b"drv\xff".to_vec()),
+                            ]);
+                            if !collect_first {
+                                break;
+                            }
+                            heap.collect().unwrap();
+                        }
+                    }
+                });
+                heap.collect().unwrap();
+                assert_eq!(heap.used_bytes(), before, "nothing keeps the block");
+            })).unwrap();
+        }
     }
 }
 
@@ -2005,11 +2089,8 @@ fn fused_concat_initializes_every_failure_boundary_and_retries_after_gc() {
 fn fused_concat_shares_context_owners_and_preserves_empty_cache() {
     with_heap(stress(), |heap| heap.with_roots(|heap, roots| {
         let joined = roots.with_roots(|temporary| {
-            let owner = heap.string(temporary, b"!drv\xff!").unwrap();
-            let part = heap.substring(temporary, owner, 1..5).unwrap();
-            let ValueView::String(part_view) = heap.view(part) else { unreachable!() };
-            let bytes = part_view.bytes_root(temporary);
-            let context = heap.contexts(temporary, &[ContextInput::Opaque(bytes)]).unwrap();
+            let path = heap.context_table().path_from_text(b"drv\xff");
+            let context = heap.contexts(temporary, &[ContextItem::Opaque(path)]).unwrap();
             let source = heap.string_with_context(temporary, b"x", context).unwrap();
             let before = heap.stats().collections;
             let usage = heap.space_usage()[BYTES].1;
@@ -2020,7 +2101,7 @@ fn fused_concat_shares_context_owners_and_preserves_empty_cache() {
             roots.copy(joined)
         });
         heap.collect().unwrap();
-        assert_eq!(owned_contexts(heap, joined), vec![crate::managed_builtins_strings::OwnedContext::Opaque(b"drv\xff".to_vec())]);
+        assert_eq!(owned_contexts(heap, joined), vec![O::Opaque(b"drv\xff".to_vec())]);
         assert!(matches!(heap.view(joined), ValueView::String(s) if s.bytes().is_empty()));
         let empty = heap.concat_strings(roots, &[], &[]).unwrap();
         heap.collect().unwrap();
@@ -2049,19 +2130,24 @@ fn fused_concat_preflights_the_combined_extent_before_allocating_bytes() {
             trace_collections: false,
             threshold_bytes: 1024,
             stress: false,
+            ..Config::default()
         },
         |heap| {
             heap.with_roots(|heap, roots| {
-                let entries: Vec<_> = (0..4).map(ContextInput::LazyPath).collect();
+                // The other string has an equal context of its own, so that the
+                // result's has to be allocated.
+                let entries: Vec<_> = (0..4).map(ContextItem::LazyPath).collect();
+                let context = heap.contexts(roots, &entries).unwrap();
+                let other = heap.string_with_context(roots, b"", context).unwrap();
                 let context = heap.contexts(roots, &entries).unwrap();
                 let source = heap
                     .string_with_context(roots, &[b'x'; 400], context)
                     .unwrap();
-                let bytes_extent = heap.raw.allocation_extent(BYTES, 400).unwrap();
-                assert!(!heap.raw.collection_due(bytes_extent));
+                let text_extent = heap.raw.allocation_extent(STRING, 408).unwrap();
+                assert!(!heap.raw.collection_due(text_extent));
                 let before = heap.stats().collections;
                 let result = heap
-                    .concat_strings(roots, &[source], &[(source, 0)])
+                    .concat_strings(roots, &[source], &[(source, 0), (other, 0)])
                     .unwrap();
                 assert_eq!(heap.stats().collections, before + 1);
                 assert_eq!(owned_contexts(heap, result), owned_contexts(heap, source));
@@ -2092,7 +2178,10 @@ fn old_cells_and_environments_keep_new_edges_through_minor_collection() {
                 heap.with_roots(|heap, inner| {
                     let child = heap.cell(inner, inner.int(71)).unwrap();
                     let captured = heap.env(inner, None, &[child]).unwrap();
-                    heap.store_thunk(cell, captured, GlobalNode(19));
+                    let env = captured;
+                    let node = GlobalNode(19);
+                    let boxed = None;
+                    heap.restore(cell, Suspension::Thunk { env, node, boxed });
                 });
                 heap.collect_minor().unwrap();
                 assert!(heap.raw.old_bytes() > old_bytes);
@@ -2114,7 +2203,7 @@ fn old_cells_and_environments_keep_new_edges_through_minor_collection() {
                     let parent = heap.env(inner, None, &[child]).unwrap();
                     heap.env_set_up(env, Some(parent));
                     let value = heap.string(inner, b"young value in old cell").unwrap();
-                    heap.store(cell, value);
+                    heap.store(cell, value).unwrap();
                 });
                 heap.collect_minor().unwrap();
                 let ValueView::String(text) = heap.read(cell) else {

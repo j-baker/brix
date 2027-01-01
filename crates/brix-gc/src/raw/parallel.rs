@@ -3,7 +3,8 @@
 //! run once per owner, and only after its copy has been fully initialized.
 use super::*;
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 pub(super) struct RepairTracer<'a> {
@@ -105,6 +106,59 @@ pub(super) fn repair(
     }
 }
 
+struct RelinkJob<'a, F, W> {
+    relink: &'a F,
+    work: &'a W,
+    parts: usize,
+    batch: usize,
+    next: AtomicUsize,
+    cleared: AtomicUsize,
+}
+// SAFETY: marking has been joined, so the heap metadata and forwarding pointers
+// that `relink` borrows are frozen, and its context is Sync. Each part (an old
+// page, or a nursery chunk) is given to one worker, which rewrites only the
+// survivors of it and never reads the payload of another.
+unsafe impl<F, W> Sync for RelinkJob<'_, F, W> {}
+impl<'h, F: Fn() -> Relink<'h>, W: Fn(&mut Relink<'h>, usize)> RelinkJob<'_, F, W> {
+    fn work(&self) {
+        let mut relink = (self.relink)();
+        loop {
+            let first = self.next.fetch_add(self.batch, Ordering::Relaxed);
+            if first >= self.parts {
+                break;
+            }
+            for part in first..(first + self.batch).min(self.parts) {
+                (self.work)(&mut relink, part);
+            }
+        }
+        self.cleared.fetch_add(relink.cleared, Ordering::Relaxed);
+    }
+}
+/// Runs the relink pass, `work` on each of `parts` parts, `batch` at a time.
+/// Returns how many fields were cleared.
+pub(super) fn relink<'h>(
+    relink: &impl Fn() -> Relink<'h>,
+    work: &impl Fn(&mut Relink<'h>, usize),
+    parts: usize,
+    batch: usize,
+    pool: &mut pool::Pool,
+) -> usize {
+    let job = RelinkJob {
+        relink,
+        work,
+        parts,
+        batch,
+        next: AtomicUsize::new(0),
+        cleared: AtomicUsize::new(0),
+    };
+    pool.run(|_| job.work());
+    job.cleared.into_inner()
+}
+
+/// Marks the work items of a pruned minor collection that were old before it:
+/// see [`Tracer::is_remembered`].
+const REMEMBERED: usize = 1 << (usize::BITS - 1);
+
 const LOCAL: usize = 128;
 const BATCH: usize = 32;
 
@@ -112,8 +166,8 @@ struct Demand {
     bins: Vec<usize>,
     error: Option<Error>,
 }
-struct Prepare<'a> {
-    variables: *mut VariableObject,
+struct Index<'a> {
+    blocks: *mut MaybeUninit<VariableBlock>,
     ranges: &'a [ChunkRange],
     spaces: &'a [Space],
     demands: &'a [UnsafeCell<Demand>],
@@ -121,8 +175,8 @@ struct Prepare<'a> {
 }
 // SAFETY: nursery headers/spaces are immutable, ranges own disjoint output
 // slices, and each pool worker has a unique demand accumulator.
-unsafe impl Sync for Prepare<'_> {}
-impl Prepare<'_> {
+unsafe impl Sync for Index<'_> {}
+impl Index<'_> {
     fn work(&self, worker: usize) {
         // SAFETY: one invocation per worker index.
         let demand = unsafe { &mut *self.demands[worker].get() };
@@ -134,59 +188,48 @@ impl Prepare<'_> {
             if range.fixed_extent.is_some() {
                 continue;
             }
+            let blocks = range.blocks();
+            // SAFETY: in bounds, which `index_variables` checked, and no other
+            // range has these blocks.
+            let blocks = unsafe {
+                std::slice::from_raw_parts_mut(self.blocks.add(blocks.start), blocks.len())
+            };
             let space = &self.spaces[range.kind];
-            let used = range.end - range.pointer.as_ptr() as usize;
-            let mut offset = 0;
-            for local in 0..range.count {
-                assert!(offset < used);
-                // SAFETY: each published variable allocation has an initialized header.
-                let bytes = unsafe { range.pointer.as_ptr().add(offset).cast::<usize>().read() };
-                let bin = match OldHeap::bin(range.kind, space, bytes) {
-                    Ok((bin, _)) => bin,
-                    Err(error) => {
-                        demand.error = Some(error);
-                        return;
-                    }
-                };
-                demand.bins[bin] += 1;
-                // SAFETY: this range owns this pre-reserved, previously uninitialized record.
-                unsafe {
-                    self.variables
-                        .add(range.variable_first + local)
-                        .write(VariableObject {
-                            offset: offset + space.prefix,
-                            bytes,
-                        })
-                };
-                offset += space.extent_known(bytes);
+            if let Err(error) = VariableBlock::index(range, space, blocks, &mut demand.bins) {
+                demand.error = Some(error);
+                return;
             }
-            assert_eq!(offset, used);
         }
     }
 }
-pub(super) fn prepare_variables(
-    variables: &mut Vec<VariableObject>,
-    count: usize,
+/// [`VariableBlock::index`] for all chunks of variable objects.
+pub(super) fn index_variables(
     ranges: &[ChunkRange],
     spaces: &[Space],
+    blocks: &mut [MaybeUninit<VariableBlock>],
     demands: &mut [usize],
     pool: &mut pool::Pool,
 ) -> Result<()> {
-    assert!(count <= variables.capacity());
+    let mut assigned = 0;
+    for range in ranges.iter().filter(|range| range.fixed_extent.is_none()) {
+        assert_eq!(range.block_first, assigned);
+        assigned = range.blocks().end;
+    }
+    assert_eq!(assigned, blocks.len());
     let mut locals = reserved(pool.workers())?;
     for _ in 0..pool.workers() {
         let mut bins = reserved(demands.len())?;
         bins.resize(demands.len(), 0);
         locals.push(UnsafeCell::new(Demand { bins, error: None }));
     }
-    let prepare = Prepare {
-        variables: variables.as_mut_ptr(),
+    let index = Index {
+        blocks: blocks.as_mut_ptr(),
         ranges,
         spaces,
         demands: &locals,
         range: AtomicUsize::new(0),
     };
-    pool.run(|worker| prepare.work(worker));
+    pool.run(|worker| index.work(worker));
     for local in &mut locals {
         let local = local.get_mut();
         if let Some(error) = local.error {
@@ -196,62 +239,7 @@ pub(super) fn prepare_variables(
             *total = total.checked_add(*count).ok_or(Error::AllocationTooLarge)?;
         }
     }
-    // SAFETY: every range completed its unique initialized metadata slice.
-    unsafe { variables.set_len(count) };
     Ok(())
-}
-
-struct Index<'a> {
-    blocks: *mut VariableBlock,
-    ranges: &'a [ChunkRange],
-    variables: &'a [VariableObject],
-    range: AtomicUsize,
-}
-// SAFETY: immutable variable records; disjoint bitmap slices per source range.
-unsafe impl Sync for Index<'_> {}
-impl Index<'_> {
-    fn work(&self) {
-        loop {
-            let index = self.range.fetch_add(1, Ordering::Relaxed);
-            let Some(range) = self.ranges.get(index) else {
-                return;
-            };
-            if range.fixed_extent.is_some() {
-                continue;
-            }
-            let count =
-                (range.end - range.pointer.as_ptr() as usize).div_ceil(64 * align_of::<usize>());
-            // SAFETY: the constructor assigns disjoint complete block ranges.
-            let blocks = unsafe {
-                std::slice::from_raw_parts_mut(self.blocks.add(range.variable_block_first), count)
-            };
-            for object in &self.variables[range.variable_first..range.variable_first + range.count]
-            {
-                let word = object.offset / align_of::<usize>();
-                blocks[word / 64].starts |= 1u64 << (word % 64);
-            }
-            let mut preceding = 0;
-            for block in blocks {
-                block.preceding = preceding;
-                preceding += block.starts.count_ones() as usize;
-            }
-            debug_assert_eq!(preceding, range.count);
-        }
-    }
-}
-pub(super) fn index_blocks(
-    blocks: &mut [VariableBlock],
-    ranges: &[ChunkRange],
-    variables: &[VariableObject],
-    pool: &mut pool::Pool,
-) {
-    let index = Index {
-        blocks: blocks.as_mut_ptr(),
-        ranges,
-        variables,
-        range: AtomicUsize::new(0),
-    };
-    pool.run(|_| index.work());
 }
 
 struct Queue {
@@ -308,6 +296,7 @@ struct Worker {
     labs: Vec<old::LocalAllocation>,
     used: usize,
     promoted: usize,
+    pruning_counts: pruning::Counts,
     #[cfg(feature = "trace-counts")]
     counts: TraceCounts,
 }
@@ -325,16 +314,16 @@ pub(super) struct Graph<'a> {
     _forwarded: &'a mut Forwarding,
     bits: *mut usize,
     small: *mut Option<Pointer>,
-    // Per-owner states avoid contended read-modify-write operations on packed
-    // bitmap words: 0 = untouched, 1 = copying, 2 = forwarding pointer published.
-    // The compact serial forwarding bitmap is materialized once after joining.
-    claimed: &'a [AtomicU8],
-    variables: &'a [VariableObject],
+    // A bit per object, like the forwarding bitmap in `bits`. Whoever sets it
+    // here copies the object, and then sets it there: the forwarding pointer
+    // can be read. Most visits only look at `bits`.
+    claimed: &'a [AtomicUsize],
     ranges: &'a [ChunkRange],
     range_index: &'a RangeIndex,
     spaces: &'a [Space],
     descriptors: &'static [Descriptor],
     major: bool,
+    pruning: Option<&'a Pruning<'a>>,
     scheduler: Scheduler,
     workers: Vec<UnsafeCell<Worker>>,
 }
@@ -349,18 +338,18 @@ impl<'a> Graph<'a> {
     pub fn new(
         old: &'a mut OldHeap,
         forwarded: &'a mut Forwarding,
-        variables: &'a [VariableObject],
         ranges: &'a [ChunkRange],
         range_index: &'a RangeIndex,
         spaces: &'a [Space],
         descriptors: &'static [Descriptor],
         major: bool,
+        pruning: Option<&'a Pruning<'a>>,
         pending: &mut Worklist,
         workers: usize,
-        claimed: &'a [AtomicU8],
+        claimed: &'a [AtomicUsize],
     ) -> Result<Self> {
         let old = old::ParallelOld::new(old)?;
-        debug_assert_eq!(claimed.len(), forwarded.objects);
+        debug_assert_eq!(claimed.len(), forwarded.bits.len());
         let mut locals = reserved(workers)?;
         for _ in 0..workers {
             let mut labs = reserved(old.bin_count())?;
@@ -377,6 +366,7 @@ impl<'a> Graph<'a> {
                 labs,
                 used: 0,
                 promoted: 0,
+                pruning_counts: pruning::Counts::default(),
                 #[cfg(feature = "trace-counts")]
                 counts,
             }));
@@ -395,12 +385,12 @@ impl<'a> Graph<'a> {
             small: forwarded.small.as_mut_ptr(),
             _forwarded: forwarded,
             claimed,
-            variables,
             ranges,
             range_index,
             spaces,
             descriptors,
             major,
+            pruning,
             workers: locals,
             scheduler: Scheduler {
                 queue: Mutex::new(Queue {
@@ -429,6 +419,7 @@ impl<'a> Graph<'a> {
             inner: TracerKind::Parallel(ParallelTracer {
                 graph: self,
                 worker,
+                remembered: false,
             }),
         };
         trace(&mut tracer);
@@ -438,30 +429,17 @@ impl<'a> Graph<'a> {
         let worker = unsafe { &mut *self.workers[0].get() };
         if !self.major {
             self.old
-                .seed_remembered(|work| worker.push(&self.scheduler, work));
+                .seed_remembered(|work| worker.push(&self.scheduler, work | REMEMBERED));
         }
         let count = worker.pending.len();
         self.scheduler.share(&mut worker.pending, count);
     }
     pub fn trace(&self, pool: &mut pool::Pool) {
         pool.run(|index| self.work(index));
-        let words = self.claimed.len().div_ceil(usize::BITS as usize);
-        let workers = pool.workers();
-        pool.run(|index| {
-            for word in (words * index / workers)..(words * (index + 1) / workers) {
-                let first = word * usize::BITS as usize;
-                let end = (first + usize::BITS as usize).min(self.claimed.len());
-                let mut bits = 0;
-                for object in first..end {
-                    let state = self.claimed[object].load(Ordering::Relaxed);
-                    debug_assert_ne!(state, 1, "no copying owner may remain after join");
-                    bits |= usize::from(state == 2) << (object - first);
-                }
-                // SAFETY: graph work is joined, and this job owns this disjoint
-                // bitmap word. Serial weak/drop lookup starts only after join.
-                unsafe { self.bits.add(word).write(bits) };
-            }
-        });
+        // No owner may still be copying after the join.
+        debug_assert!(self.claimed.iter().enumerate().all(|(word, claimed)| {
+            claimed.load(Ordering::Relaxed) == self.published(word).load(Ordering::Relaxed)
+        }));
     }
     fn work(&self, index: usize) {
         // SAFETY: Pool assigns this index to exactly one participating thread.
@@ -469,11 +447,14 @@ impl<'a> Graph<'a> {
         let mut active = false;
         while self.scheduler.take(&mut worker.pending, &mut active) {
             while let Some(work) = worker.pending.pop() {
-                let (pointer, bytes, kind) = self.old.trace_info(work, self.descriptors);
+                let remembered = work & REMEMBERED != 0;
+                let (pointer, bytes, kind) =
+                    self.old.trace_info(work & !REMEMBERED, self.descriptors);
                 let mut tracer = Tracer {
                     inner: TracerKind::Parallel(ParallelTracer {
                         graph: self,
                         worker,
+                        remembered,
                     }),
                 };
                 // SAFETY: this owner was exclusively claimed/marked, copied and
@@ -483,7 +464,11 @@ impl<'a> Graph<'a> {
         }
     }
 
-    pub fn finish(mut self, #[cfg(feature = "trace-counts")] counts: &mut TraceCounts) {
+    pub fn finish(
+        mut self,
+        pruning_counts: &mut pruning::Counts,
+        #[cfg(feature = "trace-counts")] counts: &mut TraceCounts,
+    ) {
         let mut used = 0;
         let mut promoted = 0;
         for worker in &mut self.workers {
@@ -491,6 +476,8 @@ impl<'a> Graph<'a> {
             self.old.return_unused(&mut worker.labs);
             used += worker.used;
             promoted += worker.promoted;
+            pruning_counts.steps += worker.pruning_counts.steps;
+            pruning_counts.requests += worker.pruning_counts.requests;
             #[cfg(feature = "trace-counts")]
             {
                 counts.visits += worker.counts.visits;
@@ -521,19 +508,29 @@ impl<'a> Graph<'a> {
             }
         }
     }
+    /// A word of the forwarding bitmap.
+    #[inline(always)]
+    fn published(&self, word: usize) -> &AtomicUsize {
+        debug_assert!(word < self.claimed.len());
+        // SAFETY: both bitmaps have the same length, and while the graph borrows
+        // the forwarding data, workers access this one only through here.
+        unsafe { AtomicUsize::from_ptr(self.bits.add(word)) }
+    }
     /// None grants this worker exclusive ownership of promotion.
+    #[inline(always)]
     fn claim(&self, object: &Located) -> Option<Pointer> {
-        let state = &self.claimed[object.index];
-        if state.load(Ordering::Acquire) == 2 {
+        let word = object.index / usize::BITS as usize;
+        let bit = 1 << (object.index % usize::BITS as usize);
+        let published = self.published(word);
+        if published.load(Ordering::Acquire) & bit != 0 {
             return Some(self.forwarded(object));
         }
-        if state
-            .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        {
+        if self.claimed[word].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
             return None;
         }
-        while state.load(Ordering::Acquire) != 2 {
+        // Another worker is copying it. Later changes of the word continue the
+        // release sequence of the one that sets this bit.
+        while published.load(Ordering::Acquire) & bit == 0 {
             std::hint::spin_loop();
         }
         Some(self.forwarded(object))
@@ -552,15 +549,38 @@ impl<'a> Graph<'a> {
                 self.small.add(object.small).write(Some(target));
             }
         }
-        self.claimed[object.index].store(2, Ordering::Release);
+        self.published(object.index / usize::BITS as usize)
+            .fetch_or(
+                1 << (object.index % usize::BITS as usize),
+                Ordering::Release,
+            );
     }
 }
 
 pub(super) struct ParallelTracer<'a> {
     graph: &'a Graph<'a>,
     worker: &'a mut Worker,
+    pub remembered: bool,
 }
-impl ParallelTracer<'_> {
+impl<'a> ParallelTracer<'a> {
+    #[inline(always)]
+    pub fn major(&self) -> bool {
+        self.graph.major
+    }
+
+    #[inline(always)]
+    pub fn pruning(&self) -> Option<&'a Pruning<'a>> {
+        self.graph.pruning
+    }
+
+    pub fn pruning_counts(&mut self) -> &mut pruning::Counts {
+        &mut self.worker.pruning_counts
+    }
+
+    pub fn claim_all_fields(&self, survivor: Pointer) -> bool {
+        self.graph.old.claim_all_fields(survivor)
+    }
+
     #[inline(always)]
     pub fn relocate(&mut self, pointer: Pointer) -> Pointer {
         #[cfg(feature = "trace-counts")]
@@ -570,12 +590,7 @@ impl ParallelTracer<'_> {
         if self.mark_old(pointer) {
             return pointer;
         }
-        let Some(object) = find(
-            self.graph.variables,
-            self.graph.ranges,
-            self.graph.range_index,
-            pointer,
-        ) else {
+        let Some(object) = find(self.graph.ranges, self.graph.range_index, pointer) else {
             return pointer;
         };
         let target = self.forward(&object, |graph, worker| {

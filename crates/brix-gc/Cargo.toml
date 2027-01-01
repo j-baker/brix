@@ -11,3 +11,11 @@ description = "Precise single-threaded generational collector"
 [features]
 # Diagnostic counters in the pointer-tracing hot path; absent in normal builds.
 trace-counts = []
+# Takes heap memory from the global allocator instead of the reserved range of
+# addresses (src/range.rs). wasm always does. For this crate alone: compressed
+# pointers (src/compressed.rs), and so the evaluator, need the range.
+global-alloc = []
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+# Maps the address range and reads its limits.
+rustix = { workspace = true, features = ["mm", "param", "process"] }

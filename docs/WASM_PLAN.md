@@ -268,7 +268,7 @@ embedder's implementation of the imports.
 | Stack depth | Runtime call-stack limits default small; brix allows 10 000 nested calls | Phase 0: configure the runtime's stack, run the corpus's deep-recursion tests and a deliberately deep case |
 | Import-from-derivation outputs | Read whole into module memory today | Measure; if it matters, mount outputs through tree handles instead |
 | Image portability | Images compiled natively probably load in wasm (32-bit offsets, little-endian, fingerprint includes node size) but this is inferred | Phase 5 test: load a native image in the module, else compile in the module |
-| GC defaults | The facade's default first-cycle threshold is 4 GiB, which on wasm32 saturates and never triggers | The module sets its own thresholds; tune in phase 0 |
+| GC defaults | The facade's default first-cycle threshold is 2 GiB, half of what wasm32 can address | The module sets its own thresholds; tune in phase 0 |
 
 If phase 0 says the memory cap or the speed is not acceptable, the
 refactor in phases 1 to 4 is still the right shape: the same `Platform`

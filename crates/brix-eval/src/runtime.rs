@@ -324,36 +324,10 @@ mod arena {
     }
 }
 
-/// Read-mostly permanent metadata. Fat pointers (slices and closure trait
-/// objects) otherwise require AtomicCell's fallback lock. Publish an immutable
-/// arena snapshot through one native atomic pointer instead. Old snapshots are
-/// reclaimed with the metadata arena, so readers need no lock or refcount.
-#[cfg(not(brix_parallel))]
-#[repr(transparent)]
-pub(crate) struct Published<'a, T: Copy + Default> {
-    value: std::cell::Cell<T>,
-    arena: std::marker::PhantomData<&'a Bump>,
-}
-#[cfg(not(brix_parallel))]
-impl<'a, T: Copy + Default> Published<'a, T> {
-    pub fn new(value: T, _: &'a Bump) -> Self {
-        Self {
-            value: std::cell::Cell::new(value),
-            arena: std::marker::PhantomData,
-        }
-    }
-    pub fn empty(arena: &'a Bump) -> Self {
-        Self::new(T::default(), arena)
-    }
-    #[inline]
-    pub fn get(&self) -> T {
-        self.value.get()
-    }
-    #[inline]
-    pub fn set(&self, value: T) {
-        self.value.set(value);
-    }
-}
+/// A read-mostly table. Fat pointers (slices) otherwise require AtomicCell's
+/// fallback lock. Publish an immutable arena snapshot through one native atomic
+/// pointer instead. Old snapshots are reclaimed with the metadata arena, so
+/// readers need no lock or refcount.
 #[cfg(brix_parallel)]
 pub(crate) struct Published<'a, T: Copy + Default> {
     value: std::sync::atomic::AtomicPtr<T>,
@@ -365,13 +339,6 @@ impl<'a, T: Copy + Default> Published<'a, T> {
     pub fn empty(arena: &'a Bump) -> Self {
         Self {
             value: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
-            arena,
-            payload: std::marker::PhantomData,
-        }
-    }
-    pub fn new(value: T, arena: &'a Bump) -> Self {
-        Self {
-            value: std::sync::atomic::AtomicPtr::new(arena.alloc(value)),
             arena,
             payload: std::marker::PhantomData,
         }

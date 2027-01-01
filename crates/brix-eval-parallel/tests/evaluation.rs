@@ -462,10 +462,9 @@ fn stream_stops_admission_and_survives_panicking_callbacks() {
     }
 }
 
-/// Mutators log no write barriers until something has been promoted. Workers
-/// that attach after that must log: here each stores a freshly allocated list
-/// into a cell of the old generation, and minor collections, which trace only
-/// logged old owners, follow.
+/// Workers log writes to old objects only, and no worker's own heap has any.
+/// Here each stores a freshly allocated list into a cell of the old generation,
+/// and minor collections, which trace only logged old owners, follow.
 #[test]
 fn late_workers_record_young_values_stored_into_old_cells() {
     let arena = Arena::new();
@@ -520,4 +519,44 @@ fn late_workers_record_young_values_stored_into_old_cells() {
             format!("[{}]", expected.join(",")).into_bytes()
         );
     }
+}
+
+/// The sum of what finished workers left in their nurseries and what collections
+/// saw, however many of them there were.
+#[test]
+fn allocated_bytes_do_not_depend_on_when_collections_happen() {
+    const WORKERS: usize = 4;
+    const STRINGS: usize = 2000;
+    let allocated = |threshold_bytes| {
+        let arena = Arena::new();
+        let host = NullHost;
+        let config = Config {
+            eval_cores: WORKERS as u32,
+            ..Config::default()
+        };
+        let evaluator = Evaluator::new(&arena, config, &host);
+        let gc = GcConfig {
+            threshold_bytes,
+            chunk_bytes: 4096,
+            ..GcConfig::default()
+        };
+        let mut ev = GcEvaluator::new(evaluator, gc).unwrap();
+        let before = ev.allocated_bytes();
+        for result in ev.evaluate_many(WORKERS, |cx, _| {
+            (0..STRINGS).try_for_each(|_| cx.string(&[b'x'; 512]).map(drop))
+        }) {
+            result.unwrap();
+        }
+        let collections = ev.gc_stats().collections;
+        (ev.allocated_bytes() - before, collections)
+    };
+    let (never_collected, none) = allocated(1 << 30);
+    let (collected, many) = allocated(64 << 10);
+    assert_eq!(none, 0);
+    assert!(many > 10, "{many} collections");
+    assert!(never_collected >= WORKERS * STRINGS * 512);
+    assert!(
+        collected.abs_diff(never_collected) <= never_collected / 100,
+        "{collected} bytes with collections, {never_collected} without"
+    );
 }

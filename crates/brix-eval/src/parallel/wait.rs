@@ -249,8 +249,6 @@ impl WaitRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parallel::publication::{Claim, Publication};
-    use std::sync::Barrier;
 
     #[test]
     fn detects_self_and_cross_worker_cycles() {
@@ -335,36 +333,6 @@ mod tests {
         let reverse = registry.register(b, a, || true).unwrap().unwrap();
         registry.cancel();
         reverse.wait().unwrap();
-    }
-
-    #[test]
-    fn completion_racing_registration_and_parking() {
-        let a = WorkerId::from_index(0);
-        let b = WorkerId::from_index(1);
-        let registry = WaitRegistry::new(2);
-        let barrier = Barrier::new(2);
-        // Reuse the OS threads to exercise both sides of the registration race.
-        let cell = Publication::suspended(0);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                for _ in 0..2000 {
-                    barrier.wait();
-                    if let Some(ticket) = registry.register(b, a, || cell.mark_awaited(a)).unwrap()
-                    {
-                        ticket.wait().unwrap();
-                    }
-                    barrier.wait();
-                }
-            });
-            for _ in 0..2000 {
-                assert_eq!(cell.claim(a), Claim::Acquired);
-                barrier.wait();
-                if cell.abandon(a, 0) {
-                    registry.notify(a);
-                }
-                barrier.wait();
-            }
-        });
     }
 
     #[test]

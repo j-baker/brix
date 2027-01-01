@@ -1000,7 +1000,7 @@ mod tests {
                 steady_threshold_bytes: None,
                 trace_collections: false,
                 threshold_bytes: 128,
-                stress: false,
+                ..Config::default()
             },
             &HEAP_DESCRIPTORS,
         )

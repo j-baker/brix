@@ -779,7 +779,7 @@ fn flake_attr(ev: &Evaluator<'_>, value: FlakeValue, pos: SrcPos) -> brix_flake:
         value,
         pos: FlakePos {
             shown,
-            handle: pos.0,
+            handle: pos.to_bits(),
         },
     }
 }
@@ -794,7 +794,7 @@ fn read_flake_error(ev: &Evaluator<'_>, e: &brix_flake::Error) -> brix_eval::Err
     let err = ev.error(ErrorKind::Eval, e.message());
     // The evaluator keeps traces innermost first.
     for (pos, trace) in e.traces_at().into_iter().rev() {
-        err.add_trace(pos.and_then(|p| ev.position(SrcPos(p.handle))), trace);
+        err.add_trace(pos.and_then(|p| ev.position(SrcPos::from_bits(p.handle))), trace);
     }
     err
 }
@@ -1083,6 +1083,7 @@ mod tests {
         config.gc.stress = true;
         config.gc.chunk_bytes = 256;
         config.gc.threshold_bytes = 1024;
+        config.gc.major_threshold_bytes = None;
         let cache = tempfile::tempdir().unwrap();
         config.fetch.cache_dir = Some(cache.path().to_owned());
         config.fetch.flake_registry.clear();

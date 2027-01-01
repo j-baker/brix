@@ -6,12 +6,11 @@ use super::*;
 pub(super) struct Scratch {
     pub bits: Vec<usize>,
     pub small: Vec<Option<Pointer>>,
-    pub variables: Vec<VariableObject>,
     pub ranges: Vec<ChunkRange>,
     pub slots: Vec<usize>,
     pub blocks: Vec<VariableBlock>,
     #[cfg(not(target_family = "wasm"))]
-    pub claimed: Vec<std::sync::atomic::AtomicU8>,
+    pub claimed: Vec<std::sync::atomic::AtomicUsize>,
 }
 
 impl Scratch {
@@ -23,12 +22,10 @@ impl Scratch {
 
     pub fn retain(&mut self) {
         let mut remaining = Self::MAX_BYTES;
-        // Variable records are the largest fully overwritten buffer. Retain
-        // them first, then the parallel claim array and object-start bitmap.
-        retain_buffer(&mut self.variables, &mut remaining);
+        // The largest first.
+        retain_buffer(&mut self.blocks, &mut remaining);
         #[cfg(not(target_family = "wasm"))]
         retain_buffer(&mut self.claimed, &mut remaining);
-        retain_buffer(&mut self.blocks, &mut remaining);
         retain_buffer(&mut self.bits, &mut remaining);
         retain_buffer(&mut self.small, &mut remaining);
         retain_buffer(&mut self.slots, &mut remaining);
@@ -37,14 +34,13 @@ impl Scratch {
 
     #[cfg(test)]
     fn capacity_bytes(&self) -> usize {
-        let total = self.variables.capacity() * size_of::<VariableObject>()
-            + self.blocks.capacity() * size_of::<VariableBlock>()
+        let total = self.blocks.capacity() * size_of::<VariableBlock>()
             + self.bits.capacity() * size_of::<usize>()
             + self.small.capacity() * size_of::<Option<Pointer>>()
             + self.slots.capacity() * size_of::<usize>()
             + self.ranges.capacity() * size_of::<ChunkRange>();
         #[cfg(not(target_family = "wasm"))]
-        let total = total + self.claimed.capacity();
+        let total = total + self.claimed.capacity() * size_of::<usize>();
         total
     }
 }
@@ -164,7 +160,7 @@ mod tests {
             .unwrap();
             // SAFETY: these callbacks touch no shared state.
             unsafe { heap.enable_parallel_tracing() };
-            let mut first_variables = std::ptr::null();
+            let mut first_blocks = std::ptr::null();
             for (cycle, count) in [64, 16, 96, 4, 64].into_iter().enumerate() {
                 let mut roots = Vec::new();
                 let mut weak = None;
@@ -232,13 +228,13 @@ mod tests {
                     assert_eq!(unsafe { root.as_ptr().read() }, value);
                 }
                 assert!(heap.scratch.capacity_bytes() <= Scratch::MAX_BYTES);
-                assert!(heap.scratch.variables.is_empty());
+                assert!(heap.scratch.blocks.is_empty());
                 if cycle == 0 {
-                    first_variables = heap.scratch.variables.as_ptr();
+                    first_blocks = heap.scratch.blocks.as_ptr();
                 } else if cycle == 1 {
                     assert_eq!(
-                        heap.scratch.variables.as_ptr(),
-                        first_variables,
+                        heap.scratch.blocks.as_ptr(),
+                        first_blocks,
                         "the second collection must reuse variable-record storage"
                     );
                 }

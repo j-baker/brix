@@ -19,6 +19,37 @@ use crate::symbol::Symbol;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct NodeId(pub u32);
 
+/// An `Option<NodeId>` in four bytes instead of eight, for nodes: it keeps a
+/// [`Node`] at 24 bytes, and there are millions of them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct OptionalNode(u32);
+
+impl OptionalNode {
+    pub const NONE: Self = Self(u32::MAX);
+
+    pub fn get(self) -> Option<NodeId> {
+        (self != Self::NONE).then_some(NodeId(self.0))
+    }
+
+    pub fn is_some(self) -> bool {
+        self != Self::NONE
+    }
+}
+
+impl From<Option<NodeId>> for OptionalNode {
+    fn from(node: Option<NodeId>) -> Self {
+        let Some(node) = node else { return Self::NONE };
+        assert!(node.0 != u32::MAX, "no file has this many nodes");
+        Self(node.0)
+    }
+}
+
+impl std::fmt::Debug for OptionalNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
 /// Index into [`Code::strings`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LitId(pub u32);
@@ -130,7 +161,7 @@ pub struct AttrSet {
 pub struct Formal {
     pub pos: Pos,
     pub name: Symbol,
-    pub default: Option<NodeId>,
+    pub default: OptionalNode,
 }
 
 #[derive(Clone, Debug)]
@@ -181,7 +212,7 @@ pub enum Node {
         subject: NodeId,
         /// Range in [`Code::attr_names`].
         path: Range,
-        default: Option<NodeId>,
+        default: OptionalNode,
     },
     HasAttr {
         subject: NodeId,
@@ -211,7 +242,7 @@ pub enum Node {
         /// from this one's, or 0 if there is none. (`ExprWith::prevWith`.)
         prev_with: u32,
         /// The enclosing `with`. (`ExprWith::parentWith`.)
-        parent_with: Option<NodeId>,
+        parent_with: OptionalNode,
     },
     If {
         pos: Pos,
@@ -239,6 +270,8 @@ pub enum Node {
     },
     CurPos(Pos),
 }
+
+const _: () = assert!(std::mem::size_of::<Node>() == 24 && std::mem::size_of::<Formal>() == 12);
 
 /// Where a piece of code came from, for positions in messages.
 #[derive(Clone, Debug, PartialEq, Eq)]

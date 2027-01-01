@@ -8,9 +8,12 @@ repository.workspace = true
 description = "Nix store primitives for brix: hashes, store paths, derivations, NAR and the virtual store"
 
 [features]
-default = ["std-fs"]
+default = ["std-fs", "compress"]
 # A SourceAccessor over the real file system. Off for wasm targets.
 std-fs = ["dep:rustix"]
+# Compress the derivations the virtual store holds. zstd is C, so off for
+# wasm targets, where they are kept as plain text.
+compress = ["dep:zstd"]
 
 [dependencies]
 bstr.workspace = true
@@ -21,6 +24,7 @@ digest = "0.10"
 md-5 = "0.10"
 sha1 = "0.10"
 sha2 = "0.10"
+zstd = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # `O_NOFOLLOW` for opening files without following a final symlink.

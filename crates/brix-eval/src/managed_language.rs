@@ -4,8 +4,9 @@
 //! services. Its evaluation entry points are never called by this engine.
 #![allow(dead_code)]
 
-use crate::runtime::cell::{Cell, RefCell};
+use crate::runtime::cell::RefCell;
 use crate::runtime::rc::Rc;
+#[cfg(brix_parallel)]
 use crate::runtime::Published;
 use std::collections::HashMap;
 
@@ -15,31 +16,15 @@ use crate::ir::{AttrKind, AttrName, BinOp, Node, NodeId, Origin, VarRef};
 use crate::managed_bindings as bindings;
 use crate::managed_eval::{allocation, Code, Machine};
 use crate::managed_heap::{
-    BindingsRoot, CellRoot, ContextInput, EnvRoot, FlatLazyPlan, FlatThunkPlan, LazyAttr,
-    LazyAttrSource, RootedAttr, Roots, ThunkAttr, ValueRoot, ValueView,
+    BindingsRoot, CellRoot, EnvRoot, FlatLazyPlan, FlatThunkPlan, LazyAttr, LazyAttrSource,
+    RootedAttr, Roots, ThunkAttr, ValueRoot, ValueView,
 };
 use crate::symbol::{sym, Symbol};
-use crate::value::{ContextElem, Env, GlobalNode, SrcPos, Value, ValueRef};
+use crate::value::{Env, GlobalNode, SrcPos, Value, ValueRef};
 use crate::{Evaluator, Result};
 
-#[cfg(not(brix_parallel))]
-type Eval<'a> = &'a (dyn for<'r, 'h, 'e> Fn(
-    &Language<'a>,
-    &mut Machine<'h>,
-    &Roots<'r, 'h>,
-    EnvRoot<'e, 'h>,
-) -> Result<ValueRoot<'r, 'h>>
-         + 'a);
-#[cfg(brix_parallel)]
-type Eval<'a> = &'a (dyn for<'r, 'h, 'e> Fn(
-    &Language<'a>,
-    &mut Machine<'h>,
-    &Roots<'r, 'h>,
-    EnvRoot<'e, 'h>,
-) -> Result<ValueRoot<'r, 'h>>
-         + Send
-         + Sync
-         + 'a);
+mod compiled;
+use compiled::{CodeTable, CompiledLambda, Eval};
 
 /// Builtins a background spark leaves to the ordered consumer: those whose
 /// output the user sees in evaluation order, and those that fetch. Builds
@@ -95,29 +80,9 @@ enum Lazy {
     Thunk(NodeId),
 }
 
-type ClosureSlots<'a> = &'a [Published<'a, Option<Eval<'a>>>];
-
-/// Immutable code metadata, shared by every heap instance of a lambda. The
-/// body stays lazy until argument matching succeeds on the first call.
-struct LambdaDispatch<'a> {
-    code: &'a LinkedCode<'a>,
-    definition: &'a crate::code::Lambda<'a>,
-    body: Published<'a, Option<Eval<'a>>>,
-}
-
-type LambdaDispatchSlots<'a> = &'a [Cell<Option<&'a LambdaDispatch<'a>>>];
-
 pub(crate) struct Language<'a> {
     legacy: Evaluator<'a>,
-    // Only file-base pages have entries; a file's slots cover its actual nodes,
-    // not the unused tail of its global node pages. Both levels are arena-stable.
-    closures: Published<'a, &'a [Published<'a, ClosureSlots<'a>>]>,
-    // Direct GlobalNode pages alias slices of the existing per-file closure
-    // slots. They add no per-node evaluator storage and remain arena-stable.
-    thunk_dispatch: Published<'a, &'a [Published<'a, ClosureSlots<'a>>]>,
-    // GlobalNode pages point directly at prepared lambda descriptors. Pages
-    // are allocated only on demand; descriptors and slot slices never move.
-    lambda_dispatch: Published<'a, &'a [Published<'a, LambdaDispatchSlots<'a>>]>,
+    compiled: CodeTable<'a>,
     literal_ids: RefCell<HashMap<u32, LiteralId>>,
     primops: RefCell<Vec<Primop<'a>>>,
     // Every call of a builtin reads its entry. The parallel build reads an
@@ -135,12 +100,11 @@ pub(crate) struct Language<'a> {
 
 impl<'a> Language<'a> {
     pub fn new(legacy: Evaluator<'a>) -> Self {
+        #[cfg(brix_parallel)]
         let arena = legacy.code_bump;
         Self {
             legacy,
-            closures: Published::empty(arena),
-            thunk_dispatch: Published::empty(arena),
-            lambda_dispatch: Published::empty(arena),
+            compiled: CodeTable::default(),
             literal_ids: RefCell::new(HashMap::new()),
             primops: RefCell::new(Vec::new()),
             #[cfg(brix_parallel)]
@@ -190,6 +154,14 @@ impl<'a> Language<'a> {
 
     pub fn legacy(&self) -> &Evaluator<'a> {
         &self.legacy
+    }
+
+    pub fn code_memory(&self) -> crate::CodeMemory {
+        let mut memory = crate::CodeMemory::default();
+        self.legacy.for_each_code(|code| memory.add(code));
+        (memory.slots, memory.compiled) = self.compiled.slots();
+        memory.compiled_bytes = self.compiled.used_bytes();
+        memory
     }
 
     pub fn eval_str<'r, 'h>(
@@ -257,7 +229,7 @@ impl<'a> Language<'a> {
         // closures share it; each nested call/force and builtin loop maintains
         // its own bounded frame. No temporary roots survive this evaluation.
         roots.with_roots(|temporary| {
-            eval(self, machine, temporary, env).map(|value| roots.copy(value))
+            eval.run(self, machine, temporary, env).map(|value| roots.copy(value))
         })
     }
 
@@ -292,6 +264,9 @@ impl<'a> Language<'a> {
         if let Some(env) = &machine.base_env {
             return Ok(roots.copy(env.root()));
         }
+        // Every closure in the heap comes from the code loaded here, and none
+        // has run yet.
+        machine.heap.follow_code(&self.legacy);
         let mut importer = Importer {
             language: self,
             machine,
@@ -360,25 +335,21 @@ impl<'a> Language<'a> {
         id: LiteralId,
     ) -> Result<CellRoot<'r, 'h>> {
         let global = code.node_base + node.0;
-        let value = code.consts[node.0 as usize]
-            .expect("literal has a constant")
-            .get();
-        let mut importer = Importer {
-            language: self,
-            machine,
-            roots,
-            cells: HashMap::new(),
-            envs: HashMap::new(),
+        let heap = &mut machine.heap;
+        let value = match *code.node(node) {
+            Node::Int(value) => roots.int(value),
+            Node::Float(value) => roots.float(value),
+            Node::Str(text) => allocation(heap.string(roots, code.string(text)))?,
+            Node::Path { lit, .. } => {
+                let accessor = self.legacy.root_accessor;
+                let value = allocation(heap.path(roots, accessor, code.string(lit)))?;
+                heap.set_path_literal(value, GlobalNode(global));
+                value
+            }
+            _ => unreachable!("only literals have literal numbers"),
         };
-        let value = importer.value(value)?;
-        if matches!(code.node(node), Node::Path { .. }) {
-            importer
-                .machine
-                .heap
-                .set_path_literal(value, GlobalNode(global));
-        }
-        let cell = allocation(importer.machine.heap.cell(roots, value))?;
-        let cache = &mut importer.machine.literals;
+        let cell = allocation(machine.heap.cell(roots, value))?;
+        let cache = &mut machine.literals;
         let index = id.0 as usize;
         if cache.len() <= index {
             let len = allocation(
@@ -388,7 +359,7 @@ impl<'a> Language<'a> {
             )?;
             cache.resize_with(len, || None);
         }
-        cache[index] = Some(importer.machine.heap.persist(cell));
+        cache[index] = Some(machine.heap.persist(cell));
         Ok(cell)
     }
 
@@ -419,7 +390,10 @@ impl<'a> Language<'a> {
             machine,
             roots,
             cells: HashMap::new(),
-            envs: HashMap::new(),
+            // A closure has to share the rooted base environment. Collections
+            // do not know that it needs anything of a copy (see
+            // `code::free_variables`).
+            envs: HashMap::from([(self.legacy.base_env.slots().as_ptr().cast(), env)]),
         };
         importer.cell(old)
     }
@@ -503,7 +477,7 @@ impl<'a> Language<'a> {
                 for (_, formal) in formals.in_id_order() {
                     match m.heap.bindings_view(args).get(formal.name) {
                         Some(attr) => attrs.push(attr.root(r)),
-                        None if formal.default.is_none() => return Err(self.legacy.error_at(ErrorKind::MissingArgument, msg!("cannot evaluate a function that has an argument without a value ('", self.legacy.symbol_ident(formal.name), "')\nNix attempted to evaluate a function as a top level expression; in\nthis case it must have its arguments supplied either by default\nvalues, or passed explicitly with '--arg' or '--argstr'. See\nhttps://nix.dev/manual/nix/stable/language/syntax.html#functions."), self.legacy.src_pos(code, formal.pos))),
+                        None if !formal.default.is_some() => return Err(self.legacy.error_at(ErrorKind::MissingArgument, msg!("cannot evaluate a function that has an argument without a value ('", self.legacy.symbol_ident(formal.name), "')\nNix attempted to evaluate a function as a top level expression; in\nthis case it must have its arguments supplied either by default\nvalues, or passed explicitly with '--arg' or '--argstr'. See\nhttps://nix.dev/manual/nix/stable/language/syntax.html#functions."), self.legacy.src_pos(code, formal.pos))),
                         None => {},
                     }
                 }
@@ -546,162 +520,66 @@ impl<'a> Language<'a> {
             + crate::runtime::ThreadSafe
             + 'a,
     {
-        self.legacy.code_bump.alloc(function)
+        self.compiled.closure(function)
     }
 
     #[inline]
     fn compiled(&self, code: &'a LinkedCode<'a>, node: NodeId, depth: u32) -> Eval<'a> {
-        let page = (code.node_base >> crate::code::NODE_PAGE_BITS) as usize;
-        if let Some(file) = self.closures.get().get(page) {
-            if let Some(slot) = file.get().get(node.0 as usize) {
-                if let Some(eval) = slot.get() {
-                    return eval;
-                }
-            }
+        match self.compiled.get(GlobalNode(code.node_base + node.0)) {
+            Some(eval) => eval,
+            None => self.compile_uncached(code, node, depth),
         }
-        self.compile_uncached(code, node, depth)
     }
 
+    /// The closure of a node that only its number is known of: that of a thunk
+    /// or of a function.
     #[inline]
-    fn thunk_dispatch(&self, node: GlobalNode) -> Eval<'a> {
-        let page = (node.0 >> crate::code::NODE_PAGE_BITS) as usize;
-        let offset = (node.0 & ((1 << crate::code::NODE_PAGE_BITS) - 1)) as usize;
-        if let Some(page) = self.thunk_dispatch.get().get(page) {
-            if let Some(slot) = page.get().get(offset) {
-                if let Some(eval) = slot.get() {
-                    return eval;
-                }
-            }
+    fn compiled_global(&self, node: GlobalNode) -> Eval<'a> {
+        match self.compiled.get(node) {
+            Some(eval) => eval,
+            None => self.compile_global(node),
         }
-        self.prepare_thunk_dispatch(node)
     }
 
     #[cold]
     #[inline(never)]
-    fn prepare_thunk_dispatch(&self, node: GlobalNode) -> Eval<'a> {
-        let _metadata = self.legacy.metadata_gate.lock();
-        let (code, local) = self.legacy.resolve_node(node);
-        // Use the same lazy compilation path as before. A strict parent may
-        // already have compiled this slot with its stack-growth wrapper.
-        let eval = self.compiled(code, local, 0);
-        let page_size = 1usize << crate::code::NODE_PAGE_BITS;
-        let page_index = (node.0 >> crate::code::NODE_PAGE_BITS) as usize;
-        let mut pages = self.thunk_dispatch.get();
-        if page_index >= pages.len() {
-            let previous = pages;
-            pages = self.legacy.code_bump.alloc_slice_fill_with(
-                (page_index + 1).next_power_of_two(),
-                |index| {
-                    Published::new(
-                        previous.get(index).map_or(&[][..], Published::get),
-                        self.legacy.code_bump,
-                    )
-                },
-            );
-            self.thunk_dispatch.set(pages);
-        }
-        // Compilation publishes the file's complete slot array before any
-        // recursive compilation. Its arena allocation never moves, even when
-        // either page table grows. Future strict compilation is visible here.
-        let file_page = (code.node_base >> crate::code::NODE_PAGE_BITS) as usize;
-        let slots = self.closures.get()[file_page].get();
-        let first = page_index * page_size - code.node_base as usize;
-        let end = (first + page_size).min(slots.len());
-        pages[page_index].set(&slots[first..end]);
-        eval
+    fn compile_global(&self, node: GlobalNode) -> Eval<'a> {
+        // Only here: no page of the table holds this node, so the fast path
+        // cannot find it and need not ask.
+        assert!(
+            node != crate::managed_heap::DEAD_SLOT_NODE,
+            "{}",
+            crate::managed_heap::DEAD_SLOT_READ
+        );
+        let (code, node) = self.legacy.resolve_node(node);
+        self.compile_uncached(code, node, 0)
     }
 
+    /// What calls of a function need: `node` is that of its lambda expression.
     #[inline]
-    fn lambda_dispatch(&self, node: GlobalNode) -> &'a LambdaDispatch<'a> {
-        let page = (node.0 >> crate::code::NODE_PAGE_BITS) as usize;
-        let offset = (node.0 & ((1 << crate::code::NODE_PAGE_BITS) - 1)) as usize;
-        if let Some(page) = self.lambda_dispatch.get().get(page) {
-            if let Some(slot) = page.get().get(offset) {
-                if let Some(dispatch) = slot.get() {
-                    return dispatch;
-                }
-            }
-        }
-        self.prepare_lambda_dispatch(node)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn prepare_lambda_dispatch(&self, node: GlobalNode) -> &'a LambdaDispatch<'a> {
-        let _metadata = self.legacy.metadata_gate.lock();
-        let (code, definition) = self.legacy.lambda_def(node);
-        let page_size = 1usize << crate::code::NODE_PAGE_BITS;
-        let page_index = (node.0 >> crate::code::NODE_PAGE_BITS) as usize;
-        let mut pages = self.lambda_dispatch.get();
-        if page_index >= pages.len() {
-            let previous = pages;
-            pages = self.legacy.code_bump.alloc_slice_fill_with(
-                (page_index + 1).next_power_of_two(),
-                |index| {
-                    Published::new(
-                        previous.get(index).map_or(&[][..], Published::get),
-                        self.legacy.code_bump,
-                    )
-                },
-            );
-            self.lambda_dispatch.set(pages);
-        }
-        let page = &pages[page_index];
-        let mut slots = page.get();
-        if slots.is_empty() {
-            // Files begin on global-node page boundaries. Only their final
-            // page can be partial, and no unused tail slots are allocated.
-            let first = page_index * page_size - code.node_base as usize;
-            let len = (code.nodes.len() - first).min(page_size);
-            slots = self
-                .legacy
-                .code_bump
-                .alloc_slice_fill_with(len, |_| Cell::new(None));
-            page.set(slots);
-        }
-        let dispatch = self.legacy.code_bump.alloc(LambdaDispatch {
-            code,
-            definition,
-            body: Published::empty(self.legacy.code_bump),
+    fn compiled_lambda(&self, node: GlobalNode) -> &CompiledLambda<'a> {
+        debug_assert!({
+            let (code, node) = self.legacy.resolve_node(node);
+            matches!(code.node(node), Node::Lambda(_))
         });
-        slots[node.0 as usize & (page_size - 1)].set(Some(dispatch));
-        dispatch
+        // SAFETY: function values are made only from `Node::Lambda`, by
+        // `CompiledLambda` itself and by `Importer`, and `compile_node` gives
+        // such a node this kind of closure.
+        #[allow(unsafe_code)]
+        unsafe {
+            self.compiled_global(node).lambda()
+        }
     }
 
-    // Publish each file's array before recursive compilation, so strict children
-    // fill the same slots. Page-table growth copies only stable slice pointers;
-    // previously returned slot references survive both growth and recursion.
+    // The slot exists before its node is compiled, so strict children fill the
+    // slots of the same pages on the way.
     #[cold]
     #[inline(never)]
     fn compile_uncached(&self, code: &'a LinkedCode<'a>, node: NodeId, depth: u32) -> Eval<'a> {
         let _metadata = self.legacy.metadata_gate.lock();
-        let page = (code.node_base >> crate::code::NODE_PAGE_BITS) as usize;
-        let mut pages = self.closures.get();
-        if page >= pages.len() {
-            let previous = pages;
-            pages = self.legacy.code_bump.alloc_slice_fill_with(
-                (page + 1).next_power_of_two(),
-                |index| {
-                    Published::new(
-                        previous.get(index).map_or(&[][..], Published::get),
-                        self.legacy.code_bump,
-                    )
-                },
-            );
-            self.closures.set(pages);
-        }
-        let file = &pages[page];
-        let mut slots = file.get();
-        if slots.is_empty() {
-            slots = self
-                .legacy
-                .code_bump
-                .alloc_slice_fill_with(code.nodes.len(), |_| {
-                    Published::empty(self.legacy.code_bump)
-                });
-            file.set(slots);
-        }
-        let slot = &slots[node.0 as usize];
+        let slot = self
+            .compiled
+            .slot(code, GlobalNode(code.node_base + node.0));
         // Another worker may have compiled this slot while we waited on the
         // metadata gate. Reuse its canonical closure and stack wrapper.
         if let Some(eval) = slot.get() {
@@ -710,16 +588,19 @@ impl<'a> Language<'a> {
         let eval = self
             .legacy
             .with_stack(|| self.compile_node(code, node, depth));
-        let eval: Eval<'a> = if depth > 0 && depth % 8 == 0 {
+        // A lambda expression needs no stack to evaluate, and calls look for its
+        // own closure here, not for a wrapper.
+        let wrap = depth > 0 && depth % 8 == 0 && !matches!(code.node(node), Node::Lambda(_));
+        let eval = if wrap {
             self.mk(move |language, machine, roots, env| {
                 language
                     .legacy
-                    .with_stack(|| eval(language, machine, roots, env))
+                    .with_stack(|| eval.run(language, machine, roots, env))
             })
         } else {
             eval
         };
-        slot.set(Some(eval));
+        slot.set(eval);
         eval
     }
 
@@ -733,9 +614,11 @@ impl<'a> Language<'a> {
                 let id = self.literal_id(code, node);
                 self.mk(move |l, m, r, _| l.literal(m, r, code, node, id))
             }
-            Node::Lambda(_) => self.mk(move |_, m, r, env| {
-                Ok(m.heap.lambda(r, env, GlobalNode(code.node_base + node.0)))
-            }),
+            Node::Lambda(lambda) => self.compiled.lambda(
+                code,
+                code.lambda(lambda),
+                GlobalNode(code.node_base + node.0),
+            ),
             Node::Var {
                 pos,
                 var: VarRef::Env { level, displ },
@@ -772,9 +655,10 @@ impl<'a> Language<'a> {
             } => {
                 let subject = strict(subject);
                 let pos = sp(pos);
+                let default = default.get();
                 match (code.attr_names_in(path), default) {
                     (&[AttrName::Static(name)], None) => self.mk(move |l, m, r, env| {
-                        let value = subject(l, m, r, env)?;
+                        let value = subject.run(l, m, r, env)?;
                         let attr = match m.heap.view(value) {
                             ValueView::Attrs(set) => {
                                 let attr = m.heap.lookup_attribute(set, name);
@@ -793,10 +677,10 @@ impl<'a> Language<'a> {
                         let Some(attr) = attr else {
                             return l.select(m, r, code, env, value, pos, path, None);
                         };
-                        let attribute_pos = attr.pos;
                         if m.heap.is_whnf_view(attr.value) {
                             Ok(m.heap.value_from_view(r, attr.value))
                         } else {
+                            let attribute_pos = attr.pos();
                             let cell = attr.value.root(r);
                             l.force(m, r, cell, attribute_pos.or(pos))
                                 .inspect_err(|error| {
@@ -805,7 +689,7 @@ impl<'a> Language<'a> {
                         }
                     }),
                     _ => self.mk(move |l, m, r, env| {
-                        let value = subject(l, m, r, env)?;
+                        let value = subject.run(l, m, r, env)?;
                         l.select(m, r, code, env, value, pos, path, default)
                     }),
                 }
@@ -814,11 +698,11 @@ impl<'a> Language<'a> {
                 let subject = strict(subject);
                 let pos = sp(code.pos_of(node));
                 self.mk(move |l, m, r, env| {
-                    let value = subject(l, m, r, env)?;
+                    let value = subject.run(l, m, r, env)?;
                     l.has_attr(m, r, code, env, value, pos, path)
                 })
             }
-            Node::Attrs(id) => self.compile_attrs(code, id),
+            Node::Attrs(id) => self.compile_attrs(code, node, id),
             Node::List { elems } if elems.is_empty() => self.mk(|_, machine, roots, _| {
                 let cell = machine
                     .empty_list
@@ -854,7 +738,7 @@ impl<'a> Language<'a> {
                     [a] => {
                         let a = *a;
                         self.mk(move |l, m, r, env| {
-                            let fun = fun(l, m, r, env)?;
+                            let fun = fun.run(l, m, r, env)?;
                             let arg = l.lazy_cell(m, r, code, env, a)?;
                             l.call_value(m, r, fun, &[arg], pos)
                         })
@@ -862,14 +746,14 @@ impl<'a> Language<'a> {
                     [a, b] => {
                         let (a, b) = (*a, *b);
                         self.mk(move |l, m, r, env| {
-                            let fun = fun(l, m, r, env)?;
+                            let fun = fun.run(l, m, r, env)?;
                             let a = l.lazy_cell(m, r, code, env, a)?;
                             let b = l.lazy_cell(m, r, code, env, b)?;
                             l.call_value(m, r, fun, &[a, b], pos)
                         })
                     }
                     _ => self.mk(move |l, m, r, env| {
-                        let fun = fun(l, m, r, env)?;
+                        let fun = fun.run(l, m, r, env)?;
                         let args = plans
                             .iter()
                             .map(|p| l.lazy_cell(m, r, code, env, *p))
@@ -895,7 +779,7 @@ impl<'a> Language<'a> {
                             l.lazy_cell(m, r, code, kind.choose(frame, env, inherited), plan)?;
                         m.heap.env_set(frame, i, value);
                     }
-                    body(l, m, r, frame)
+                    body.run(l, m, r, frame)
                 })
             }
             Node::With { attrs, body, .. } => {
@@ -904,7 +788,7 @@ impl<'a> Language<'a> {
                 self.mk(move |l, m, r, env| {
                     let cell = l.lazy_cell(m, r, code, env, plan)?;
                     let frame = allocation(m.heap.env(r, Some(env), &[cell]))?;
-                    body(l, m, r, frame)
+                    body.run(l, m, r, frame)
                 })
             }
             Node::If {
@@ -918,12 +802,12 @@ impl<'a> Language<'a> {
                 let then_ = strict(then_);
                 let else_ = strict(else_);
                 self.mk(move |l, m, r, env| {
-                    let result = cond(l, m, r, env)
+                    let result = cond.run(l, m, r, env)
                         .map_err(|e| l.traced(e, pos, "while evaluating a branch condition"))?;
                     if l.boolean(m, result, pos, "while evaluating a branch condition")? {
-                        then_(l, m, r, env)
+                        then_.run(l, m, r, env)
                     } else {
-                        else_(l, m, r, env)
+                        else_.run(l, m, r, env)
                     }
                 })
             }
@@ -931,7 +815,7 @@ impl<'a> Language<'a> {
                 let pos = sp(code.pos_of(node));
                 let operand = strict(node);
                 self.mk(move |l, m, r, env| {
-                    let value = operand(l, m, r, env)
+                    let value = operand.run(l, m, r, env)
                         .map_err(|e| l.traced(e, pos, "in the argument of the not operator"))?;
                     Ok(r.bool(!l.boolean(m, value, pos, "in the argument of the not operator")?))
                 })
@@ -962,13 +846,13 @@ impl<'a> Language<'a> {
                 let condition = strict(cond);
                 let body = strict(body);
                 self.mk(move |l, m, r, env| {
-                    let value = condition(l, m, r, env).map_err(|e| {
+                    let value = condition.run(l, m, r, env).map_err(|e| {
                         l.traced(e, pos, "in the condition of the assert statement")
                     })?;
                     if !l.boolean(m, value, pos, "in the condition of the assert statement")? {
                         return Err(l.assert_failure(m, r, code, env, cond, pos));
                     }
-                    body(l, m, r, env)
+                    body.run(l, m, r, env)
                 })
             }
         }
@@ -1208,7 +1092,7 @@ impl<'a> Language<'a> {
             if let Some(attr) = machine.heap.bindings_view(set).get(name) {
                 return Ok(attr.value.root(roots));
             }
-            match parent_with {
+            match parent_with.get() {
                 Some(parent) => {
                     env = self.up(machine, roots, env, prev_with);
                     with = parent;
@@ -1279,11 +1163,17 @@ impl<'a> Language<'a> {
         path: crate::ir::Range,
         default: Option<NodeId>,
     ) -> Result<ValueRoot<'r, 'h>> {
-        let mut attribute_pos = SrcPos::NONE;
+        enum Found<'r, 'h> {
+            Value(ValueRoot<'r, 'h>),
+            /// With its position, which evaluating it may need.
+            Unevaluated(CellRoot<'r, 'h>, SrcPos),
+        }
+        // The last attribute found, by its set and name, for errors.
+        let mut selected = None;
         let result = (|| {
-            let mut pending = None;
+            let mut unevaluated = None;
             for &component in code.attr_names_in(path) {
-                if let Some(cell) = pending.take() {
+                if let Some((cell, _)) = unevaluated.take() {
                     value = self.force(m, r, cell, pos)?;
                 }
                 let name = self.attr_name(m, r, code, env, component)?;
@@ -1298,7 +1188,13 @@ impl<'a> Language<'a> {
                             attr.is_some(),
                             1,
                         );
-                        attr.map(|attr| attr.root(r))
+                        attr.map(|attr| {
+                            if m.heap.is_whnf_view(attr.value) {
+                                Found::Value(m.heap.value_from_view(r, attr.value))
+                            } else {
+                                Found::Unevaluated(attr.value.root(r), attr.pos())
+                            }
+                        })
                     }
                     _ if default.is_some() => None,
                     _ => {
@@ -1307,9 +1203,12 @@ impl<'a> Language<'a> {
                     }
                 };
                 match attr {
-                    Some(attr) => {
-                        attribute_pos = attr.pos;
-                        pending = Some(attr.value);
+                    Some(found) => {
+                        selected = Some((value, name));
+                        match found {
+                            Found::Value(found) => value = found,
+                            Found::Unevaluated(cell, pos) => unevaluated = Some((cell, pos)),
+                        }
                     }
                     None => {
                         if let Some(default) = default {
@@ -1333,12 +1232,20 @@ impl<'a> Language<'a> {
                     }
                 }
             }
-            match pending {
-                Some(cell) => self.force(m, r, cell, attribute_pos.or(pos)),
+            match unevaluated {
+                Some((cell, attribute_pos)) => self.force(m, r, cell, attribute_pos.or(pos)),
                 None => Ok(value),
             }
         })();
         result.inspect_err(|error| {
+            let attribute_pos = selected
+                .and_then(|(set, name)| {
+                    let ValueView::Attrs(set) = m.heap.view(set) else {
+                        unreachable!("an attribute was found in it")
+                    };
+                    m.heap.lookup_attribute(set, name)
+                })
+                .map_or(SrcPos::NONE, |attr| attr.pos());
             if attribute_pos.is_some() && !self.legacy.is_internal_pos(attribute_pos) {
                 let mut shown = Vec::new();
                 for (i, &name) in code.attr_names_in(path).iter().enumerate() {
@@ -1406,10 +1313,15 @@ impl<'a> Language<'a> {
         Ok(r.bool(true))
     }
 
-    fn compile_attrs(&self, code: &'a LinkedCode<'a>, id: crate::ir::AttrsId) -> Eval<'a> {
+    fn compile_attrs(
+        &self,
+        code: &'a LinkedCode<'a>,
+        node: NodeId,
+        id: crate::ir::AttrsId,
+    ) -> Eval<'a> {
         let set = code.attr_set(id);
         if !set.dynamic_attrs.is_empty() || (set.recursive && set.find(sym::OVERRIDES).is_some()) {
-            return self.mk(move |l, m, r, env| l.attrs(m, r, code, env, id));
+            return self.mk(move |l, m, r, env| l.attrs(m, r, code, env, node, id));
         }
 
         // Linking fixes the symbol order, source positions and lazy plans.
@@ -1423,33 +1335,35 @@ impl<'a> Language<'a> {
                     def.kind,
                     self.lazy(code, def.expr),
                     def.name,
-                    self.legacy.src_pos(code, def.pos),
+                    self.legacy.attribute_pos(code, node, def.name, def.pos),
                 )
             })
             .collect();
-        if !set.recursive
-            && set.inherit_from.is_empty()
-            && (1..=crate::bindings::FLAT_MAX).contains(&defs.len())
-            && defs.iter().all(|(_, kind, plan, _, _)| {
-                *kind == AttrKind::Plain && matches!(plan, Lazy::Thunk(_))
-            })
-        {
+        // A plan names the set itself as the source of all its attributes.
+        let literal = self.legacy.literal_pos(code, node, set).filter(|_| {
+            !set.recursive
+                && set.inherit_from.is_empty()
+                && (1..=crate::bindings::FLAT_MAX).contains(&defs.len())
+        });
+        let only_thunks = defs.iter().all(|(_, kind, plan, _, _)| {
+            *kind == AttrKind::Plain && matches!(plan, Lazy::Thunk(_))
+        });
+        if let (Some(literal), true) = (literal, only_thunks) {
             let attrs: Vec<_> = defs
                 .iter()
-                .map(|&(_, _, plan, name, pos)| {
+                .map(|&(_, _, plan, name, _)| {
                     let Lazy::Thunk(node) = plan else {
                         unreachable!("checked thunk plan")
                     };
                     ThunkAttr {
                         name,
-                        pos,
                         node: GlobalNode(code.node_base + node.0),
                     }
                 })
                 .collect();
             let attrs = self.legacy.code_bump.alloc_slice_copy(&attrs);
             let plan = self.legacy.code_bump.alloc(
-                FlatThunkPlan::new(self.legacy.src_pos(code, set.pos), attrs)
+                FlatThunkPlan::new(literal, attrs)
                     .expect("linked attributes have unique sorted names and bounded layout"),
             );
             return self.mk(move |_l, m, r, env| {
@@ -1457,17 +1371,14 @@ impl<'a> Language<'a> {
                 Ok(m.heap.bindings_value(r, bindings))
             });
         }
-        if !set.recursive
-            && set.inherit_from.is_empty()
-            && (1..=crate::bindings::FLAT_MAX).contains(&defs.len())
-            && defs
-                .iter()
-                .all(|(_, kind, _, _, _)| *kind != AttrKind::InheritedFrom)
-        {
+        let no_inherit_from = defs
+            .iter()
+            .all(|(_, kind, _, _, _)| *kind != AttrKind::InheritedFrom);
+        if let (Some(literal), true) = (literal, no_inherit_from) {
             let mut literals = Vec::new();
             let attrs: Vec<_> = defs
                 .iter()
-                .map(|&(_, _, plan, name, pos)| {
+                .map(|&(_, _, plan, name, _)| {
                     let source = match plan {
                         Lazy::Thunk(node) => {
                             LazyAttrSource::Thunk(GlobalNode(code.node_base + node.0))
@@ -1483,13 +1394,13 @@ impl<'a> Language<'a> {
                         }
                         Lazy::EmptyList => LazyAttrSource::EmptyList,
                     };
-                    LazyAttr { name, pos, source }
+                    LazyAttr { name, source }
                 })
                 .collect();
             let attrs = self.legacy.code_bump.alloc_slice_copy(&attrs);
             let literals = self.legacy.code_bump.alloc_slice_copy(&literals);
             let plan = self.legacy.code_bump.alloc(
-                FlatLazyPlan::new(self.legacy.src_pos(code, set.pos), attrs)
+                FlatLazyPlan::new(literal, attrs)
                     .expect("linked attributes have unique sorted names and bounded layout"),
             );
             return self.mk(move |l, m, r, env| {
@@ -1534,7 +1445,7 @@ impl<'a> Language<'a> {
         let pos = if defs.is_empty() {
             SrcPos::NONE
         } else {
-            self.legacy.src_pos(code, set.pos)
+            self.legacy.set_pos(code, node, set)
         };
         let recursive = set.recursive;
         self.mk(move |l, m, r, env| {
@@ -1576,11 +1487,12 @@ impl<'a> Language<'a> {
         r: &Roots<'r, 'h>,
         code: &'a LinkedCode<'a>,
         env: EnvRoot<'_, 'h>,
+        node: NodeId,
         id: crate::ir::AttrsId,
     ) -> Result<ValueRoot<'r, 'h>> {
         let env = r.copy(env);
         let set = code.attr_set(id);
-        let pos = self.legacy.src_pos(code, set.pos);
+        let pos = self.legacy.set_pos(code, node, set);
         let frame = if set.recursive {
             self.frame(m, r, Some(env), set.attrs.len())?
         } else {
@@ -1602,7 +1514,7 @@ impl<'a> Language<'a> {
             }
             attrs.push(RootedAttr {
                 name: def.name,
-                pos: self.legacy.src_pos(code, def.pos),
+                pos: self.legacy.attribute_pos(code, node, def.name, def.pos),
                 value,
             });
         }
@@ -1682,6 +1594,10 @@ impl<'a> Language<'a> {
                 ));
             }
             let value = self.lazy_cell(m, r, code, frame, self.lazy(code, dynamic.value))?;
+            let pos = match set.dynamic_attrs {
+                [_] => self.legacy.attribute_pos(code, node, name, dynamic.pos),
+                _ => pos,
+            };
             attrs.push(RootedAttr { name, pos, value });
         }
         attrs.sort_unstable_by_key(|a| a.name);
@@ -1693,8 +1609,8 @@ impl<'a> Language<'a> {
     fn compile_binop(&self, pos: SrcPos, op: BinOp, left: Eval<'a>, right: Eval<'a>) -> Eval<'a> {
         match op {
             BinOp::Eq | BinOp::NEq => self.mk(move |l, m, r, env| {
-                let a = left(l, m, r, env)?;
-                let b = right(l, m, r, env)?;
+                let a = left.run(l, m, r, env)?;
+                let b = right.run(l, m, r, env)?;
                 let same = crate::managed_builtins::equal_values(l, m, r, a, b, SrcPos::NONE)?;
                 Ok(r.bool(if op == BinOp::Eq { same } else { !same }))
             }),
@@ -1714,7 +1630,7 @@ impl<'a> Language<'a> {
                     ),
                 };
                 self.mk(move |l, m, r, env| {
-                    let value = left(l, m, r, env).map_err(|e| l.traced(e, pos, left_ctx))?;
+                    let value = left.run(l, m, r, env).map_err(|e| l.traced(e, pos, left_ctx))?;
                     let lhs = l.boolean(m, value, pos, left_ctx)?;
                     if match op {
                         BinOp::Or => lhs,
@@ -1722,12 +1638,12 @@ impl<'a> Language<'a> {
                     } {
                         return Ok(r.bool(op != BinOp::And));
                     }
-                    let value = right(l, m, r, env).map_err(|e| l.traced(e, pos, right_ctx))?;
+                    let value = right.run(l, m, r, env).map_err(|e| l.traced(e, pos, right_ctx))?;
                     Ok(r.bool(l.boolean(m, value, pos, right_ctx)?))
                 })
             }
             BinOp::Update => self.mk(move |l, m, r, env| {
-                let lhs = left(l, m, r, env).map_err(|e| {
+                let lhs = left.run(l, m, r, env).map_err(|e| {
                     l.traced(e, pos, "in the left operand of the update (//) operator")
                 })?;
                 let lhs = l.expect_attrs(
@@ -1737,7 +1653,7 @@ impl<'a> Language<'a> {
                     pos,
                     "in the left operand of the update (//) operator",
                 )?;
-                let rhs = right(l, m, r, env).map_err(|e| {
+                let rhs = right.run(l, m, r, env).map_err(|e| {
                     l.traced(e, pos, "in the right operand of the update (//) operator")
                 })?;
                 let rhs = l.expect_attrs(
@@ -1751,8 +1667,8 @@ impl<'a> Language<'a> {
                 Ok(m.heap.bindings_value(r, set))
             }),
             BinOp::ConcatLists => self.mk(move |l, m, r, env| {
-                let lhs = left(l, m, r, env)?;
-                let rhs = right(l, m, r, env)?;
+                let lhs = left.run(l, m, r, env)?;
+                let rhs = right.run(l, m, r, env)?;
                 let a = allocation(m.heap.cell(r, lhs))?;
                 let b = allocation(m.heap.cell(r, rhs))?;
                 let a = crate::managed_builtins::force_list(
@@ -1785,7 +1701,8 @@ impl<'a> Language<'a> {
         force_string: bool,
         parts: &[(SrcPos, Eval<'a>)],
     ) -> Result<ValueRoot<'r, 'h>> {
-        use crate::managed_builtins_strings::{self as strings, OwnedContext};
+        use crate::context_table::ContextItem;
+        use crate::managed_builtins_strings as strings;
         #[derive(PartialEq)]
         enum Kind {
             Int,
@@ -1803,7 +1720,7 @@ impl<'a> Language<'a> {
         let mut segments = strings::ContextSegments::new();
         let mut context = Vec::new();
         for (part_pos, eval) in parts {
-            let value = eval(self, m, r, env)?;
+            let value = eval.run(self, m, r, env)?;
             // A lone interpolated string preserves bytes and every context
             // element verbatim; copying into temporary buffers serves no purpose.
             if parts.len() == 1 && matches!(m.heap.view(value), ValueView::String(_)) {
@@ -1909,7 +1826,7 @@ impl<'a> Language<'a> {
             Kind::Int => Ok(r.int(int)),
             Kind::Float => Ok(r.float(float)),
             Kind::Path => {
-                if context.iter().any(OwnedContext::is_real) {
+                if context.iter().any(|item| item.is_real()) {
                     return Err(self.legacy.error_at(
                         ErrorKind::Eval,
                         "a string that refers to a store path cannot be appended to a path",
@@ -1918,11 +1835,11 @@ impl<'a> Language<'a> {
                 }
                 let hashes: Vec<_> = context
                     .iter()
-                    .filter_map(|c| match c {
-                        OwnedContext::LazyHash { offset, tree } => {
+                    .filter_map(|c| match *c {
+                        ContextItem::LazyHash { offset, tree } => {
                             Some(crate::lazy_tree::LazyHash {
-                                offset: *offset as usize,
-                                tree: *tree,
+                                offset: offset as usize,
+                                tree,
                             })
                         }
                         _ => None,
@@ -2360,23 +2277,23 @@ impl<'a> Language<'a> {
         arg: CellRoot<'_, 'h>,
         pos: SrcPos,
     ) -> Result<ValueRoot<'r, 'h>> {
-        let dispatch = self.lambda_dispatch(node);
-        let code = dispatch.code;
-        let lambda = dispatch.definition;
+        let compiled = self.compiled_lambda(node);
+        let code = compiled.code;
+        let lambda = compiled.definition;
         let frame = if lambda.formals.is_none() {
             allocation(m.heap.env_one_from_lambda(r, function, arg))?
         } else {
             self.match_lambda_formals(m, r, function, (code, lambda), arg, pos)?
         };
-        let body = match dispatch.body.get() {
+        let body = match compiled.body.get() {
             Some(body) => body,
             None => {
                 let body = self.compiled(code, lambda.body, 0);
-                dispatch.body.set(Some(body));
+                compiled.body.set(body);
                 body
             }
         };
-        body(self, m, r, frame).inspect_err(|error| {
+        body.run(self, m, r, frame).inspect_err(|error| {
             self.trace_lambda_error(error, lambda, self.legacy.src_pos(code, lambda.pos), pos);
         })
     }
@@ -2435,7 +2352,7 @@ impl<'a> Language<'a> {
                     used += 1;
                     value
                 }
-                None => match formal.default {
+                None => match formal.default.get() {
                     Some(node) => self.lazy_cell(m, r, code, frame, self.lazy(code, node))?,
                     None => {
                         let error = self.legacy.error_at(
@@ -2537,7 +2454,7 @@ impl Code for Language<'_> {
         node: GlobalNode,
     ) -> Result<ValueRoot<'r, 'h>> {
         // Machine::force owns this thunk's frame and snapshots its suspension.
-        self.thunk_dispatch(node)(self, machine, roots, env)
+        self.compiled_global(node).run(self, machine, roots, env)
     }
     fn call<'r, 'h>(
         &self,
@@ -2595,7 +2512,7 @@ impl<'a, 'r, 'h> Importer<'_, 'a, '_, 'r, 'h> {
         let cell = allocation(self.machine.heap.cell(self.roots, self.roots.blackhole()))?;
         self.cells.insert(key, cell);
         let value = self.value(old.get())?;
-        self.machine.heap.store(cell, value);
+        allocation(self.machine.heap.store(cell, value))?;
         Ok(cell)
     }
     fn env(&mut self, old: Env<'a>) -> Result<EnvRoot<'r, 'h>> {
@@ -2629,30 +2546,12 @@ impl<'a, 'r, 'h> Importer<'_, 'a, '_, 'r, 'h> {
             Value::Null => roots.null(),
             Value::Blackhole => roots.blackhole(),
             Value::String(s) => {
-                let mut contexts = Vec::new();
-                for c in s.raw_context() {
-                    let input = match c {
-                        ContextElem::LazyHash { offset, tree } => ContextInput::LazyHash {
-                            offset: *offset,
-                            tree: *tree,
-                        },
-                        ContextElem::LazyPath(tree) => ContextInput::LazyPath(*tree),
-                        ContextElem::Opaque(p) => ContextInput::Opaque(allocation(
-                            self.machine.heap.bytes(roots, p.as_bytes()),
-                        )?),
-                        ContextElem::DrvDeep(p) => ContextInput::DrvDeep(allocation(
-                            self.machine.heap.bytes(roots, p.as_bytes()),
-                        )?),
-                        ContextElem::Path(p) => ContextInput::Path(allocation(
-                            self.machine.heap.bytes(roots, p.as_bytes()),
-                        )?),
-                        ContextElem::Built { drv, output } => ContextInput::Built {
-                            drv: allocation(self.machine.heap.bytes(roots, drv.as_bytes()))?,
-                            output: allocation(self.machine.heap.bytes(roots, output))?,
-                        },
-                    };
-                    contexts.push(input);
-                }
+                let table = self.machine.heap.context_table();
+                let contexts: Vec<_> = s
+                    .raw_context()
+                    .iter()
+                    .map(|elem| table.item(elem))
+                    .collect();
                 let context = allocation(self.machine.heap.contexts(roots, &contexts))?;
                 allocation(
                     self.machine
@@ -2728,22 +2627,33 @@ mod tests {
             .unwrap()
     }
 
+    /// Loads files until the page table has to grow, and compiles the last one.
+    fn grow_page_table(language: &Language<'_>, source: &[u8]) {
+        let old = language.compiled.page_table_len();
+        while language.compiled.page_table_len() == old {
+            let later = load_test_code(language, source);
+            language.compiled(later, later.root, 0);
+        }
+    }
+
+    fn global(code: &LinkedCode<'_>, node: NodeId) -> GlobalNode {
+        GlobalNode(code.node_base + node.0)
+    }
+
     #[test]
-    fn direct_thunk_dispatch_aliases_lazy_slots_across_pages_and_heaps() {
+    fn every_way_to_a_node_finds_its_slot_across_pages_and_heaps() {
         let arena = crate::Arena::new();
         let host = crate::NullHost;
         let language = Language::new(Evaluator::new(&arena, crate::Config::default(), &host));
-        let page_size = 1usize << crate::code::NODE_PAGE_BITS;
         let source = format!(
             "[{}]",
-            (0..page_size + 3)
+            (0..compiled::PAGE + 3)
                 .map(|n| n.to_string())
                 .collect::<Vec<_>>()
                 .join(" ")
         );
         let code = load_test_code(&language, source.as_bytes());
-        assert!(language.thunk_dispatch.get().is_empty());
-        assert!(language.closures.get().is_empty());
+        assert_eq!(language.compiled.slots(), (0, 0));
         let literals: Vec<_> = code
             .nodes
             .iter()
@@ -2759,51 +2669,32 @@ mod tests {
         let first = literals[0];
         let last = *literals
             .iter()
-            .find(|(node, _)| node.0 as usize >= page_size)
+            .find(|(node, _)| node.0 as usize >= compiled::PAGE)
             .unwrap();
-        let first_global = GlobalNode(code.node_base + first.0 .0);
-        let first_eval = language.thunk_dispatch(first_global);
-        let file_page = (code.node_base >> crate::code::NODE_PAGE_BITS) as usize;
-        let slots = language.closures.get()[file_page].get();
-        assert_eq!(slots.iter().filter(|slot| slot.get().is_some()).count(), 1);
-        let first_page = language.thunk_dispatch.get()[file_page].get();
-        assert!(std::ptr::eq(
-            &first_page[first.0 .0 as usize],
-            &slots[first.0 .0 as usize]
-        ));
-        // Compiling through the ordinary strict path updates these exact slots,
+        let first_global = global(code, first.0);
+        let first_eval = language.compiled_global(first_global);
+        assert_eq!(language.compiled.slots(), (compiled::PAGE, 1));
+        let first_slot = language.compiled.slot(code, first_global);
+        assert_eq!(first_slot.get(), Some(first_eval));
+        // Compiling through the ordinary strict path fills these exact slots,
         // including any stack-growth wrapper chosen by the original depth.
         let another = literals[1].0;
         let strict_eval = language.compiled(code, another, 8);
-        assert!(std::ptr::eq(
-            strict_eval,
-            language.thunk_dispatch(GlobalNode(code.node_base + another.0))
-        ));
-        let last_global = GlobalNode(code.node_base + last.0 .0);
-        language.thunk_dispatch(last_global);
-        let last_page = language.thunk_dispatch.get()[file_page + 1].get();
-        assert_eq!(last_page.len(), code.nodes.len() - page_size);
-        assert!(std::ptr::eq(
-            &last_page[last.0 .0 as usize - page_size],
-            &slots[last.0 .0 as usize]
-        ));
+        assert_eq!(strict_eval, language.compiled_global(global(code, another)));
+        let last_global = global(code, last.0);
+        language.compiled_global(last_global);
+        assert_eq!(
+            language.compiled.slots(),
+            (code.nodes.len(), 3),
+            "the file's last page must not allocate its unused tail"
+        );
 
-        let old_capacity = language.thunk_dispatch.get().len();
-        loop {
-            let later = load_test_code(&language, b"42");
-            if (later.node_base >> crate::code::NODE_PAGE_BITS) as usize >= old_capacity {
-                language.thunk_dispatch(GlobalNode(later.node_base + later.root.0));
-                break;
-            }
-        }
+        grow_page_table(&language, b"42");
         assert!(std::ptr::eq(
-            first_page,
-            language.thunk_dispatch.get()[file_page].get()
+            first_slot,
+            language.compiled.slot(code, first_global)
         ));
-        assert!(std::ptr::eq(
-            first_eval,
-            language.thunk_dispatch(first_global)
-        ));
+        assert_eq!(first_eval, language.compiled_global(first_global));
         for _ in 0..2 {
             with_owned_heap(brix_gc::Config { stress: true, ..Default::default() }, |heap| {
                 let mut machine = Machine::new(heap);
@@ -2821,39 +2712,30 @@ mod tests {
     }
 
     #[test]
-    fn prepared_lambda_dispatch_is_lazy_stable_and_shared_across_heaps() {
+    fn a_lambda_is_compiled_once_without_its_body_and_shared_across_heaps() {
         let arena = crate::Arena::new();
         let host = crate::NullHost;
         let language = Language::new(Evaluator::new(&arena, crate::Config::default(), &host));
         let code = load_test_code(&language, b"{ x }: x");
-        let node = GlobalNode(code.node_base + code.root.0);
-        assert!(language.lambda_dispatch.get().is_empty());
-        let dispatch = language.lambda_dispatch(node);
-        assert!(dispatch.body.get().is_none());
-        assert!(language.closures.get().is_empty());
+        let node = global(code, code.root);
+        let lambda = language.compiled_lambda(node);
+        assert!(lambda.body.get().is_none());
         assert_eq!(
-            language
-                .lambda_dispatch
-                .get()
-                .iter()
-                .map(|page| page.get().len())
-                .sum::<usize>(),
-            code.nodes.len(),
-            "the final dispatch page must not allocate its unused tail"
+            language.compiled.slots(),
+            (code.nodes.len(), 1),
+            "only the lambda itself is compiled"
+        );
+        assert_eq!(
+            language.compiled(code, code.root, 8),
+            language.compiled_global(node),
+            "evaluating the expression uses the same closure"
         );
 
-        let old_capacity = language.lambda_dispatch.get().len();
-        loop {
-            let later = load_test_code(&language, b"y: y");
-            if (later.node_base >> crate::code::NODE_PAGE_BITS) as usize >= old_capacity {
-                language.lambda_dispatch(GlobalNode(later.node_base + later.root.0));
-                break;
-            }
-        }
-        assert!(std::ptr::eq(dispatch, language.lambda_dispatch(node)));
+        grow_page_table(&language, b"y: y");
+        assert!(std::ptr::eq(lambda, language.compiled_lambda(node)));
 
         for invocation in 0..2 {
-            let previous_body = dispatch.body.get();
+            let previous_body = lambda.body.get();
             with_owned_heap(
                 brix_gc::Config {
                     stress: true,
@@ -2870,7 +2752,7 @@ mod tests {
                             .is_err());
                         if invocation == 0 {
                             assert!(
-                                dispatch.body.get().is_none(),
+                                lambda.body.get().is_none(),
                                 "reject formals before compiling the body"
                             );
                         }
@@ -2881,7 +2763,7 @@ mod tests {
                                 roots,
                                 SrcPos::NONE,
                                 &[RootedAttr {
-                                    name: dispatch.definition.formals.as_ref().unwrap().formals[0]
+                                    name: lambda.definition.formals.as_ref().unwrap().formals[0]
                                         .name,
                                     pos: SrcPos::NONE,
                                     value,
@@ -2899,18 +2781,18 @@ mod tests {
                 },
             )
             .unwrap();
-            let body = dispatch
+            let body = lambda
                 .body
                 .get()
                 .expect("successful calls cache the body evaluator");
             if let Some(previous_body) = previous_body {
-                assert!(std::ptr::eq(previous_body, body));
+                assert_eq!(previous_body, body);
             }
         }
     }
 
     #[test]
-    fn managed_closure_slots_are_lazy_per_file_and_stable_during_recursive_compilation() {
+    fn slots_are_allocated_on_first_use_and_stable_during_recursive_compilation() {
         let arena = crate::Arena::new();
         let host = crate::NullHost;
         let language = Language::new(Evaluator::new(&arena, crate::Config::default(), &host));
@@ -2918,42 +2800,39 @@ mod tests {
             load_test_code(&language, b"0");
         }
         let code = load_test_code(&language, b"1 + (2 + (3 + 4))");
-        assert!(
-            language.closures.get().is_empty(),
-            "linking must allocate no managed closure slots"
+        assert_eq!(
+            language.compiled.used_bytes(),
+            0,
+            "linking must allocate nothing for compiled code"
         );
         let compiled = language.compiled(code, code.root, 0);
-        let page = (code.node_base >> crate::code::NODE_PAGE_BITS) as usize;
-        let slots = language.closures.get()[page].get();
-        assert_eq!(slots.len(), code.nodes.len());
-        assert!(slots.iter().filter(|slot| slot.get().is_some()).count() > 1);
-        assert_eq!(
-            language
-                .closures
-                .get()
-                .iter()
-                .map(|file| file.get().len())
-                .sum::<usize>(),
-            code.nodes.len()
-        );
+        let (slots, filled) = language.compiled.slots();
+        assert_eq!(slots, code.nodes.len());
+        assert!(filled > 1);
+        let slot = language.compiled.slot(code, global(code, code.root));
+        assert_eq!(slot.get(), Some(compiled));
+        assert_eq!(compiled, language.compiled(code, code.root, 0));
+        grow_page_table(&language, b"42");
         assert!(std::ptr::eq(
-            compiled,
-            language.compiled(code, code.root, 0)
+            slot,
+            language.compiled.slot(code, global(code, code.root))
         ));
-        let old_capacity = language.closures.get().len();
-        loop {
-            let later = load_test_code(&language, b"42");
-            if (later.node_base >> crate::code::NODE_PAGE_BITS) as usize >= old_capacity {
-                language.compiled(later, later.root, 0);
-                break;
-            }
-        }
-        assert!(language.closures.get().len() > old_capacity);
-        assert!(std::ptr::eq(slots, language.closures.get()[page].get()));
-        assert!(std::ptr::eq(
-            compiled,
-            language.compiled(code, code.root, 0)
-        ));
+        assert_eq!(compiled, language.compiled(code, code.root, 0));
+    }
+
+    /// Every eighth level of strict children is entered through a stack check,
+    /// except that a lambda keeps the closure that calls of it look for.
+    #[test]
+    fn a_lambda_below_eight_strict_levels_can_be_called() {
+        let depths = 1..=17;
+        let nested: Vec<_> = depths
+            .map(|depth| {
+                let conditions = "if true then (".repeat(depth);
+                format!("(({conditions}x: x + {depth}{}) 1)", ") else null".repeat(depth))
+            })
+            .collect();
+        let expected: i64 = (1..=17).map(|depth| depth + 1).sum();
+        cases(&[(&nested.join(" + "), &expected.to_string())], true);
     }
 
     #[test]
@@ -2969,18 +2848,13 @@ mod tests {
         let second_eval = second.compiled(shared, shared.root, 0);
         assert_eq!(first.literal_id(shared, shared.root).0, 0);
         assert_eq!(second.literal_id(shared, shared.root).0, 1);
-        let page = (shared.node_base >> crate::code::NODE_PAGE_BITS) as usize;
-        assert!(!std::ptr::eq(
-            first.closures.get()[page].get(),
-            second.closures.get()[page].get()
-        ));
-        assert!(!std::ptr::eq(first_eval, second_eval));
+        assert_ne!(first_eval, second_eval);
         for (language, eval, id) in [(&first, first_eval, 0), (&second, second_eval, 1)] {
             with_owned_heap(brix_gc::Config { stress: true, ..Default::default() }, |heap| {
                 let mut machine = Machine::new(heap);
                 machine.with_roots(|machine, roots| {
                     let env = machine.heap.env(roots, None, &[]).unwrap();
-                    let value = eval(language, machine, roots, env).unwrap();
+                    let value = eval.run(language, machine, roots, env).unwrap();
                     machine.heap.collect().unwrap();
                     assert!(matches!(machine.heap.view(value), ValueView::String(s) if s.bytes() == b"shared"));
                     assert!(machine.literals[id].is_some());
@@ -2991,9 +2865,23 @@ mod tests {
     }
 
     fn cases(cases: &[(&str, &str)], stress: bool) {
+        use crate::PruneEnvironments::{Always, InMajors};
+        for (check_free_variables, prune_environments) in
+            [(false, Always), (true, Always), (true, InMajors)]
+        {
+            let config = crate::Config {
+                check_free_variables,
+                prune_environments,
+                ..crate::Config::default()
+            };
+            cases_with(config, cases, stress);
+        }
+    }
+
+    fn cases_with(config: crate::Config, cases: &[(&str, &str)], stress: bool) {
         let arena = crate::Arena::new();
         let host = crate::NullHost;
-        let legacy = Evaluator::new(&arena, crate::Config::default(), &host);
+        let legacy = Evaluator::new(&arena, config, &host);
         let language = Language::new(legacy);
         with_owned_heap(
             brix_gc::Config {
@@ -3003,6 +2891,7 @@ mod tests {
                 trace_collections: false,
                 threshold_bytes: 1024,
                 chunk_bytes: 256,
+                ..brix_gc::Config::default()
             },
             |heap| {
                 let mut machine = Machine::new(heap);
@@ -3026,6 +2915,17 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    /// Every build refuses to evaluate a cleared variable; debug builds do not
+    /// even get here (see `Heap::decode`).
+    #[test]
+    #[should_panic(expected = "evaluated a variable that the garbage collector had cleared")]
+    fn a_cleared_variable_is_never_evaluated() {
+        let arena = crate::Arena::new();
+        let host = crate::NullHost;
+        let language = Language::new(Evaluator::new(&arena, crate::Config::default(), &host));
+        language.compiled_global(crate::managed_heap::DEAD_SLOT_NODE);
     }
 
     #[test]
@@ -3088,7 +2988,7 @@ mod tests {
                     let env = m.heap.env(roots, None, &[]).unwrap();
                     let original = language.lazy_cell(m, roots, first, env, lazy).unwrap();
                     let before = m.heap.used_bytes();
-                    let value = strict(&language, m, roots, env).unwrap();
+                    let value = strict.run(&language, m, roots, env).unwrap();
                     assert!(matches!(m.heap.view(value), ValueView::String(s) if s.bytes() == b"shared literal"));
                     assert_eq!(m.heap.used_bytes(), before);
                     let cached = m.literals[first_id.0 as usize].as_ref().unwrap().root();
@@ -3183,6 +3083,7 @@ mod tests {
                 steady_threshold_bytes: None,
                 trace_collections: false,
                 threshold_bytes: 512,
+                ..brix_gc::Config::default()
             },
             |heap| {
                 let mut machine = Machine::new(heap);

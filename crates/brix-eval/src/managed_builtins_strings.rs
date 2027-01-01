@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use brix_store::{Hash, HashFormat, StorePath};
 
 use crate::coerce::Coercion;
+use crate::context_table::{ContextItem, ContextTable, OutputId, PathId};
 use crate::error::{msg, ErrorKind};
 use crate::lazy_tree::{LazyTreeId, HASH_LEN};
 use crate::managed_bindings;
@@ -20,8 +21,7 @@ use crate::managed_builtins::{
 };
 use crate::managed_eval::{allocation, Machine};
 use crate::managed_heap::{
-    BindingsRoot, CellKind, CellRoot, ContextInput, ContextRoot, ContextView, RootedAttr, Roots,
-    ValueRoot, ValueView,
+    BindingsRoot, CellKind, CellRoot, ContextRoot, RootedAttr, Roots, ValueRoot, ValueView,
 };
 use crate::managed_language::Language;
 use crate::symbol::{sym, Symbol};
@@ -30,33 +30,13 @@ use crate::value::SrcPos;
 use crate::xml_writer::XmlWriter;
 use crate::{Error, Result};
 
-/// Same ordering as `ContextElem`; owned bytes never point into the moving heap.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum OwnedContext {
-    LazyHash { offset: u32, tree: u32 },
-    LazyPath(u32),
-    Opaque(Vec<u8>),
-    DrvDeep(Vec<u8>),
-    Built { drv: Vec<u8>, output: Vec<u8> },
-    Path(Vec<u8>),
-}
-
-impl OwnedContext {
-    pub(crate) fn is_real(&self) -> bool {
-        matches!(
-            self,
-            Self::Opaque(_) | Self::DrvDeep(_) | Self::Built { .. }
-        )
-    }
-}
-
 /// Whether realising this context can build a derivation (import from
 /// derivation). A build is an ordered effect: a background spark stops
 /// before one. Source and store paths need none.
-pub(crate) fn needs_build(context: &[OwnedContext]) -> bool {
+pub(crate) fn needs_build(context: &[ContextItem]) -> bool {
     context
         .iter()
-        .any(|elem| matches!(elem, OwnedContext::DrvDeep(_) | OwnedContext::Built { .. }))
+        .any(|elem| matches!(elem, ContextItem::DrvDeep(_) | ContextItem::Built { .. }))
 }
 
 /// Borrow bytes for immediate consumption. The Machine borrow excludes all
@@ -71,26 +51,11 @@ pub(crate) fn bytes<'v, 'h>(machine: &'v Machine<'h>, value: ValueRoot<'_, 'h>) 
 pub(crate) fn snapshot<'h>(
     machine: &Machine<'h>,
     value: ValueRoot<'_, 'h>,
-) -> (Vec<u8>, Vec<OwnedContext>) {
+) -> (Vec<u8>, Vec<ContextItem>) {
     let ValueView::String(value) = machine.heap.view(value) else {
         panic!("string value required")
     };
-    let context = value.contexts().map(own_context).collect();
-    (value.bytes().to_vec(), context)
-}
-
-fn own_context(context: ContextView<'_>) -> OwnedContext {
-    match context {
-        ContextView::LazyHash { offset, tree } => OwnedContext::LazyHash { offset, tree },
-        ContextView::LazyPath(tree) => OwnedContext::LazyPath(tree),
-        ContextView::Opaque(path) => OwnedContext::Opaque(path.to_vec()),
-        ContextView::DrvDeep(path) => OwnedContext::DrvDeep(path.to_vec()),
-        ContextView::Built { drv, output } => OwnedContext::Built {
-            drv: drv.to_vec(),
-            output: output.to_vec(),
-        },
-        ContextView::Path(path) => OwnedContext::Path(path.to_vec()),
-    }
+    (value.bytes().to_vec(), value.contexts().to_vec())
 }
 
 /// Append context to an owned consumer without an intermediate vector. Unlike
@@ -98,12 +63,12 @@ fn own_context(context: ContextView<'_>) -> OwnedContext {
 pub(crate) fn extend_context<'h>(
     machine: &Machine<'h>,
     value: ValueRoot<'_, 'h>,
-    output: &mut Vec<OwnedContext>,
+    output: &mut Vec<ContextItem>,
 ) {
     let ValueView::String(value) = machine.heap.view(value) else {
         panic!("string value required")
     };
-    output.extend(value.contexts().map(own_context));
+    output.extend_from_slice(value.contexts());
 }
 
 /// Append directly from a bounded heap borrow. Only the resulting buffers are
@@ -113,7 +78,7 @@ pub(crate) fn append_snapshot<'h>(
     machine: &Machine<'h>,
     value: ValueRoot<'_, 'h>,
     output: &mut Vec<u8>,
-    context: &mut Vec<OwnedContext>,
+    context: &mut Vec<ContextItem>,
 ) -> Result<()> {
     append_context_snapshot(machine, value, output.len(), context)?;
     output.extend_from_slice(bytes(machine, value));
@@ -126,14 +91,13 @@ pub(crate) fn append_context_snapshot<'h>(
     machine: &Machine<'h>,
     value: ValueRoot<'_, 'h>,
     prefix: usize,
-    context: &mut Vec<OwnedContext>,
+    context: &mut Vec<ContextItem>,
 ) -> Result<usize> {
     let ValueView::String(value) = machine.heap.view(value) else {
         panic!("string value required")
     };
-    for elem in value.contexts() {
-        let mut elem = own_context(elem);
-        if let OwnedContext::LazyHash { offset, .. } = &mut elem {
+    for &(mut elem) in value.contexts() {
+        if let ContextItem::LazyHash { offset, .. } = &mut elem {
             let prefix = u32::try_from(prefix).map_err(|_| {
                 crate::error::EvalError::new(ErrorKind::Eval, "string is too large")
             })?;
@@ -164,7 +128,7 @@ pub(crate) fn append_context_segment<'r, 'h>(
     let mut has_context = false;
     for context in string.contexts() {
         has_context = true;
-        if let ContextView::LazyHash { offset, .. } = context {
+        if let ContextItem::LazyHash { offset, .. } = context {
             u32::try_from(prefix)
                 .ok()
                 .and_then(|prefix| offset.checked_add(prefix))
@@ -182,57 +146,31 @@ pub(crate) fn append_context_segment<'r, 'h>(
     Ok(length)
 }
 
-fn snapshot_context<'h>(machine: &Machine<'h>, value: ValueRoot<'_, 'h>) -> Vec<OwnedContext> {
+fn snapshot_context<'h>(machine: &Machine<'h>, value: ValueRoot<'_, 'h>) -> Vec<ContextItem> {
     let ValueView::String(value) = machine.heap.view(value) else {
         panic!("string value required")
     };
-    value.contexts().map(own_context).collect()
+    value.contexts().to_vec()
 }
 
+/// The elements, which may come in any order and more than once, as a string's
+/// context.
 fn context_root<'r, 'h>(
     machine: &mut Machine<'h>,
     roots: &Roots<'r, 'h>,
-    context: &[OwnedContext],
+    context: &[ContextItem],
 ) -> Result<ContextRoot<'r, 'h>> {
-    if context.is_empty() {
-        return Ok(roots.empty_context());
-    }
-    let mut sorted: smallvec::SmallVec<[&OwnedContext; 4]> = context.iter().collect();
-    sorted.sort_unstable();
+    let mut sorted = smallvec::SmallVec::<[ContextItem; 8]>::from_slice(context);
+    machine.heap.context_table().sort(&mut sorted);
     sorted.dedup();
-    let mut inputs: smallvec::SmallVec<[ContextInput<'_, '_>; 4]> =
-        smallvec::SmallVec::with_capacity(sorted.len());
-    for elem in sorted {
-        inputs.push(match elem {
-            OwnedContext::LazyHash { offset, tree } => ContextInput::LazyHash {
-                offset: *offset,
-                tree: *tree,
-            },
-            OwnedContext::LazyPath(tree) => ContextInput::LazyPath(*tree),
-            OwnedContext::Opaque(path) => {
-                ContextInput::Opaque(allocation(machine.heap.bytes(roots, path))?)
-            }
-            OwnedContext::DrvDeep(path) => {
-                ContextInput::DrvDeep(allocation(machine.heap.bytes(roots, path))?)
-            }
-            OwnedContext::Path(path) => {
-                ContextInput::Path(allocation(machine.heap.bytes(roots, path))?)
-            }
-            OwnedContext::Built { drv, output } => {
-                let drv = allocation(machine.heap.bytes(roots, drv))?;
-                let output = allocation(machine.heap.bytes(roots, output))?;
-                ContextInput::Built { drv, output }
-            }
-        });
-    }
-    allocation(machine.heap.contexts(roots, &inputs))
+    allocation(machine.heap.contexts(roots, &sorted))
 }
 
 pub(crate) fn string<'r, 'h>(
     machine: &mut Machine<'h>,
     roots: &Roots<'r, 'h>,
     bytes: &[u8],
-    context: &[OwnedContext],
+    context: &[ContextItem],
 ) -> Result<ValueRoot<'r, 'h>> {
     if context.is_empty() {
         return allocation(machine.heap.string(roots, bytes));
@@ -259,7 +197,7 @@ fn shared_slice<'r, 'h>(
     roots: &Roots<'r, 'h>,
     source: ValueRoot<'_, 'h>,
     range: std::ops::Range<usize>,
-    context: &[OwnedContext],
+    context: &[ContextItem],
 ) -> Result<ValueRoot<'r, 'h>> {
     machine.with_roots(|machine, temporary| {
         let context = context_root(machine, temporary, context)?;
@@ -276,7 +214,7 @@ fn recontextualize<'r, 'h>(
     machine: &mut Machine<'h>,
     roots: &Roots<'r, 'h>,
     source: ValueRoot<'_, 'h>,
-    context: &[OwnedContext],
+    context: &[ContextItem],
 ) -> Result<ValueRoot<'r, 'h>> {
     let ValueView::String(value) = machine.heap.view(source) else {
         panic!("string value required")
@@ -331,8 +269,9 @@ fn lazy_view_comparison<'h>(
     let hashes = |value: crate::managed_heap::StringView<'_, 'h>| {
         value
             .contexts()
-            .filter_map(|context| match context {
-                ContextView::LazyHash { offset, tree } => Some(LazyHash {
+            .iter()
+            .filter_map(|context| match *context {
+                ContextItem::LazyHash { offset, tree } => Some(LazyHash {
                     offset: offset as usize,
                     tree,
                 }),
@@ -364,9 +303,7 @@ pub(crate) fn materialize<'r, 'h>(
     value: ValueRoot<'_, 'h>,
 ) -> Result<ValueRoot<'r, 'h>> {
     let has_hash = match machine.heap.view(value) {
-        ValueView::String(value) => value
-            .contexts()
-            .any(|elem| matches!(elem, ContextView::LazyHash { .. })),
+        ValueView::String(value) => value.has_lazy_hash(),
         _ => panic!("materialize requires a string"),
     };
     if !has_hash {
@@ -374,7 +311,7 @@ pub(crate) fn materialize<'r, 'h>(
     }
     let (mut bytes, mut context) = snapshot(machine, value);
     for elem in &context {
-        if let OwnedContext::LazyHash { offset, tree } = elem {
+        if let ContextItem::LazyHash { offset, tree } = elem {
             let path = machine
                 .heap
                 .blocking(|| language.legacy().materialize(LazyTreeId(*tree)))?;
@@ -382,45 +319,41 @@ pub(crate) fn materialize<'r, 'h>(
             bytes[offset..offset + HASH_LEN].copy_from_slice(path.hash_part().as_bytes());
         }
     }
-    context.retain(|elem| !matches!(elem, OwnedContext::LazyHash { .. }));
+    context.retain(|elem| !elem.is_lazy_hash());
     string(machine, roots, &bytes, &context)
 }
 
 pub(crate) fn resolve_context_parked(
     language: &Language<'_>,
     machine: &mut Machine<'_>,
-    context: &mut Vec<OwnedContext>,
+    context: &mut Vec<ContextItem>,
 ) -> Result<()> {
+    let table = machine.heap.context_table().clone();
     // Ordinary strings need no host call, so avoid the rendezvous mutexes.
     #[cfg(brix_parallel)]
     if context
         .iter()
-        .any(|elem| matches!(elem, OwnedContext::LazyPath(_)))
+        .any(|elem| matches!(elem, ContextItem::LazyPath(_)))
     {
-        return machine.heap.blocking(|| resolve_context(language, context));
+        return machine
+            .heap
+            .blocking(|| resolve_context(language, &table, context));
     }
-    #[cfg(not(brix_parallel))]
-    let _ = machine;
-    resolve_context(language, context)
+    resolve_context(language, &table, context)
 }
 
 pub(crate) fn resolve_context(
     language: &Language<'_>,
-    context: &mut Vec<OwnedContext>,
+    table: &ContextTable,
+    context: &mut Vec<ContextItem>,
 ) -> Result<()> {
     for elem in context.iter_mut() {
-        if let OwnedContext::LazyPath(tree) = elem {
-            *elem = OwnedContext::Path(
-                language
-                    .legacy()
-                    .materialize(LazyTreeId(*tree))?
-                    .as_str()
-                    .as_bytes()
-                    .to_vec(),
-            );
+        if let ContextItem::LazyPath(tree) = elem {
+            let path = language.legacy().materialize(LazyTreeId(*tree))?;
+            *elem = ContextItem::Path(table.path(&path));
         }
     }
-    context.sort_unstable();
+    table.sort(context);
     context.dedup();
     Ok(())
 }
@@ -449,7 +382,7 @@ fn string_parts<'h>(
     cell: CellRoot<'_, 'h>,
     pos: SrcPos,
     context: &str,
-) -> Result<(Vec<u8>, Vec<OwnedContext>)> {
+) -> Result<(Vec<u8>, Vec<ContextItem>)> {
     let value = force_string(language, machine, roots, cell, pos, context)?;
     let value = materialize(language, machine, roots, value)?;
     Ok(snapshot(machine, value))
@@ -708,9 +641,7 @@ fn substring<'r, 'h>(
         unreachable!()
     };
     let len = value.bytes().len();
-    let has_hash = value
-        .contexts()
-        .any(|elem| matches!(elem, ContextView::LazyHash { .. }));
+    let has_hash = value.has_lazy_hash();
     let start = (start as usize).min(len);
     let end = if length < 0 {
         len
@@ -723,7 +654,7 @@ fn substring<'r, 'h>(
     let mut context = snapshot_context(machine, input);
     let cut = length != 0
         && context.iter().any(|elem| match elem {
-            OwnedContext::LazyHash { offset, .. } => {
+            ContextItem::LazyHash { offset, .. } => {
                 let a = *offset as usize;
                 let b = a + HASH_LEN;
                 a < end && b > start && !(a >= start && b <= end)
@@ -736,13 +667,13 @@ fn substring<'r, 'h>(
         resolve_context_parked(language, machine, &mut context)?;
     } else {
         context.retain_mut(|elem| match elem {
-            OwnedContext::LazyHash { offset, .. }
+            ContextItem::LazyHash { offset, .. }
                 if (*offset as usize) >= start && (*offset as usize) + HASH_LEN <= end =>
             {
                 *offset -= start as u32;
                 true
             }
-            OwnedContext::LazyHash { .. } => false,
+            ContextItem::LazyHash { .. } => false,
             _ => true,
         });
     }
@@ -1164,12 +1095,7 @@ fn context_builtin<'r, 'h>(
         let ValueView::String(value) = machine.heap.view(value) else {
             unreachable!()
         };
-        return Ok(roots.bool(value.contexts().any(|elem| {
-            matches!(
-                elem,
-                ContextView::Opaque(_) | ContextView::DrvDeep(_) | ContextView::Built { .. }
-            )
-        })));
+        return Ok(roots.bool(value.contexts().iter().any(|item| item.is_real())));
     }
     if name == "getContext" {
         return get_context(language, machine, roots, args[0], pos);
@@ -1188,20 +1114,15 @@ fn context_builtin<'r, 'h>(
     )?;
     if name == "unsafeDiscardStringContext" {
         let mut context = snapshot_context(machine, value);
-        context.retain(|elem| {
-            matches!(
-                elem,
-                OwnedContext::LazyHash { .. } | OwnedContext::LazyPath(_) | OwnedContext::Path(_)
-            )
-        });
+        context.retain(|elem| !elem.is_real());
         return recontextualize(machine, roots, value, &context);
     }
     let value = materialize(language, machine, roots, value)?;
     let mut context = snapshot_context(machine, value);
     if name == "unsafeDiscardOutputDependency" {
         for elem in &mut context {
-            if let OwnedContext::DrvDeep(path) = elem {
-                *elem = OwnedContext::Opaque(std::mem::take(path));
+            if let ContextItem::DrvDeep(path) = *elem {
+                *elem = ContextItem::Opaque(path);
             }
         }
         return recontextualize(machine, roots, value, &context);
@@ -1221,15 +1142,17 @@ fn context_builtin<'r, 'h>(
             pos,
         ));
     }
-    let elem = match context.pop().unwrap() {
-        OwnedContext::Opaque(path) => {
-            if !path.ends_with(b".drv") { return Err(language.legacy().error_at(ErrorKind::Eval, msg!("path '", language.legacy().config.store_dir.as_str(), "/", &path, "' is not a derivation"), pos)); }
-            OwnedContext::DrvDeep(path)
+    let table = machine.heap.context_table();
+    let elem = match context[0] {
+        ContextItem::Opaque(path) => {
+            let text = table.path_text(path);
+            if !text.ends_with(b".drv") { return Err(language.legacy().error_at(ErrorKind::Eval, msg!("path '", language.legacy().config.store_dir.as_str(), "/", text, "' is not a derivation"), pos)); }
+            ContextItem::DrvDeep(path)
         }
-        OwnedContext::DrvDeep(path) => OwnedContext::DrvDeep(path),
-        OwnedContext::Built { output, .. } => return Err(language.legacy().error_at(ErrorKind::Eval, msg!("`addDrvOutputDependencies` can only act on derivations, not on a derivation output such as '", output, "'"), pos)),
-        OwnedContext::Path(_) | OwnedContext::LazyPath(_) => return Err(language.legacy().error_at(ErrorKind::Eval, "`addDrvOutputDependencies` does not work on a string without context", pos)),
-        OwnedContext::LazyHash { .. } => unreachable!("hashes were resolved"),
+        ContextItem::DrvDeep(path) => ContextItem::DrvDeep(path),
+        ContextItem::Built { output, .. } => return Err(language.legacy().error_at(ErrorKind::Eval, msg!("`addDrvOutputDependencies` can only act on derivations, not on a derivation output such as '", table.output_name(output), "'"), pos)),
+        ContextItem::Path(_) | ContextItem::LazyPath(_) => return Err(language.legacy().error_at(ErrorKind::Eval, "`addDrvOutputDependencies` does not work on a string without context", pos)),
+        ContextItem::LazyHash { .. } => unreachable!("hashes were resolved"),
     };
     recontextualize(machine, roots, value, &[elem])
 }
@@ -1238,16 +1161,19 @@ fn context_builtin<'r, 'h>(
 struct ContextInfo {
     path: bool,
     all_outputs: bool,
-    outputs: Vec<Vec<u8>>,
+    outputs: Vec<OutputId>,
 }
 
-fn context_path(language: &Language<'_>, path: &[u8]) -> Result<StorePath> {
-    let text = std::str::from_utf8(path).map_err(|_| {
-        language
-            .legacy()
-            .error(ErrorKind::Eval, msg!("invalid store path '", path, "'"))
-    })?;
-    language.legacy().store_path_of(text)
+fn context_path(language: &Language<'_>, table: &ContextTable, path: PathId) -> Result<StorePath> {
+    table.store_path(path).map_err(|error| {
+        let text = table.path_text(path);
+        if std::str::from_utf8(text).is_err() {
+            return language
+                .legacy()
+                .error(ErrorKind::Eval, msg!("invalid store path '", text, "'"));
+        }
+        language.legacy().error(ErrorKind::Eval, error.to_string())
+    })
 }
 
 fn get_context<'r, 'h>(
@@ -1267,28 +1193,29 @@ fn get_context<'r, 'h>(
     )?;
     let value = materialize(language, machine, roots, value)?;
     let context = snapshot_context(machine, value);
+    let table = machine.heap.context_table().clone();
     let mut infos: BTreeMap<StorePath, ContextInfo> = BTreeMap::new();
     for elem in context {
         match elem {
-            OwnedContext::Opaque(path) => {
+            ContextItem::Opaque(path) => {
                 infos
-                    .entry(context_path(language, &path)?)
+                    .entry(context_path(language, &table, path)?)
                     .or_default()
                     .path = true
             }
-            OwnedContext::DrvDeep(path) => {
+            ContextItem::DrvDeep(path) => {
                 infos
-                    .entry(context_path(language, &path)?)
+                    .entry(context_path(language, &table, path)?)
                     .or_default()
                     .all_outputs = true
             }
-            OwnedContext::Built { drv, output } => infos
-                .entry(context_path(language, &drv)?)
+            ContextItem::Built { drv, output } => infos
+                .entry(context_path(language, &table, drv)?)
                 .or_default()
                 .outputs
                 .push(output),
-            OwnedContext::Path(_) | OwnedContext::LazyPath(_) => {}
-            OwnedContext::LazyHash { .. } => unreachable!("hashes were resolved"),
+            ContextItem::Path(_) | ContextItem::LazyPath(_) => {}
+            ContextItem::LazyHash { .. } => unreachable!("hashes were resolved"),
         }
     }
     let path_symbol = language.legacy().sym("path");
@@ -1307,7 +1234,8 @@ fn get_context<'r, 'h>(
                 let outputs = temporary.vector::<CellKind>();
                 for name in info.outputs {
                     machine.with_roots(|machine, item_roots| {
-                        let output = allocation(machine.heap.string(item_roots, &name))?;
+                        let name = table.output_name(name);
+                        let output = allocation(machine.heap.string(item_roots, name))?;
                         outputs.push(allocation(machine.heap.cell(item_roots, output))?);
                         Ok::<(), Error>(())
                     })?;
@@ -1374,7 +1302,7 @@ fn append_context<'r, 'h>(
                     outer.pos,
                 )
             })?;
-            let base = path.as_str().as_bytes().to_vec();
+            let number = machine.heap.context_table().path(&path);
             let info = force_attrs(
                 language,
                 machine,
@@ -1397,7 +1325,7 @@ fn append_context<'r, 'h>(
                     field.pos,
                     "while evaluating the `path` attribute of a string context",
                 )? {
-                    context.push(OwnedContext::Opaque(base.clone()));
+                    context.push(ContextItem::Opaque(number));
                 }
             }
             let field = machine
@@ -1425,7 +1353,7 @@ fn append_context<'r, 'h>(
                             outer.pos,
                         ));
                     }
-                    context.push(OwnedContext::DrvDeep(base.clone()));
+                    context.push(ContextItem::DrvDeep(number));
                 }
             }
             let field = machine
@@ -1464,9 +1392,9 @@ fn append_context<'r, 'h>(
                             "while evaluating an output name within a string context",
                         )
                     })?;
-                    context.push(OwnedContext::Built {
-                        drv: base.clone(),
-                        output,
+                    context.push(ContextItem::Built {
+                        drv: number,
+                        output: machine.heap.context_table().output(&output),
                     });
                 }
             }
@@ -1476,29 +1404,31 @@ fn append_context<'r, 'h>(
     recontextualize(machine, roots, value, &context)
 }
 
-pub(crate) fn borrowed_context(
-    context: &[OwnedContext],
-) -> Result<crate::string_context::StringContext<'_>> {
+/// The text of a context's store path, for code that needs one that is text.
+pub(crate) fn utf8_path(table: &ContextTable, path: PathId) -> Result<&str> {
+    std::str::from_utf8(table.path_text(path)).map_err(|_| {
+        crate::error::EvalError::new(ErrorKind::Eval, "invalid UTF-8 in store path context")
+    })
+}
+
+/// The context with its text, for the services shared with the arena evaluator.
+pub(crate) fn borrowed_context<'t>(
+    table: &'t ContextTable,
+    context: &[ContextItem],
+) -> Result<crate::string_context::StringContext<'t>> {
     use crate::value::ContextElem;
-    let text = |bytes| {
-        std::str::from_utf8(bytes).map_err(|_| {
-            crate::error::EvalError::new(ErrorKind::Eval, "invalid UTF-8 in store path context")
-        })
-    };
+    let text = |path| utf8_path(table, path);
     let mut result = crate::string_context::StringContext::new();
     for entry in context {
-        result.insert(match entry {
-            OwnedContext::LazyHash { offset, tree } => ContextElem::LazyHash {
-                offset: *offset,
-                tree: *tree,
-            },
-            OwnedContext::LazyPath(tree) => ContextElem::LazyPath(*tree),
-            OwnedContext::Opaque(path) => ContextElem::Opaque(text(path)?),
-            OwnedContext::DrvDeep(path) => ContextElem::DrvDeep(text(path)?),
-            OwnedContext::Path(path) => ContextElem::Path(text(path)?),
-            OwnedContext::Built { drv, output } => ContextElem::Built {
+        result.insert(match *entry {
+            ContextItem::LazyHash { offset, tree } => ContextElem::LazyHash { offset, tree },
+            ContextItem::LazyPath(tree) => ContextElem::LazyPath(tree),
+            ContextItem::Opaque(path) => ContextElem::Opaque(text(path)?),
+            ContextItem::DrvDeep(path) => ContextElem::DrvDeep(text(path)?),
+            ContextItem::Path(path) => ContextElem::Path(text(path)?),
+            ContextItem::Built { drv, output } => ContextElem::Built {
                 drv: text(drv)?,
-                output,
+                output: table.output_name(output),
             },
         });
     }
@@ -1639,7 +1569,7 @@ fn from_json<'r, 'h>(
 struct JsonOutput {
     copy_to_store: bool,
     text: String,
-    context: Vec<OwnedContext>,
+    context: Vec<ContextItem>,
     first_error: Option<String>,
 }
 impl JsonOutput {
@@ -1678,7 +1608,7 @@ pub(crate) fn json_undumped<'h>(
     roots: &Roots<'_, 'h>,
     cell: CellRoot<'_, 'h>,
     pos: SrcPos,
-) -> Result<(String, Vec<OwnedContext>, Option<String>)> {
+) -> Result<(String, Vec<ContextItem>, Option<String>)> {
     json_undumped_mode(language, machine, roots, cell, pos, true)
 }
 
@@ -1689,7 +1619,7 @@ pub(crate) fn json_undumped_mode<'h>(
     cell: CellRoot<'_, 'h>,
     pos: SrcPos,
     copy_to_store: bool,
-) -> Result<(String, Vec<OwnedContext>, Option<String>)> {
+) -> Result<(String, Vec<ContextItem>, Option<String>)> {
     if language.legacy().config.eval_cores != 1 {
         crate::managed_builtins::deep_force_quiet(language, machine, roots, cell, pos)?;
     }
@@ -1951,7 +1881,7 @@ fn xml_inner<'h>(
     cell: CellRoot<'_, 'h>,
     pos: SrcPos,
     output: &mut XmlWriter,
-    context: &mut Vec<OwnedContext>,
+    context: &mut Vec<ContextItem>,
     seen: &mut BTreeSet<Vec<u8>>,
 ) -> Result<()> {
     language.legacy().with_stack(|| {
@@ -2115,7 +2045,32 @@ fn xml_inner<'h>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context_table::OwnedContext;
     use crate::managed_heap::with_owned_heap;
+
+    // Contexts in these tests are written and compared with their text.
+
+    fn string<'r, 'h>(
+        machine: &mut Machine<'h>,
+        roots: &Roots<'r, 'h>,
+        bytes: &[u8],
+        context: &[OwnedContext],
+    ) -> Result<ValueRoot<'r, 'h>> {
+        let context = machine.heap.context_table().number(context);
+        super::string(machine, roots, bytes, &context)
+    }
+
+    fn snapshot<'h>(
+        machine: &Machine<'h>,
+        value: ValueRoot<'_, 'h>,
+    ) -> (Vec<u8>, Vec<OwnedContext>) {
+        let (bytes, context) = super::snapshot(machine, value);
+        (bytes, machine.heap.context_table().spell_out(&context))
+    }
+
+    fn snapshot_context<'h>(machine: &Machine<'h>, value: ValueRoot<'_, 'h>) -> Vec<OwnedContext> {
+        snapshot(machine, value).1
+    }
 
     fn check(sources: &[&str]) {
         let arena = crate::Arena::new();
@@ -2133,6 +2088,7 @@ mod tests {
                 trace_collections: false,
                 threshold_bytes: 1024,
                 chunk_bytes: 256,
+                ..brix_gc::Config::default()
             },
             |heap| {
                 let mut machine = Machine::new(heap);
@@ -2262,6 +2218,65 @@ mod tests {
     }
 
     #[test]
+    fn a_context_is_put_in_order_when_it_is_created() {
+        with_owned_heap(brix_gc::Config::default(), |heap| {
+            let mut machine = Machine::new(heap);
+            machine.with_roots(|machine, roots| {
+                let path = |name: &str| format!("{:032}-{name}", 0).into_bytes();
+                let built = |output: &str| OwnedContext::Built {
+                    drv: path("a.drv"),
+                    output: output.as_bytes().to_vec(),
+                };
+                let sorted = [
+                    OwnedContext::LazyPath(3),
+                    OwnedContext::Opaque(path("b")),
+                    OwnedContext::Opaque(path("c")),
+                    OwnedContext::DrvDeep(path("a.drv")),
+                    built("dev"),
+                    built("out"),
+                    OwnedContext::Path(path("a")),
+                ];
+                let mut given: Vec<_> = sorted.iter().rev().cloned().collect();
+                given.extend_from_slice(&sorted);
+                let value = string(machine, roots, b"text", &given).unwrap();
+                assert_eq!(snapshot_context(machine, value), sorted);
+            });
+        })
+        .unwrap();
+    }
+
+    /// A new symbol would change the order in which attribute sets iterate.
+    #[test]
+    fn output_names_in_a_context_create_no_symbols() {
+        let arena = crate::Arena::new();
+        let host = crate::NullHost;
+        let language = Language::new(crate::Evaluator::new(
+            &arena,
+            crate::Config::default(),
+            &host,
+        ));
+        with_owned_heap(brix_gc::Config::default(), |heap| {
+            let mut machine = Machine::new(heap);
+            machine.with_roots(|machine, roots| {
+                let source = br#"builtins.appendContext "x" {
+                    "/nix/store/00000000000000000000000000000000-a.drv" = { outputs = [ "only-here" ]; };
+                }"#;
+                let value = language.eval_str(machine, roots, source, "/").unwrap();
+                assert_eq!(
+                    snapshot_context(machine, value),
+                    [OwnedContext::Built {
+                        drv: b"00000000000000000000000000000000-a.drv".to_vec(),
+                        output: b"only-here".to_vec(),
+                    }]
+                );
+                let symbols = language.legacy().symbols.borrow();
+                assert_eq!(symbols.get(b"only-here"), None);
+            });
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn no_context_errors_preserve_first_real_entry_and_byte_output_names() {
         let path = b"00000000000000000000000000000000-test.drv".to_vec();
         let cases = [
@@ -2281,11 +2296,12 @@ mod tests {
             ],
         ];
         for context in cases {
+            let table = ContextTable::new();
             let old_arena = crate::Arena::new();
             let new_arena = crate::Arena::new();
             let host = crate::NullHost;
             let legacy = crate::Evaluator::new(&old_arena, crate::Config::default(), &host);
-            let borrowed = borrowed_context(&context).unwrap();
+            let borrowed = borrowed_context(&table, &table.number(&context)).unwrap();
             let old = legacy.alloc_string_value(b"name\xff", borrowed.as_slice());
             let old = legacy.alloc_cell(old);
             let expected = legacy
@@ -2444,6 +2460,7 @@ mod tests {
                     let mut joined = b"prefix:".to_vec();
                     let mut joined_context = Vec::new();
                     append_snapshot(machine, value, &mut joined, &mut joined_context).unwrap();
+                    let joined_context = machine.heap.context_table().spell_out(&joined_context);
                     assert_eq!(joined, b"prefix:xx00000000000000000000000000000000yy");
                     assert_eq!(
                         joined_context,
@@ -2633,7 +2650,7 @@ mod tests {
                     assert_eq!(bytes(machine, joined), expected);
                     assert_eq!(bytes(machine, joined).len(), prefix);
                     let (_, actual_context) = snapshot(machine, joined);
-                    let mut expected_context = context;
+                    let mut expected_context = machine.heap.context_table().spell_out(&context);
                     expected_context.sort();
                     expected_context.dedup();
                     assert_eq!(actual_context, expected_context);

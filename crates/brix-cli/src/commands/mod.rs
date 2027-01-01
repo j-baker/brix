@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use crate::installable::{Installable, Resolver};
 use brix::nixconf::NixConf;
-use brix::{AutoArg, Config, LockFlags, Session};
+use brix::{AutoArg, Config, LockFlags, PruneEnvironments, Session};
 use brix_syntax::path::{canon_path, canon_path_bytes};
 use bstr::{BStr, BString};
 
@@ -300,6 +300,13 @@ impl<'r> Ctx<'r> {
         }
         // brix's own switches, which the library takes as settings.
         config.eval.timings = env_switch("BRIX_TIMINGS")?;
+        let whole = env_switch("BRIX_GC_WHOLE_ENVIRONMENTS")?;
+        let whole_in_minors = env_switch("BRIX_GC_WHOLE_ENVIRONMENTS_IN_MINORS")?;
+        config.eval.prune_environments = match (whole, whole_in_minors) {
+            (true, _) => PruneEnvironments::Never,
+            (false, true) => PruneEnvironments::InMajors,
+            (false, false) => PruneEnvironments::Always,
+        };
         config.gc.trace_collections = config.eval.timings;
         if let Some(workers) = std::env::var_os("BRIX_GC_WORKERS") {
             config.gc.workers = workers
@@ -326,6 +333,7 @@ impl<'r> Ctx<'r> {
         // A single override keeps the previous fixed-threshold semantics.
         if std::env::var_os("BRIX_GC_THRESHOLD_BYTES").is_some() {
             config.gc.steady_threshold_bytes = None;
+            config.gc.major_threshold_bytes = None;
         }
         if let Some(bytes) = std::env::var_os("BRIX_GC_STEADY_THRESHOLD_BYTES") {
             config.gc.steady_threshold_bytes = Some(
@@ -336,6 +344,20 @@ impl<'r> Ctx<'r> {
                     .ok_or_else(|| {
                         CliError::Brix(brix::Error::Config(
                             "BRIX_GC_STEADY_THRESHOLD_BYTES must be a positive number of bytes"
+                                .into(),
+                        ))
+                    })?,
+            );
+        }
+        if let Some(bytes) = std::env::var_os("BRIX_GC_MAJOR_THRESHOLD_BYTES") {
+            config.gc.major_threshold_bytes = Some(
+                bytes
+                    .to_str()
+                    .and_then(|bytes| bytes.parse::<usize>().ok())
+                    .filter(|&bytes| bytes > 0)
+                    .ok_or_else(|| {
+                        CliError::Brix(brix::Error::Config(
+                            "BRIX_GC_MAJOR_THRESHOLD_BYTES must be a positive number of bytes"
                                 .into(),
                         ))
                     })?,

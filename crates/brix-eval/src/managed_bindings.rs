@@ -1,6 +1,6 @@
 //! Persistent attribute sets on the moving heap.
 //!
-//! This preserves `bindings.rs`'s flat representation, 64-way persistent
+//! This preserves `bindings.rs`'s flat representation, up to 64-way persistent
 //! B+ tree, and minority-side merge heuristic. A small update copies only
 //! touched leaves and their ancestor paths. Node snapshots root their cells
 //! and children before construction can collect; no borrowed attribute or
@@ -20,8 +20,8 @@ use crate::symbol::{Symbol, SymbolKeys};
 use crate::value::SrcPos;
 
 pub(crate) use crate::bindings::FLAT_MAX;
-const LEAF_MAX: usize = 64;
-const INNER_MAX: usize = 64;
+use crate::managed_heap::attributes::{INNER_MAX, LEAF_MAX};
+use crate::managed_heap::even_chunks;
 
 /// Stable sorting makes the later duplicate win, including its position.
 pub(crate) fn sort_dedup(attrs: &mut Vec<RootedAttr<'_, '_>>) {
@@ -287,19 +287,6 @@ fn path_copy_pays(big: usize, small: usize) -> bool {
     small < big.div_ceil(LEAF_MAX * 2)
 }
 
-fn even_chunks(len: usize, max: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
-    let chunks = len.div_ceil(max).max(1);
-    let base = len / chunks;
-    let extra = len % chunks;
-    let mut start = 0;
-    (0..chunks).map(move |index| {
-        let size = base + usize::from(index < extra);
-        let range = start..start + size;
-        start += size;
-        range
-    })
-}
-
 fn build_sorted<'r, 'h>(
     heap: &mut Heap<'h>,
     roots: &Roots<'r, 'h>,
@@ -552,6 +539,7 @@ mod tests {
             trace_collections: false,
             threshold_bytes: 8192,
             stress,
+            ..Config::default()
         }
     }
 
@@ -563,7 +551,7 @@ mod tests {
             .into_iter()
             .map(|name| RootedAttr {
                 name: Symbol(name),
-                pos: SrcPos(name + 1),
+                pos: SrcPos::at(name + 1),
                 value: cell,
             })
             .collect()
@@ -594,7 +582,7 @@ mod tests {
                     ValueView::Int(value) => value,
                     _ => panic!("expected integer cell"),
                 };
-                (attr.name.0, (attr.pos.0, value))
+                (attr.name.0, (attr.pos.offset().unwrap(), value))
             })
             .collect();
         assert_eq!(
@@ -605,7 +593,7 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         for (&name, &(pos, _)) in model {
-            assert_eq!(view.get(Symbol(name)).unwrap().pos.0, pos);
+            assert_eq!(view.get(Symbol(name)).unwrap().pos.offset().unwrap(), pos);
         }
         assert!(view.get(Symbol(u32::MAX)).is_none());
         match heap.bindings_snapshot(roots, set) {
@@ -669,16 +657,16 @@ mod tests {
                 for len in [0, 1, 8, 63, 64, 65, 127, 128, 129] {
                     heap.with_roots(|heap, temporary| {
                         let input = attrs(temporary.copy(cell), 0..len);
-                        let set = from_sorted(heap, temporary, &input, SrcPos(99)).unwrap();
+                        let set = from_sorted(heap, temporary, &input, SrcPos::at(99)).unwrap();
                         heap.collect().unwrap();
-                        assert_eq!(heap.bindings_view(set).pos(), SrcPos(99));
+                        assert_eq!(heap.bindings_view(set).pos(), SrcPos::at(99));
                         assert_model(
                             heap,
                             temporary,
                             set,
                             &(0..len).map(|name| (name, (name + 1, 42))).collect(),
                         );
-                        let nil = empty(heap, temporary, SrcPos(777)).unwrap();
+                        let nil = empty(heap, temporary, SrcPos::at(777)).unwrap();
                         let result = update(heap, temporary, set, nil).unwrap();
                         assert!(heap.same_bindings(if len == 0 { nil } else { set }, result));
                         let result = update(heap, temporary, nil, set).unwrap();
@@ -691,13 +679,13 @@ mod tests {
                     });
                 }
                 let mut duplicate = attrs(cell, [9, 2, 9, 1]);
-                duplicate[2].pos = SrcPos(888);
+                duplicate[2].pos = SrcPos::at(888);
                 sort_dedup(&mut duplicate);
                 assert_eq!(
                     duplicate.iter().map(|attr| attr.name.0).collect::<Vec<_>>(),
                     [1, 2, 9]
                 );
-                assert_eq!(duplicate[2].pos, SrcPos(888));
+                assert_eq!(duplicate[2].pos, SrcPos::at(888));
             })
         })
         .unwrap();
@@ -725,13 +713,13 @@ mod tests {
                                 let cell = heap.cell(temporary, temporary.int(value)).unwrap();
                                 attributes.push(RootedAttr {
                                     name: Symbol(name),
-                                    pos: SrcPos(pos),
+                                    pos: SrcPos::at(pos),
                                     value: cell,
                                 });
                                 model.insert(name, (pos, value));
                             }
-                            let set =
-                                from_sorted(heap, temporary, &attributes, SrcPos(side)).unwrap();
+                            let set = from_sorted(heap, temporary, &attributes, SrcPos::at(side))
+                                .unwrap();
                             sides.push(roots.copy(set));
                         }
                         (sides[0], sides[1])
@@ -745,8 +733,8 @@ mod tests {
                     }
                     assert_eq!(written, model.len());
                     assert_eq!(heap.bindings_view(result).pos(), SrcPos::NONE);
-                    assert_eq!(heap.bindings_view(left).pos(), SrcPos(1));
-                    assert_eq!(heap.bindings_view(right).pos(), SrcPos(2));
+                    assert_eq!(heap.bindings_view(left).pos(), SrcPos::at(1));
+                    assert_eq!(heap.bindings_view(right).pos(), SrcPos::at(2));
                     assert_model(heap, roots, result, &model);
                     heap.collect().unwrap();
                     assert_model(heap, roots, result, &model);
@@ -762,18 +750,18 @@ mod tests {
             heap.with_roots(|heap, roots| {
                 let cell = heap.cell(roots, roots.int(42)).unwrap();
                 let original =
-                    from_sorted(heap, roots, &attrs(cell, 0..6000), SrcPos(123)).unwrap();
+                    from_sorted(heap, roots, &attrs(cell, 0..6000), SrcPos::at(123)).unwrap();
                 let original_root = tree_root(heap, roots, original);
                 let before = leaves(heap, roots, original_root);
                 let mut patch = attrs(cell, [0, 6000]);
-                patch[0].pos = SrcPos(999);
-                let patch_set = from_sorted(heap, roots, &patch, SrcPos(456)).unwrap();
+                patch[0].pos = SrcPos::at(999);
+                let patch_set = from_sorted(heap, roots, &patch, SrcPos::at(456)).unwrap();
                 let (merged, written) = update_counted(heap, roots, original, patch_set).unwrap();
                 assert!(written <= LEAF_MAX * 3, "copied {written} attributes");
                 assert_eq!(heap.bindings_view(merged).len(), 6001);
                 assert_eq!(
                     heap.bindings_view(merged).get(Symbol(0)).unwrap().pos,
-                    SrcPos(999)
+                    SrcPos::at(999)
                 );
                 assert_eq!(heap.bindings_view(merged).pos(), SrcPos::NONE);
                 let after = leaves(heap, roots, tree_root(heap, roots, merged));
@@ -789,7 +777,7 @@ mod tests {
                 heap.collect().unwrap();
                 assert_eq!(
                     heap.bindings_view(original).get(Symbol(0)).unwrap().pos,
-                    SrcPos(1)
+                    SrcPos::at(1)
                 );
 
                 // When the tree is on the right, its existing attributes win.
@@ -797,16 +785,16 @@ mod tests {
                 assert!(written <= LEAF_MAX * 3);
                 assert_eq!(
                     heap.bindings_view(reverse).get(Symbol(0)).unwrap().pos,
-                    SrcPos(1)
+                    SrcPos::at(1)
                 );
                 assert_eq!(
                     heap.bindings_view(reverse).get(Symbol(6000)).unwrap().pos,
-                    SrcPos(6001)
+                    SrcPos::at(6001)
                 );
                 let sorted = update_sorted(heap, roots, original, &patch).unwrap();
                 assert_eq!(
                     heap.bindings_view(sorted).get(Symbol(0)).unwrap().pos,
-                    SrcPos(999)
+                    SrcPos::at(999)
                 );
 
                 let unchanged = remove(heap, roots, original, &[Symbol(7000)]).unwrap();
@@ -840,11 +828,15 @@ mod tests {
                         let left_cell = heap.cell(temporary, temporary.int(42)).unwrap();
                         let right_cell = heap.cell(temporary, temporary.int(84)).unwrap();
                         let left =
-                            from_sorted(heap, temporary, &attrs(left_cell, 0..6000), SrcPos(1))
+                            from_sorted(heap, temporary, &attrs(left_cell, 0..6000), SrcPos::at(1))
                                 .unwrap();
-                        let right =
-                            from_sorted(heap, temporary, &attrs(right_cell, 3000..9000), SrcPos(2))
-                                .unwrap();
+                        let right = from_sorted(
+                            heap,
+                            temporary,
+                            &attrs(right_cell, 3000..9000),
+                            SrcPos::at(2),
+                        )
+                        .unwrap();
                         (roots.copy(left), roots.copy(right))
                     });
                     let before = heap.stats().collections;
@@ -906,9 +898,10 @@ mod tests {
                     let left_cell = heap.cell(roots, roots.int(42)).unwrap();
                     let right_cell = heap.cell(roots, roots.int(84)).unwrap();
                     let left =
-                        from_sorted(heap, roots, &attrs(left_cell, 0..128), SrcPos(1)).unwrap();
+                        from_sorted(heap, roots, &attrs(left_cell, 0..128), SrcPos::at(1)).unwrap();
                     let right =
-                        from_sorted(heap, roots, &attrs(right_cell, 128..256), SrcPos(2)).unwrap();
+                        from_sorted(heap, roots, &attrs(right_cell, 128..256), SrcPos::at(2))
+                            .unwrap();
                     let original: Vec<_> = leaves(heap, roots, tree_root(heap, roots, left))
                         .into_iter()
                         .chain(leaves(heap, roots, tree_root(heap, roots, right)))
@@ -1050,11 +1043,14 @@ mod tests {
                                     .unwrap();
                                 let mut input = attrs(cell, names.iter().copied());
                                 for attr in &mut input {
-                                    attr.pos = SrcPos(side * 100_000 + attr.name.0);
-                                    model.insert(attr.name.0, (attr.pos.0, i64::from(side * 42)));
+                                    attr.pos = SrcPos::at(side * 100_000 + attr.name.0);
+                                    model.insert(
+                                        attr.name.0,
+                                        (attr.pos.offset().unwrap(), i64::from(side * 42)),
+                                    );
                                 }
                                 let set =
-                                    from_sorted(heap, temporary, &input, SrcPos(side)).unwrap();
+                                    from_sorted(heap, temporary, &input, SrcPos::at(side)).unwrap();
                                 sets.push(roots.copy(set));
                             }
                             (sets[0], sets[1])
@@ -1090,6 +1086,7 @@ mod tests {
                 trace_collections: false,
                 threshold_bytes: threshold,
                 stress: false,
+                ..Config::default()
             },
             |heap| {
                 heap.with_roots(|heap, roots| {
@@ -1129,26 +1126,41 @@ mod tests {
 
     #[test]
     fn partial_tree_merge_allocation_failures_leave_sources_and_heap_valid() {
+        // Each set has two full leaves, and the sets have one leaf's names in common.
+        let leaf = LEAF_MAX as u32;
+        let (left_names, right_names) = (0..2 * leaf, leaf..3 * leaf);
         with_heap(config(true), |heap| {
             heap.with_roots(|heap, roots| {
                 let (left, right) = heap.with_roots(|heap, temporary| {
                     let cell = heap.cell(temporary, temporary.int(42)).unwrap();
-                    let left =
-                        from_sorted(heap, temporary, &attrs(cell, 0..128), SrcPos(1)).unwrap();
-                    let right =
-                        from_sorted(heap, temporary, &attrs(cell, 64..192), SrcPos(2)).unwrap();
+                    let left = from_sorted(
+                        heap,
+                        temporary,
+                        &attrs(cell, left_names.clone()),
+                        SrcPos::at(1),
+                    )
+                    .unwrap();
+                    let right = from_sorted(
+                        heap,
+                        temporary,
+                        &attrs(cell, right_names.clone()),
+                        SrcPos::at(2),
+                    )
+                    .unwrap();
                     (roots.copy(left), roots.copy(right))
                 });
                 heap.collect().unwrap();
                 let baseline = heap.used_bytes();
-                // Two disjoint leaves are shared. One overlapping leaf array
-                // and node + three inner payloads + one header are allocated.
-                for failure in 0..=6 {
+                // Two disjoint leaves are shared. Attributes that each have a source of
+                // their own need two leaves for the overlap; then there are one inner
+                // node and one header.
+                const ALLOCATIONS: usize = 4;
+                for failure in 0..=ALLOCATIONS {
                     heap.with_roots(|heap, temporary| {
                         let result = crate::managed_heap::with_tree_merge_failure(failure, || {
                             update(heap, temporary, left, right)
                         });
-                        if failure < 6 {
+                        if failure < ALLOCATIONS {
                             assert!(matches!(result, Err(brix_gc::Error::OutOfMemory)));
                         } else {
                             let merged = result.unwrap();
@@ -1156,7 +1168,7 @@ mod tests {
                                 heap,
                                 temporary,
                                 merged,
-                                &(0..192).map(|name| (name, (name + 1, 42))).collect(),
+                                &(0..3 * leaf).map(|name| (name, (name + 1, 42))).collect(),
                             );
                         }
                     });
@@ -1166,13 +1178,19 @@ mod tests {
                         heap,
                         roots,
                         left,
-                        &(0..128).map(|name| (name, (name + 1, 42))).collect(),
+                        &left_names
+                            .clone()
+                            .map(|name| (name, (name + 1, 42)))
+                            .collect(),
                     );
                     assert_model(
                         heap,
                         roots,
                         right,
-                        &(64..192).map(|name| (name, (name + 1, 42))).collect(),
+                        &right_names
+                            .clone()
+                            .map(|name| (name, (name + 1, 42)))
+                            .collect(),
                     );
                 }
             });
@@ -1182,25 +1200,26 @@ mod tests {
 
     #[test]
     fn path_copying_splits_full_inner_nodes_and_removal_collapses_them() {
+        let len = (INNER_MAX * LEAF_MAX) as u32;
         with_heap(config(true), |heap| {
             heap.with_roots(|heap, roots| {
                 let cell = heap.cell(roots, roots.int(42)).unwrap();
-                // Exactly 64 full leaves under one full inner node. Both new
+                // Exactly as many full leaves as one inner node has room for. Both new
                 // names split a leaf, forcing that inner node to split too.
                 let original = from_sorted(
                     heap,
                     roots,
-                    &attrs(cell, (0..4096).map(|name| name * 2)),
+                    &attrs(cell, (0..len).map(|name| name * 2)),
                     SrcPos::NONE,
                 )
                 .unwrap();
                 let patch =
-                    from_sorted(heap, roots, &attrs(cell, [1, 8193]), SrcPos::NONE).unwrap();
+                    from_sorted(heap, roots, &attrs(cell, [1, 2 * len + 1]), SrcPos::NONE).unwrap();
                 let (merged, written) = update_counted(heap, roots, original, patch).unwrap();
                 assert_eq!(written, 2 * (LEAF_MAX + 1));
-                let mut model: BTreeMap<_, _> = (0..4096)
+                let mut model: BTreeMap<_, _> = (0..len)
                     .map(|name| name * 2)
-                    .chain([1, 8193])
+                    .chain([1, 2 * len + 1])
                     .map(|name| (name, (name + 1, 42)))
                     .collect();
                 assert_model(heap, roots, merged, &model);
@@ -1252,8 +1271,8 @@ mod tests {
         with_heap(config(true), |heap| {
             heap.with_roots(|heap, roots| {
                 let cell = heap.cell(roots, roots.int(42)).unwrap();
-                let set = from_sorted(heap, roots, &attrs(cell, 0..180), SrcPos(1)).unwrap();
-                let mapped = map(heap, roots, set, SrcPos(77), |heap, roots, attr| {
+                let set = from_sorted(heap, roots, &attrs(cell, 0..180), SrcPos::at(1)).unwrap();
+                let mapped = map(heap, roots, set, SrcPos::at(77), |heap, roots, attr| {
                     let old = match heap.read(attr.value) {
                         ValueView::Int(value) => value,
                         _ => unreachable!(),
@@ -1262,13 +1281,13 @@ mod tests {
                     heap.collect()?;
                     Ok(RootedAttr {
                         value,
-                        pos: SrcPos(attr.pos.0 + 1000),
+                        pos: SrcPos::at(attr.pos.offset().unwrap() + 1000),
                         ..attr
                     })
                 })
                 .unwrap();
                 heap.collect().unwrap();
-                assert_eq!(heap.bindings_view(mapped).pos(), SrcPos(77));
+                assert_eq!(heap.bindings_view(mapped).pos(), SrcPos::at(77));
                 assert_model(
                     heap,
                     roots,
@@ -1305,14 +1324,20 @@ mod tests {
         .collect();
         with_heap(config(true), |heap| {
             heap.with_roots(|heap, roots| {
-                let set = from_fn(heap, roots, names.len(), SrcPos(5), |heap, roots, index| {
-                    let value = heap.cell(roots, roots.int(index as i64))?;
-                    Ok(RootedAttr {
-                        name: names[index],
-                        pos: SrcPos(index as u32),
-                        value,
-                    })
-                })
+                let set = from_fn(
+                    heap,
+                    roots,
+                    names.len(),
+                    SrcPos::at(5),
+                    |heap, roots, index| {
+                        let value = heap.cell(roots, roots.int(index as i64))?;
+                        Ok(RootedAttr {
+                            name: names[index],
+                            pos: SrcPos::at(index as u32),
+                            value,
+                        })
+                    },
+                )
                 .unwrap();
                 heap.collect().unwrap();
                 assert_eq!(
@@ -1367,7 +1392,7 @@ mod tests {
                                         version += 1;
                                         patch.push(RootedAttr {
                                             name: Symbol(name),
-                                            pos: SrcPos(version),
+                                            pos: SrcPos::at(version),
                                             value: temporary.copy(cell),
                                         });
                                         changes.insert(name, (version, 42));
@@ -1414,7 +1439,7 @@ mod tests {
                                             let value = heap.cell(roots, roots.int(old + 1))?;
                                             Ok(RootedAttr {
                                                 value,
-                                                pos: SrcPos(attr.pos.0 + 1),
+                                                pos: SrcPos::at(attr.pos.offset().unwrap() + 1),
                                                 ..attr
                                             })
                                         },

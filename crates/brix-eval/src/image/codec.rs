@@ -81,7 +81,7 @@ use super::ImageError;
 use crate::code::{AttrSet, Formals, Lambda};
 use crate::ir::{
     AttrDef, AttrKind, AttrName, AttrsId, Code, DynamicAttrDef, Formal, LambdaId, LitId, Node,
-    NodeId, Range, VarRef,
+    NodeId, OptionalNode, Range, VarRef,
 };
 use crate::symbol::Symbol;
 
@@ -357,7 +357,7 @@ pub(crate) fn encode(code: &Code, new_names: &[u32]) -> Result<Encoded, Unencoda
                 default,
             } => {
                 let len = small(path.len)?;
-                match default {
+                match default.get() {
                     None => words.extend_from_slice(&[
                         t(tag::SELECT, len),
                         pos.0,
@@ -400,7 +400,7 @@ pub(crate) fn encode(code: &Code, new_names: &[u32]) -> Result<Encoded, Unencoda
                 pos.0,
                 attrs.0,
                 body.0,
-                opt_node(parent_with),
+                opt_node(parent_with.get()),
             ]),
             Node::If {
                 pos,
@@ -486,7 +486,7 @@ pub(crate) fn encode(code: &Code, new_names: &[u32]) -> Result<Encoded, Unencoda
         ]);
         if let Some(f) = &l.formals {
             for x in &f.formals {
-                formals.extend_from_slice(&[x.pos.0, sym(x.name)?, opt_node(x.default)]);
+                formals.extend_from_slice(&[x.pos.0, sym(x.name)?, opt_node(x.default.get())]);
             }
         }
     }
@@ -1029,7 +1029,7 @@ impl<'i> ModuleCode<'i> {
                             pos: check.pos(pos)?,
                             subject: check.node(subject)?,
                             path: check.range(start, small, check.attr_names)?,
-                            default: None,
+                            default: OptionalNode::NONE,
                         }
                     }
                     tag::SELECT_DEFAULT => {
@@ -1038,7 +1038,7 @@ impl<'i> ModuleCode<'i> {
                             pos: check.pos(pos)?,
                             subject: check.node(subject)?,
                             path: check.range(start, small, check.attr_names)?,
-                            default: Some(check.node(default)?),
+                            default: Some(check.node(default)?).into(),
                         }
                     }
                     tag::HAS_ATTR => {
@@ -1095,7 +1095,7 @@ impl<'i> ModuleCode<'i> {
                             attrs: check.node(attrs)?,
                             body: check.node(body)?,
                             prev_with: small,
-                            parent_with,
+                            parent_with: parent_with.into(),
                         }
                     }
                     tag::IF => {
@@ -1299,13 +1299,13 @@ impl<'i> ModuleCode<'i> {
                             || Formal {
                                 pos: Pos::NONE,
                                 name: Symbol(0),
-                                default: None,
+                                default: OptionalNode::NONE,
                             },
                             |k| {
                                 Ok(Formal {
                                     pos: check.pos(words[3 * k].to_native())?,
                                     name: check.sym(words[3 * k + 1].to_native())?,
-                                    default: check.opt_node(words[3 * k + 2].to_native())?,
+                                    default: check.opt_node(words[3 * k + 2].to_native())?.into(),
                                 })
                             },
                         )?;
@@ -1428,7 +1428,7 @@ mod tests {
                     attrs: NodeId(8),
                     body: NodeId(7),
                     prev_with: 0,
-                    parent_with: None,
+                    parent_with: OptionalNode::NONE,
                 },
                 Node::Var {
                     pos: Pos::NONE,
@@ -1443,7 +1443,7 @@ mod tests {
                     pos: Pos(11),
                     subject: NodeId(8),
                     path: Range { start: 0, len: 2 },
-                    default: Some(NodeId(0)),
+                    default: Some(NodeId(0)).into(),
                 },
                 Node::HasAttr {
                     subject: NodeId(8),
@@ -1505,14 +1505,14 @@ mod tests {
                     pos: Pos(12),
                     subject: NodeId(8),
                     path: Range { start: 0, len: 1 },
-                    default: None,
+                    default: OptionalNode::NONE,
                 },
                 Node::With {
                     pos: Pos(13),
                     attrs: NodeId(8),
                     body: NodeId(0),
                     prev_with: 2,
-                    parent_with: Some(NodeId(6)),
+                    parent_with: Some(NodeId(6)).into(),
                 },
             ],
             strings: vec![
@@ -1582,12 +1582,12 @@ mod tests {
                             Formal {
                                 pos: Pos(13),
                                 name: sym(1),
-                                default: None,
+                                default: OptionalNode::NONE,
                             },
                             Formal {
                                 pos: Pos(14),
                                 name: sym(0),
-                                default: Some(NodeId(0)),
+                                default: Some(NodeId(0)).into(),
                             },
                         ],
                         ellipsis: true,
@@ -1830,7 +1830,7 @@ mod tests {
             attrs: NodeId(8),
             body: NodeId(0),
             prev_with: 2,
-            parent_with: Some(NodeId(26)),
+            parent_with: Some(NodeId(26)).into(),
         };
         let e = encode(&code, &[0, 1, 2]).unwrap();
         assert_eq!(

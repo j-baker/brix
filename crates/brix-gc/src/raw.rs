@@ -21,20 +21,25 @@
 //! Mutating a managed edge requires [`RawHeap::write_barrier`]. Addresses may
 //! change at any collection; callers must continue to root and reload pointers.
 
+mod claims;
 mod old;
+mod pruning;
 mod scratch;
+use claims::Claims;
 use old::{Compaction, OldHeap};
+pub use pruning::{Context, Pruning, Relink};
 use scratch::Scratch;
 #[cfg(not(target_family = "wasm"))]
 mod parallel;
 #[cfg(not(target_family = "wasm"))]
 mod pool;
 
-use std::alloc::{alloc, dealloc, Layout};
+use std::alloc::Layout;
 use std::mem::{align_of, size_of};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::range::{BlockBudget, Region, Run, BLOCK};
 use crate::{Config, Error, Result, Stats};
 
 type Pointer = NonNull<u8>;
@@ -48,6 +53,13 @@ type Pointer = NonNull<u8>;
 /// collection. Never dereference a rewritten edge: compaction destinations are
 /// not initialized until all pointer repair finishes. It must not interpret integers as pointers. External references
 /// may be left alone, provided their owners outlive every use by the heap.
+///
+/// A pruned collection (see [`Pruning`]) relaxes two of these rules while
+/// [`Tracer::pruning`] returns its context. Callbacks may then read, but not
+/// write, the surviving copies that relocation returns, as long as no callback
+/// writes a payload of a pruned kind that [`Tracer::weakens`] during marking; and
+/// the callback of a pruned kind may skip the fields that the relink pass
+/// rewrites, unless [`Tracer::is_remembered`].
 ///
 /// Payloads must be movable by copying their bytes: no address-dependent state,
 /// pinned values, or references into their own allocation unless traced. `drop`
@@ -63,18 +75,18 @@ pub struct Descriptor {
 }
 
 struct Chunk {
-    pointer: Pointer,
-    layout: Layout,
+    run: Run,
     used: usize,
     // Cumulative variable-object count when this chunk was opened. This gives
     // disjoint metadata slices without adding work to the allocation fast path.
     first_variable: usize,
 }
 
-impl Drop for Chunk {
-    fn drop(&mut self) {
-        // SAFETY: this chunk exclusively owns an allocation with this layout.
-        unsafe { dealloc(self.pointer.as_ptr(), self.layout) };
+/// For the run's `pointer` and `layout`: a chunk is a run in use.
+impl std::ops::Deref for Chunk {
+    type Target = Run;
+    fn deref(&self) -> &Run {
+        &self.run
     }
 }
 
@@ -91,29 +103,46 @@ impl Drop for Chunk {
 /// excess of a larger start-up nursery go back to the allocator.
 struct SpareChunks {
     layout: Option<Layout>,
-    pointers: Vec<Pointer>,
+    runs: Vec<Run>,
+    /// What the heaps that share these chunks may hold together.
+    budget: Arc<BlockBudget>,
+    claims: Claims,
 }
 
 impl SpareChunks {
-    fn new(chunk_bytes: usize) -> Self {
+    fn new(chunk_bytes: usize, budget: Arc<BlockBudget>) -> Self {
         Self {
             layout: Layout::from_size_align(chunk_bytes, 4096).ok(),
-            pointers: Vec::new(),
+            runs: Vec::new(),
+            budget,
+            claims: Claims::default(),
         }
     }
 
-    /// A kept chunk of exactly this layout, if there is one.
-    fn take(&mut self, layout: Layout) -> Option<Pointer> {
-        if self.layout == Some(layout) {
-            self.pointers.pop()
-        } else {
-            None
+    /// A kept chunk of exactly this layout that `region` can use, if there is
+    /// one. One list serves all regions: a list for each could fill up with
+    /// chunks of one region while the others allocate new ones.
+    fn take(&mut self, region: Region, layout: Layout) -> Option<Run> {
+        if self.layout != Some(layout) {
+            return None;
         }
+        let index = self.runs.iter().rposition(|run| region.contains(run))?;
+        Some(self.runs.swap_remove(index))
+    }
+
+    /// A new run. Gives the spare chunks up if their blocks are needed for it.
+    fn allocate(&mut self, region: Region, layout: Layout) -> Result<Run> {
+        let mut run = Run::allocate(&self.budget, region, layout);
+        if run.is_err() && !self.runs.is_empty() {
+            self.runs.clear();
+            run = Run::allocate(&self.budget, region, layout);
+        }
+        Ok(run?)
     }
 
     fn bytes(&self) -> usize {
         self.layout
-            .map_or(0, |layout| layout.size() * self.pointers.len())
+            .map_or(0, |layout| layout.size() * self.runs.len())
     }
 
     /// Keeps the chunk if it has the pooled layout and fits under `limit`
@@ -121,27 +150,12 @@ impl SpareChunks {
     fn keep(&mut self, chunk: Chunk, limit: usize) {
         if self.layout == Some(chunk.layout)
             && self.bytes().saturating_add(chunk.layout.size()) <= limit
-            && self.pointers.try_reserve(1).is_ok()
+            && self.runs.try_reserve(1).is_ok()
         {
-            self.pointers.push(chunk.pointer);
-            std::mem::forget(chunk);
+            self.runs.push(chunk.run);
         }
     }
 }
-
-impl Drop for SpareChunks {
-    fn drop(&mut self) {
-        if let Some(layout) = self.layout {
-            for pointer in self.pointers.drain(..) {
-                // SAFETY: `keep` took ownership of an allocation of this layout.
-                unsafe { dealloc(pointer.as_ptr(), layout) };
-            }
-        }
-    }
-}
-
-// SAFETY: the pool exclusively owns the allocations its pointers name.
-unsafe impl Send for SpareChunks {}
 
 /// A pool of spare nursery chunks that several heaps may share.
 ///
@@ -158,7 +172,10 @@ pub struct SpareChunkPool(Arc<Mutex<SpareChunks>>);
 impl SpareChunkPool {
     /// An empty pool for heaps with this configuration's chunk size.
     pub fn new(config: &Config) -> Self {
-        Self(Arc::new(Mutex::new(SpareChunks::new(config.chunk_bytes))))
+        Self(Arc::new(Mutex::new(SpareChunks::new(
+            config.chunk_bytes,
+            BlockBudget::new(config.block_limit_bytes),
+        ))))
     }
 
     fn lock(&self) -> MutexGuard<'_, SpareChunks> {
@@ -170,6 +187,7 @@ impl SpareChunkPool {
 }
 
 struct Space {
+    region: Region,
     chunks: Vec<Chunk>,
     cursor: Pointer,
     remaining: usize,
@@ -184,7 +202,7 @@ struct Space {
 }
 
 impl Space {
-    fn new(descriptor: &Descriptor) -> Result<Self> {
+    fn new(descriptor: &Descriptor, region: Region) -> Result<Self> {
         // Layout validates power-of-two alignment and representable sizes.
         Layout::from_size_align(1, descriptor.alignment).map_err(|_| Error::InvalidRange)?;
         let alignment = if descriptor.fixed_size.is_none() {
@@ -198,6 +216,7 @@ impl Space {
             0
         };
         let mut space = Self {
+            region,
             chunks: Vec::new(),
             cursor: Pointer::dangling(),
             remaining: 0,
@@ -283,11 +302,13 @@ impl Space {
         self.chunks.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
         #[cfg(test)]
         reservation_checkpoint()?;
-        // SAFETY: nonempty validated layout. Failure leaves this space intact.
-        let pointer = match spare.take(layout) {
-            Some(pointer) => pointer,
-            None => Pointer::new(unsafe { alloc(layout) }).ok_or(Error::OutOfMemory)?,
+        // Failure leaves this space intact.
+        let mut run = match spare.take(self.region, layout) {
+            Some(run) => run,
+            None => spare.allocate(self.region, layout)?,
         };
+        run.prefault();
+        let pointer = run.pointer();
         let active_used = self.active_capacity - self.remaining;
         if let Some(last) = self.chunks.last_mut() {
             last.used = active_used;
@@ -298,8 +319,7 @@ impl Space {
         self.active_capacity = bytes;
         self.capacity = capacity;
         self.chunks.push(Chunk {
-            pointer,
-            layout,
+            run,
             used: 0,
             first_variable: self.variable_count,
         });
@@ -346,6 +366,26 @@ fn round_up(bytes: usize, alignment: usize) -> Result<usize> {
         .ok_or(Error::AllocationTooLarge)
 }
 
+/// What one collection does, decided once by [`RawHeap::next_collection`]: the
+/// caller prepares its weak tables for the same kind that the collector runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Collection {
+    /// Collects the nursery.
+    Minor,
+    /// Collects the old generation too, and compacts it if that is worth it.
+    Major,
+    /// A major collection that always compacts.
+    Compacting,
+}
+
+impl Collection {
+    /// Whether old objects can die or move: weak-reference repair differs (see
+    /// [`Relocation`]).
+    pub fn collects_old(self) -> bool {
+        self != Self::Minor
+    }
+}
+
 /// An unrooted raw heap. See the module-level safety contract.
 pub struct RawHeap {
     descriptors: &'static [Descriptor],
@@ -355,6 +395,15 @@ pub struct RawHeap {
     // Upper bound on occupied bytes, updated only when chunks change. Batch
     // safepoints below this bound avoid walking every kind's bump cursor.
     capacity: usize,
+    /// This heap's part of what its `spare.claims` promise, in bytes.
+    promised: usize,
+    /// Whether `spare.claims.mutators` includes this heap.
+    counted: bool,
+    /// The size of new nursery chunks: smaller than configured when memory is
+    /// short. Goes with the current claim.
+    chunk_bytes: usize,
+    /// What a collection can need for slabs that end up partly filled, in bytes.
+    slack: usize,
     old: OldHeap,
     major_threshold: usize,
     major_growth: usize,
@@ -447,17 +496,34 @@ impl RawHeap {
         spaces
             .try_reserve_exact(descriptors.len())
             .map_err(|_| Error::OutOfMemory)?;
-        for descriptor in descriptors {
-            spaces.push(Space::new(descriptor)?);
+        for (kind, descriptor) in descriptors.iter().enumerate() {
+            // Compressed pointers name cells. One to an object at an odd multiple
+            // of 4 could not be stored, and the collector would find out only
+            // after it had changed the roots.
+            assert!(
+                config.cell_kind != Some(kind) || descriptor.is_compressible(),
+                "objects of kind \"{}\" need a size and alignment that are multiples of 8",
+                descriptor.name
+            );
+            spaces.push(Space::new(descriptor, config.region(kind))?);
         }
+        let budget = spare.lock().budget.clone();
+        // Far more than is ever used: it counts every size of object. In a range
+        // so small that it matters, hold back a part that leaves room to work.
+        let slack = OldHeap::partial_slabs(&spaces, config.chunk_bytes, config.most_workers())?
+            .min(budget.capacity() / 16);
         Ok(Self {
+            promised: 0,
+            counted: false,
+            chunk_bytes: config.chunk_bytes,
+            slack,
             descriptors,
             spaces,
             config,
             threshold: config.threshold_bytes,
             capacity: 0,
-            old: OldHeap::new(descriptors.len(), config.chunk_bytes)?,
-            major_threshold: config.threshold_bytes,
+            old: OldHeap::new(descriptors.len(), config.chunk_bytes, budget)?,
+            major_threshold: config.major_budget(),
             major_growth: 2,
             stats: Stats::default(),
             scratch: Scratch::default(),
@@ -476,7 +542,8 @@ impl RawHeap {
     /// # Safety
     /// Every descriptor's trace callback must be safe on a worker thread and
     /// concurrent with callbacks for other objects. It may modify only its own
-    /// payload, must not dereference managed outgoing edges, and must not access
+    /// payload, must not dereference managed outgoing edges except as
+    /// [`Descriptor`] allows in a pruned collection, and must not access
     /// thread-affine or unsynchronized external state. The mutator stays stopped.
     pub unsafe fn enable_parallel_tracing(&mut self) {
         #[cfg(not(target_family = "wasm"))]
@@ -492,13 +559,7 @@ impl RawHeap {
             && (self.config.workers != 0 || bytes >= 1024 * 1024)
         {
             if self.pool.is_none() {
-                let workers = if self.config.workers == 0 {
-                    std::thread::available_parallelism()
-                        .map_or(1, usize::from)
-                        .min(8)
-                } else {
-                    self.config.workers.min(64)
-                };
+                let workers = self.config.most_workers();
                 if workers > 1 {
                     self.pool = Some(pool::Pool::new(workers)?);
                 }
@@ -642,14 +703,10 @@ impl RawHeap {
         // Refills expose no new objects. Cache EACH successful reservation,
         // including when the second one fails and leaves an empty first chunk.
         if self.spaces[kind_a].remaining < extent_a {
-            let bytes = self.config.chunk_bytes.max(extent_a);
-            self.spaces[kind_a].add_chunk(bytes, &mut self.spare.lock())?;
-            self.capacity = self.capacity.saturating_add(bytes);
+            self.refill(kind_a, extent_a)?;
         }
         if self.spaces[kind_b].remaining < extent_b {
-            let bytes = self.config.chunk_bytes.max(extent_b);
-            self.spaces[kind_b].add_chunk(bytes, &mut self.spare.lock())?;
-            self.capacity = self.capacity.saturating_add(bytes);
+            self.refill(kind_b, extent_b)?;
         }
         // SAFETY: descriptors were validated and both spaces now fit. This
         // commits both runs without another refill or collecting operation.
@@ -666,14 +723,11 @@ impl RawHeap {
     #[cold]
     pub unsafe fn allocate_slow(&mut self, kind: usize, bytes: usize) -> Result<Pointer> {
         let extent = self.allocation_extent(kind, bytes)?;
-        let space = &mut self.spaces[kind];
-        if let Some(pointer) = space.try_allocate(bytes, extent) {
+        if let Some(pointer) = self.spaces[kind].try_allocate(bytes, extent) {
             return Ok(pointer);
         }
-        let chunk_bytes = self.config.chunk_bytes.max(extent);
-        space.add_chunk(chunk_bytes, &mut self.spare.lock())?;
-        self.capacity = self.capacity.saturating_add(chunk_bytes);
-        Ok(space
+        self.refill(kind, extent)?;
+        Ok(self.spaces[kind]
             .try_allocate(bytes, extent)
             .expect("new chunk fits request"))
     }
@@ -696,17 +750,27 @@ impl RawHeap {
         kind: usize,
         max_bytes: usize,
     ) -> Result<VariableReservation<'_>> {
-        let space = self.spaces.get_mut(kind).ok_or(Error::InvalidRange)?;
+        let space = self.spaces.get(kind).ok_or(Error::InvalidRange)?;
         if space.fixed_size.is_some() {
             return Err(Error::InvalidRange);
         }
         let extent = space.extent(max_bytes)?;
         if extent > space.remaining {
-            let bytes = self.config.chunk_bytes.max(extent);
-            space.add_chunk(bytes, &mut self.spare.lock())?;
-            self.capacity = self.capacity.saturating_add(bytes);
+            self.refill(kind, extent)?;
         }
-        Ok(VariableReservation { space, max_bytes })
+        Ok(VariableReservation {
+            space: &mut self.spaces[kind],
+            max_bytes,
+        })
+    }
+
+    /// Whether the nursery has room for an object of `kind` without another chunk.
+    #[inline]
+    pub fn has_room(&self, kind: usize, bytes: usize) -> bool {
+        let space = &self.spaces[kind];
+        space
+            .extent(bytes)
+            .is_ok_and(|extent| extent <= space.remaining)
     }
 
     /// Threshold check for a pending physical extent. Normally called on
@@ -729,6 +793,12 @@ impl RawHeap {
 
     pub fn young_bytes(&self) -> usize {
         self.spaces.iter().map(Space::used).sum()
+    }
+
+    /// All bytes ever allocated here, with prefixes and padding. Allocation
+    /// counts nothing for this: what is gone, a collection has reclaimed.
+    pub fn allocated_bytes(&self) -> usize {
+        self.stats.reclaimed_bytes + self.used_bytes()
     }
 
     pub fn old_bytes(&self) -> usize {
@@ -841,6 +911,7 @@ impl RawHeap {
         }
         self.capacity = capacity;
         donor.capacity = 0;
+        donor.give_up_claim();
         Ok(())
     }
 
@@ -868,11 +939,44 @@ impl RawHeap {
         weak_update: impl FnOnce(&Relocation<'_>),
     ) -> Result<()> {
         // SAFETY: caller supplies exact roots and suspends all views.
-        unsafe { self.collect_generation(true, true, trace_roots, weak_update) }
+        unsafe { self.collect_generation(Collection::Compacting, None, trace_roots, weak_update) }
+    }
+
+    /// A collection of the kind that [`RawHeap::next_collection`] gave, that
+    /// keeps only the requested fields of some kinds: see [`Pruning`]. A minor
+    /// collection does so for the objects it promotes, if `pruning` says so.
+    ///
+    /// # Safety
+    /// The contract of the collection it stands for applies. In addition, every
+    /// owner of a pruned kind must request each field it can still read, a
+    /// remembered object must be traced as the `pruning` module describes, and
+    /// `relink` must leave no field naming an object that `Relink::lookup`
+    /// reports dead.
+    pub unsafe fn collect_pruned(
+        &mut self,
+        collection: Collection,
+        pruning: Option<&Pruning<'_>>,
+        trace_roots: impl FnMut(&mut Tracer<'_>),
+        weak_update: impl FnOnce(&Relocation<'_>),
+    ) -> Result<()> {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.collect_generation(collection, pruning, trace_roots, weak_update) }
+    }
+
+    /// What to do next: a compacting collection if one is asked for, otherwise
+    /// what [`RawHeap::collect_minor`] would do.
+    pub fn next_collection(&self, compact: bool) -> Collection {
+        if compact {
+            Collection::Compacting
+        } else if self.minor_collects_old() {
+            Collection::Major
+        } else {
+            Collection::Minor
+        }
     }
 
     /// Whether [`RawHeap::collect_minor`], called now, would be a major
-    /// collection: weak-reference repair differs (see [`Relocation`]).
+    /// collection.
     pub fn minor_collects_old(&self) -> bool {
         self.old.used >= self.major_threshold
     }
@@ -888,24 +992,42 @@ impl RawHeap {
         trace_roots: impl FnMut(&mut Tracer<'_>),
         weak_update: impl FnOnce(&Relocation<'_>),
     ) -> Result<()> {
-        let major = self.minor_collects_old();
+        let collection = self.next_collection(false);
         // SAFETY: forwarded caller contract.
-        unsafe { self.collect_generation(major, false, trace_roots, weak_update) }
+        unsafe { self.collect_generation(collection, None, trace_roots, weak_update) }
+    }
+
+    /// Old slots for what the nursery holds, before anything is moved.
+    fn reserve_old(&mut self, demands: &[usize], workers: usize) -> Result<()> {
+        let chunk_bytes = self.config.chunk_bytes;
+        #[cfg(not(target_family = "wasm"))]
+        if workers > 1 {
+            let pool = self.pool.as_mut().expect("parallel pool prepared");
+            return self
+                .old
+                .reserve_parallel(demands, &self.spaces, chunk_bytes, pool);
+        }
+        let _ = workers;
+        self.old.reserve(demands, &self.spaces, chunk_bytes)
     }
 
     unsafe fn collect_generation(
         &mut self,
-        major: bool,
-        force_compaction: bool,
+        collection: Collection,
+        pruning: Option<&Pruning<'_>>,
         mut trace_roots: impl FnMut(&mut Tracer<'_>),
         weak_update: impl FnOnce(&Relocation<'_>),
     ) -> Result<()> {
+        let major = collection.collects_old();
+        let force_compaction = collection == Collection::Compacting;
+        let pruning = pruning.filter(|pruning| major || pruning.minors);
+        let mut pruning_counts = pruning::Counts::default();
         #[cfg(not(target_family = "wasm"))]
         let started = std::time::Instant::now();
         #[cfg(not(target_family = "wasm"))]
         let mut phase_at = started;
         #[cfg(not(target_family = "wasm"))]
-        let mut phases = [std::time::Duration::ZERO; 8];
+        let mut phases = [std::time::Duration::ZERO; 9];
         macro_rules! phase {
             ($index:expr) => {
                 #[cfg(not(target_family = "wasm"))]
@@ -924,7 +1046,8 @@ impl RawHeap {
         #[cfg(feature = "trace-counts")]
         trace_counts.kinds.resize(self.descriptors.len(), [0; 2]);
         let before = self.used_bytes();
-        let workers = self.prepare_workers(if major { before } else { self.young_bytes() })?;
+        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
+        let mut workers = self.prepare_workers(if major { before } else { self.young_bytes() })?;
         if self.config.trace_collections {
             eprintln!("gc start: cycle={} kind={} young={} old={} capacity={} nursery_budget={} major_budget={} workers={}",
                 self.stats.collections + 1, if major { "major" } else { "minor" },
@@ -946,17 +1069,17 @@ impl RawHeap {
         count += variable_count;
         let mut scratch = std::mem::take(&mut self.scratch);
         let mut forwarded = Forwarding::new(count, small_count, &mut scratch)?;
-        let mut variables = scratch::take(&mut scratch.variables, variable_count)?;
         let mut ranges = scratch::take(
             &mut scratch.ranges,
             self.spaces.iter().map(|space| space.chunks.len()).sum(),
         )?;
         #[cfg(not(target_family = "wasm"))]
-        let mut claimed = scratch::take(&mut scratch.claimed, if workers > 1 { count } else { 0 })?;
-        #[cfg(not(target_family = "wasm"))]
-        if workers > 1 {
-            claimed.resize_with(count, || std::sync::atomic::AtomicU8::new(0));
-        }
+        let claimed = {
+            let words = if workers > 1 { forwarded.bits.len() } else { 0 };
+            let mut claimed = scratch::take(&mut scratch.claimed, words)?;
+            claimed.resize_with(words, || std::sync::atomic::AtomicUsize::new(0));
+            claimed
+        };
         let extra_work = if major { self.old.count } else { 0 };
         #[cfg(not(target_family = "wasm"))]
         let extra_work = if workers > 1 && !major {
@@ -967,7 +1090,8 @@ impl RawHeap {
         let mut pending = Worklist::new(count + extra_work)?;
         let mut demands = self.old.demands()?;
         let mut first = 0;
-        let mut variable_offset = 0;
+        let mut variables = 0;
+        let mut variable_blocks = 0;
         let mut small_first = 0;
         for (kind, source) in self.spaces.iter().enumerate() {
             if let Some(bytes) = source.fixed_size {
@@ -983,36 +1107,19 @@ impl RawHeap {
                 if used == 0 {
                     continue;
                 }
-                let variable_first = variable_offset;
+                let block_first = variable_blocks;
                 let count = if let Some(extent) = source.fixed_extent {
                     used / extent
-                } else if workers > 1 {
-                    source
+                } else {
+                    let count = source
                         .chunks
                         .get(index + 1)
                         .map_or(source.variable_count, |next| next.first_variable)
-                        - chunk.first_variable
-                } else {
-                    let mut offset = 0;
-                    while offset < used {
-                        // SAFETY: every variable allocation has an initialized
-                        // size prefix. No root has been changed at this point.
-                        let bytes =
-                            unsafe { chunk.pointer.as_ptr().add(offset).cast::<usize>().read() };
-                        // Validate promotion classes before roots can change.
-                        demands[OldHeap::bin(kind, source, bytes)?.0] += 1;
-                        variables.push(VariableObject {
-                            offset: offset + source.prefix,
-                            bytes,
-                        });
-                        offset += source.extent_known(bytes);
-                    }
-                    debug_assert_eq!(offset, used);
-                    variables.len() - variable_first
+                        - chunk.first_variable;
+                    variables += count;
+                    variable_blocks += VariableBlock::count(used)?;
+                    count
                 };
-                if source.fixed_extent.is_none() {
-                    variable_offset += count;
-                }
                 ranges.push(ChunkRange {
                     reciprocal: source
                         .fixed_extent
@@ -1022,10 +1129,11 @@ impl RawHeap {
                     first,
                     count,
                     kind,
+                    prefix: source.prefix,
                     fixed_size: source.fixed_size,
                     fixed_extent: source.fixed_extent,
-                    variable_first,
-                    variable_block_first: 0,
+                    alignment: source.alignment,
+                    block_first,
                     small_first: if source
                         .fixed_extent
                         .is_some_and(|extent| extent < size_of::<Pointer>())
@@ -1042,21 +1150,13 @@ impl RawHeap {
         }
         debug_assert_eq!(first, forwarded.objects);
         debug_assert_eq!(small_first, small_count);
-        debug_assert_eq!(variable_offset, variable_count);
-        #[cfg(not(target_family = "wasm"))]
-        if workers > 1 {
-            parallel::prepare_variables(
-                &mut variables,
-                variable_count,
-                &ranges,
-                &self.spaces,
-                &mut demands,
-                self.pool.as_mut().unwrap(),
-            )?;
-        }
+        debug_assert_eq!(variables, variable_count);
+        // Also validates promotion classes, before roots can change.
         let range_index = RangeIndex::build(
-            &mut ranges,
-            &variables,
+            &ranges,
+            variable_blocks,
+            &self.spaces,
+            &mut demands,
             &mut scratch,
             #[cfg(not(target_family = "wasm"))]
             if workers > 1 {
@@ -1067,24 +1167,28 @@ impl RawHeap {
         )?;
         phase!(0);
         #[cfg(not(target_family = "wasm"))]
+        let mut serial_demands = None;
+        #[cfg(not(target_family = "wasm"))]
         if workers > 1 {
+            let mut copy = reserved(demands.len())?;
+            copy.extend_from_slice(&demands);
+            serial_demands = Some(copy);
             // At most one partial promotion lease per worker and size class.
             // Reserve this slack even if every nursery object survives.
             OldHeap::worker_slack(&mut demands, &self.spaces, self.config.chunk_bytes, workers)?;
         }
+        let mut destinations = self.reserve_old(&demands, workers);
+        // The spare chunks may have the blocks that are missing.
+        if matches!(destinations, Err(Error::AddressSpace(_))) && self.spare.lock().release() {
+            destinations = self.reserve_old(&demands, workers);
+        }
+        // So may the slack, which can be most of a small heap.
         #[cfg(not(target_family = "wasm"))]
-        if workers > 1 {
-            self.old.reserve_parallel(
-                &demands,
-                &self.spaces,
-                self.config.chunk_bytes,
-                self.pool.as_mut().unwrap(),
-            )?;
+        if let (Err(Error::AddressSpace(_)), Some(serial)) = (destinations, serial_demands) {
+            workers = 1;
+            destinations = self.reserve_old(&serial, workers);
         }
-        if workers == 1 {
-            self.old
-                .reserve(&demands, &self.spaces, self.config.chunk_bytes)?;
-        }
+        destinations?;
         let mut compaction = if major {
             Some(self.old.reserve_compaction()?)
         } else {
@@ -1101,7 +1205,6 @@ impl RawHeap {
             .saturating_add(compaction.as_ref().map_or(0, Compaction::capacity))
             .saturating_add(self.old.metadata_capacity())
             .saturating_add(forwarded.capacity_bytes())
-            .saturating_add(variables.capacity() * size_of::<VariableObject>())
             .saturating_add(ranges.capacity() * size_of::<ChunkRange>())
             .saturating_add(range_index.capacity_bytes())
             .saturating_add(pending.capacity_bytes())
@@ -1111,23 +1214,26 @@ impl RawHeap {
         let mut peak = peak;
         #[cfg(not(target_family = "wasm"))]
         {
-            peak = peak.saturating_add(claimed.capacity());
+            peak = peak.saturating_add(claimed.capacity() * size_of::<usize>());
         }
         #[cfg(not(target_family = "wasm"))]
         if let Some(maintenance) = &maintenance {
             peak = peak.saturating_add(maintenance.capacity_bytes());
+        }
+        if let Some(pruning) = pruning.filter(|_| major) {
+            self.old.forget_claims(pruning.kinds);
         }
         #[cfg(not(target_family = "wasm"))]
         if workers > 1 {
             let mut graph = parallel::Graph::new(
                 &mut self.old,
                 &mut forwarded,
-                &variables,
                 &ranges,
                 &range_index,
                 &self.spaces,
                 self.descriptors,
                 major,
+                pruning,
                 &mut pending,
                 workers,
                 &claimed,
@@ -1140,6 +1246,7 @@ impl RawHeap {
             phase!(3);
             graph.trace(self.pool.as_mut().expect("parallel pool prepared"));
             graph.finish(
+                &mut pruning_counts,
                 #[cfg(feature = "trace-counts")]
                 &mut trace_counts,
             );
@@ -1147,12 +1254,16 @@ impl RawHeap {
         // No fallible operation from here until source payloads are retired.
         if workers == 1 {
             phase!(1);
+            // Tracing a pruned kind's owners checks what it reads, and a
+            // failed check must not unwind into a half-moved heap. (Panics
+            // never unwind on wasm.)
+            #[cfg(not(target_family = "wasm"))]
+            let _abort = pruning.map(|_| pool::AbortOnUnwind);
             let mut tracer = Tracer {
                 inner: TracerKind::Serial(SerialTracer {
                     #[cfg(feature = "trace-counts")]
                     counts: &mut trace_counts,
                     forwarded: &mut forwarded,
-                    variables: &variables,
                     ranges: &ranges,
                     range_index: &range_index,
                     spaces: &self.spaces,
@@ -1160,12 +1271,16 @@ impl RawHeap {
                     descriptors: self.descriptors,
                     major,
                     compaction: None,
+                    pruning,
+                    pruning_counts: &mut pruning_counts,
+                    remembered: false,
                     pending: &mut pending,
                 }),
             };
             trace_roots(&mut tracer);
             phase!(2);
             if !major {
+                tracer.serial().remembered = true;
                 while let Some(page) = tracer.serial().old.take_dirty_page() {
                     for slot in 0..tracer.serial().old.slots(page) {
                         if let Some((pointer, bytes, kind)) =
@@ -1176,6 +1291,7 @@ impl RawHeap {
                         }
                     }
                 }
+                tracer.serial().remembered = false;
             }
             phase!(3);
             // Every object is queued at most once: on promotion or first mark.
@@ -1187,6 +1303,59 @@ impl RawHeap {
             }
         }
         phase!(4);
+        let mut cleared = 0;
+        if let Some(pruning) = pruning {
+            #[cfg(not(target_family = "wasm"))]
+            let relinking = std::time::Instant::now();
+            let relink = || Relink {
+                old: &self.old,
+                forwarded: &forwarded,
+                ranges: &ranges,
+                range_index: &range_index,
+                pruning,
+                major,
+                cleared: 0,
+            };
+            // A major has weakened every survivor, wherever it was before. A
+            // minor has weakened what it promoted, and must not look at the
+            // rest of the old generation.
+            let descriptors = self.descriptors;
+            let work = |relink: &mut Relink<'_>, part: usize| {
+                if major {
+                    relink.page(part, descriptors);
+                } else {
+                    relink.range(&ranges[part]);
+                }
+            };
+            let parts = if major {
+                self.old.pages()
+            } else {
+                ranges.len()
+            };
+            #[cfg(not(target_family = "wasm"))]
+            if workers > 1 {
+                let pool = self.pool.as_mut().expect("parallel pool prepared");
+                let batch = if major { 16 } else { 1 };
+                cleared = parallel::relink(&relink, &work, parts, batch, pool);
+            }
+            if workers == 1 {
+                #[cfg(not(target_family = "wasm"))]
+                let _abort = pool::AbortOnUnwind;
+                let mut relink = relink();
+                for part in 0..parts {
+                    work(&mut relink, part);
+                }
+                cleared = relink.cleared;
+            }
+            self.stats.pruned_fields += cleared;
+            self.stats.pruning_steps += pruning_counts.steps;
+            self.stats.pruning_requests += pruning_counts.requests;
+            #[cfg(not(target_family = "wasm"))]
+            {
+                self.stats.relink_time += relinking.elapsed();
+            }
+        }
+        phase!(8);
         #[cfg(not(target_family = "wasm"))]
         if let Some(maintenance) = &mut maintenance {
             maintenance.prepare(&mut self.old, &self.spaces);
@@ -1229,7 +1398,6 @@ impl RawHeap {
                         #[cfg(feature = "trace-counts")]
                         counts: &mut trace_counts,
                         forwarded: &mut forwarded,
-                        variables: &variables,
                         ranges: &ranges,
                         range_index: &range_index,
                         spaces: &self.spaces,
@@ -1237,6 +1405,10 @@ impl RawHeap {
                         descriptors: self.descriptors,
                         major,
                         compaction: Some(plan),
+                        // Repair rewrites every edge, whoever asked for it.
+                        pruning: None,
+                        pruning_counts: &mut pruning_counts,
+                        remembered: false,
                         pending: &mut pending,
                     }),
                 };
@@ -1260,7 +1432,6 @@ impl RawHeap {
         phase!(5);
         weak_update(&Relocation {
             forwarded: &forwarded,
-            variables: &variables,
             ranges: &ranges,
             range_index: &range_index,
             old: &self.old,
@@ -1270,14 +1441,13 @@ impl RawHeap {
         });
         for range in &ranges {
             if let Some(drop) = self.descriptors[range.kind].drop {
-                for local in 0..range.count {
+                range.objects(|local, source, bytes| {
                     if !forwarded.contains(range.first + local) {
-                        let (source, bytes) = range.object(&variables, local);
                         // SAFETY: only dead source payloads still own resources;
                         // forwarded originals must never run their destructor.
                         unsafe { drop(source, bytes) };
                     }
-                }
+                });
             }
         }
         phase!(6);
@@ -1318,18 +1488,16 @@ impl RawHeap {
             } else {
                 2
             };
-            self.major_threshold = self
-                .config
-                .threshold_bytes
-                .max(self.old.used.saturating_mul(self.major_growth));
-            // The startup allowance also bounds how much old garbage may
+            let budget = self.config.major_budget();
+            self.major_threshold = budget.max(self.old.used.saturating_mul(self.major_growth));
+            // The budget of the first major also bounds how much old garbage may
             // accumulate between major cycles in the two-stage policy.
             // Multiplicative backoff alone can defer reclamation until the
             // old heap, promotion space and scratch exhaust physical memory.
             if self.config.steady_threshold_bytes.is_some() {
                 self.major_threshold = self
                     .major_threshold
-                    .min(self.old.used.saturating_add(self.config.threshold_bytes));
+                    .min(self.old.used.saturating_add(budget));
             }
             self.stats.major_collections += 1;
         } else {
@@ -1340,17 +1508,33 @@ impl RawHeap {
             .config
             .steady_threshold_bytes
             .unwrap_or(self.config.threshold_bytes);
+        // The next nursery is full when it has used its threshold, and it will
+        // have left about as much of its chunks unused as this one did: with
+        // many workers, each of which fills a chunk per kind, that is a lot.
+        let unused = self.capacity - self.young_bytes();
+        let next_nursery = self.threshold.saturating_add(unused);
         let mut spare = self.spare.lock();
         for (kind, space) in self.spaces.iter_mut().enumerate() {
-            let emptied = std::mem::replace(
-                space,
-                Space::new(&self.descriptors[kind]).expect("validated descriptor"),
-            );
+            let empty = Space::new(&self.descriptors[kind], space.region);
+            let emptied = std::mem::replace(space, empty.expect("validated descriptor"));
             for chunk in emptied.chunks {
-                spare.keep(chunk, self.threshold);
+                spare.keep(chunk, next_nursery);
             }
         }
+        spare.claims.reset();
+        self.promised = 0;
+        self.counted = false;
         drop(spare);
+        // All else goes back to the system now. The start-up nursery can be
+        // several GiB larger than the later ones: if that memory stayed until
+        // the next collection, the old generation would grow on top of it.
+        #[cfg(not(target_family = "wasm"))]
+        if workers > 1 {
+            let pool = self.pool.as_mut().expect("parallel pool prepared");
+            pool.run(|_| crate::range::purge());
+        } else {
+            crate::range::purge();
+        }
         self.capacity = 0;
         let live = self.old.used;
         self.stats.collections += 1;
@@ -1360,12 +1544,14 @@ impl RawHeap {
         self.stats.promoted_bytes += promoted;
         self.stats.reclaimed_bytes += before - live;
         self.stats.last_live_bytes = live;
+        if major {
+            self.stats.last_major_live_bytes = live;
+        }
         self.stats.peak_collection_capacity = self.stats.peak_collection_capacity.max(peak);
         // Every worker and relocation view has finished using these buffers.
         // Only capacities survive; the next cycle rebuilds all metadata.
         scratch.bits = forwarded.bits;
         scratch.small = forwarded.small;
-        scratch.variables = variables;
         scratch.ranges = ranges;
         scratch.slots = range_index.slots;
         scratch.blocks = range_index.blocks;
@@ -1409,7 +1595,13 @@ impl RawHeap {
             {
                 phases[7] = phase_at.elapsed();
                 let ms = phases.map(|d| d.as_secs_f64() * 1000.0);
-                eprintln!("gc phases ms: index={:.3} reserve={:.3} roots={:.3} remembered={:.3} graph={:.3} plan={:.3} weak_drop={:.3} reclaim={:.3}", ms[0], ms[1], ms[2], ms[3], ms[4], ms[5], ms[6], ms[7]);
+                eprintln!("gc phases ms: index={:.3} reserve={:.3} roots={:.3} remembered={:.3} graph={:.3} relink={:.3} plan={:.3} weak_drop={:.3} reclaim={:.3}", ms[0], ms[1], ms[2], ms[3], ms[4], ms[8], ms[5], ms[6], ms[7]);
+            }
+            if pruning.is_some() {
+                eprintln!(
+                    "gc pruning: cleared={} steps={} requests={} surviving={}",
+                    cleared, pruning_counts.steps, pruning_counts.requests, live
+                );
             }
             eprintln!(
                 "gc end: cycle={} live={} capacity={} promoted={} reclaimed={} cumulative_ms={:.3}",
@@ -1440,13 +1632,6 @@ impl Drop for RawHeap {
     }
 }
 
-/// Source chunk metadata is shared by all its fixed-size objects. Only
-/// variable allocations need per-object boundaries, separate from forwarding.
-struct VariableObject {
-    offset: usize,
-    bytes: usize,
-}
-
 // For n < bytes and bytes * stride < 2^32, ceil(2^32 / stride)
 // gives exact floor division with one multiply and shift. The rounding error
 // is below 1/stride, so it cannot cross the next integer quotient. Larger
@@ -1471,6 +1656,8 @@ fn slot_index(offset: usize, stride: usize, reciprocal: u64) -> usize {
     }
 }
 
+/// A nursery chunk. Fixed-size objects need no boundaries of their own; those of
+/// variable objects are in [`VariableBlock`]s, separate from forwarding.
 struct ChunkRange {
     reciprocal: u64,
     pointer: Pointer,
@@ -1478,27 +1665,71 @@ struct ChunkRange {
     first: usize,
     count: usize,
     kind: usize,
+    /// Distance from a variable object's length to its payload.
+    prefix: usize,
     fixed_size: Option<usize>,
     fixed_extent: Option<usize>,
-    variable_first: usize,
-    variable_block_first: usize,
+    alignment: usize,
+    /// Of the blocks for variable objects, the first for this chunk.
+    block_first: usize,
     small_first: usize,
 }
 
 impl ChunkRange {
-    fn object(&self, variables: &[VariableObject], local: usize) -> (Pointer, usize) {
-        let (offset, bytes) = match (self.fixed_extent, self.fixed_size) {
-            (Some(extent), Some(bytes)) => (local * extent, bytes),
-            _ => {
-                let object = &variables[self.variable_first + local];
-                (object.offset, object.bytes)
-            }
-        };
-        // SAFETY: the index denotes an initialized allocation in this chunk.
-        (
-            unsafe { Pointer::new_unchecked(self.pointer.as_ptr().add(offset)) },
+    /// The blocks for this chunk of variable objects.
+    fn blocks(&self) -> std::ops::Range<usize> {
+        let words = (self.end - self.pointer.as_ptr() as usize).div_ceil(size_of::<usize>());
+        self.block_first..self.block_first + words.div_ceil(64)
+    }
+
+    /// The length of the variable object at this offset.
+    ///
+    /// # Safety
+    /// An object's payload must start there.
+    #[inline(always)]
+    unsafe fn variable_bytes(&self, offset: usize) -> usize {
+        // SAFETY: the allocator wrote the length before the payload, and
+        // forwarding leaves it alone.
+        unsafe {
+            let prefix = self.pointer.as_ptr().add(offset - self.prefix);
+            prefix.cast::<usize>().read()
+        }
+    }
+
+    /// Calls `f` with the number, payload and length of every object.
+    fn objects(&self, mut f: impl FnMut(usize, Pointer, usize)) {
+        let mut offset = self.prefix;
+        for local in 0..self.count {
+            let (bytes, extent) = match (self.fixed_size, self.fixed_extent) {
+                (Some(bytes), Some(extent)) => (bytes, extent),
+                _ => {
+                    // SAFETY: the objects of a chunk lie back to back.
+                    let bytes = unsafe { self.variable_bytes(offset) };
+                    let extent = (bytes.max(1) + self.prefix).next_multiple_of(self.alignment);
+                    (bytes, extent)
+                }
+            };
+            // SAFETY: as above.
+            let source = unsafe { Pointer::new_unchecked(self.pointer.as_ptr().add(offset)) };
+            f(local, source, bytes);
+            offset += extent;
+        }
+    }
+
+    /// What `find` returns for the start of an object.
+    fn located(&self, local: usize, source: Pointer, bytes: usize) -> Located {
+        Located {
+            index: self.first + local,
+            small: if self.small_first == usize::MAX {
+                usize::MAX
+            } else {
+                self.small_first + local
+            },
+            offset: 0,
+            source,
             bytes,
-        )
+            kind: self.kind,
+        }
     }
 }
 
@@ -1519,13 +1750,76 @@ struct RangeIndex {
     blocks: Vec<VariableBlock>,
 }
 
-// One bit per word-aligned payload start, with a prefix count per 64 words.
-// Rank finds the owning variable object in constant time, including interiors
-// arbitrarily far into a large allocation. This costs 16 bytes per 512 bytes
-// of variable nursery storage on a 64-bit host.
+/// Which of 64 words of a chunk are the payload starts of variable objects. This
+/// finds the object of any pointer, and its number in the chunk, in constant
+/// time, even arbitrarily far into a large object. It is all there is for each
+/// object: 16 bytes per 512 bytes of the chunk.
+#[derive(Clone, Copy)]
 struct VariableBlock {
     starts: u64,
-    preceding: usize,
+    /// How many objects start in earlier blocks.
+    preceding: u32,
+    /// The word where the last of those starts.
+    last: u32,
+}
+
+impl VariableBlock {
+    /// Blocks for a chunk of which this many bytes are used.
+    fn count(used: usize) -> Result<usize> {
+        let words = used.div_ceil(size_of::<usize>());
+        // Words have to fit `last`.
+        u32::try_from(words).map_err(|_| Error::AllocationTooLarge)?;
+        Ok(words.div_ceil(64))
+    }
+
+    /// Fills in the blocks of a chunk of variable objects, and counts the old
+    /// slots that the objects need.
+    fn index(
+        range: &ChunkRange,
+        space: &Space,
+        blocks: &mut [std::mem::MaybeUninit<Self>],
+        demands: &mut [usize],
+    ) -> Result<()> {
+        let mut filled = 0;
+        let mut block = Self {
+            starts: 0,
+            preceding: 0,
+            last: 0,
+        };
+        let mut last = 0;
+        let mut offset = range.prefix;
+        for local in 0..range.count {
+            let word = offset / size_of::<usize>();
+            while filled < word / 64 {
+                blocks[filled].write(block);
+                filled += 1;
+                block = Self {
+                    starts: 0,
+                    preceding: local as u32,
+                    last,
+                };
+            }
+            block.starts |= 1 << (word % 64);
+            last = word as u32;
+            // SAFETY: the objects of a chunk lie back to back, and it has `count`.
+            let bytes = unsafe { range.variable_bytes(offset) };
+            demands[OldHeap::bin(range.kind, space, bytes)?.0] += 1;
+            offset += space.extent_known(bytes);
+        }
+        debug_assert_eq!(
+            range.pointer.as_ptr() as usize + offset - range.prefix,
+            range.end
+        );
+        for unfilled in &mut blocks[filled..] {
+            unfilled.write(block);
+            block = Self {
+                starts: 0,
+                preceding: range.count as u32,
+                last,
+            };
+        }
+        Ok(())
+    }
 }
 
 impl RangeIndex {
@@ -1542,10 +1836,12 @@ impl RangeIndex {
     }
 
     #[cfg(test)]
-    fn new(ranges: &mut [ChunkRange], variables: &[VariableObject]) -> Result<Self> {
+    fn new(ranges: &[ChunkRange], blocks: usize, spaces: &[Space]) -> Result<Self> {
         Self::build(
             ranges,
-            variables,
+            blocks,
+            spaces,
+            &mut vec![0; spaces.len() * usize::BITS as usize * 4],
             &mut Scratch::default(),
             #[cfg(not(target_family = "wasm"))]
             None,
@@ -1553,15 +1849,13 @@ impl RangeIndex {
     }
 
     fn build(
-        ranges: &mut [ChunkRange],
-        variables: &[VariableObject],
+        ranges: &[ChunkRange],
+        block_count: usize,
+        spaces: &[Space],
+        demands: &mut [usize],
         scratch: &mut Scratch,
         #[cfg(not(target_family = "wasm"))] pool: Option<&mut pool::Pool>,
     ) -> Result<Self> {
-        #[cfg(not(target_family = "wasm"))]
-        let parallel = pool.is_some();
-        #[cfg(target_family = "wasm")]
-        let parallel = false;
         let entries: usize = ranges
             .iter()
             .map(|range| {
@@ -1587,45 +1881,26 @@ impl RangeIndex {
                 slots[slot] = index;
             }
         }
-        let block_count = ranges
-            .iter()
-            .filter(|range| range.fixed_extent.is_none())
-            .map(|range| {
-                (range.end - range.pointer.as_ptr() as usize).div_ceil(64 * align_of::<usize>())
-            })
-            .sum();
         let mut blocks = scratch::take(&mut scratch.blocks, block_count)?;
-        for range in ranges
-            .iter_mut()
-            .filter(|range| range.fixed_extent.is_none())
-        {
-            range.variable_block_first = blocks.len();
-            let count =
-                (range.end - range.pointer.as_ptr() as usize).div_ceil(64 * align_of::<usize>());
-            blocks.resize_with(blocks.len() + count, || VariableBlock {
-                starts: 0,
-                preceding: 0,
-            });
-            if parallel {
-                continue;
-            }
-            let local = &mut blocks[range.variable_block_first..];
-            for object in &variables[range.variable_first..range.variable_first + range.count] {
-                debug_assert_eq!(object.offset % align_of::<usize>(), 0);
-                let word = object.offset / align_of::<usize>();
-                local[word / 64].starts |= 1u64 << (word % 64);
-            }
-            let mut preceding = 0;
-            for block in local {
-                block.preceding = preceding;
-                preceding += block.starts.count_ones() as usize;
-            }
-            debug_assert_eq!(preceding, range.count);
-        }
+        let uninit = &mut blocks.spare_capacity_mut()[..block_count];
         #[cfg(not(target_family = "wasm"))]
-        if let Some(pool) = pool {
-            parallel::index_blocks(&mut blocks, ranges, variables, pool);
+        let pool = match pool {
+            Some(pool) => {
+                parallel::index_variables(ranges, spaces, uninit, demands, pool)?;
+                true
+            }
+            None => false,
+        };
+        #[cfg(target_family = "wasm")]
+        let pool = false;
+        if !pool {
+            for range in ranges.iter().filter(|range| range.fixed_extent.is_none()) {
+                let blocks = &mut uninit[range.blocks()];
+                VariableBlock::index(range, &spaces[range.kind], blocks, demands)?;
+            }
         }
+        // SAFETY: the chunks' blocks are all there is, and each was filled in.
+        unsafe { blocks.set_len(block_count) };
         Ok(Self { slots, blocks })
     }
 
@@ -1640,12 +1915,20 @@ impl RangeIndex {
         bits.count_ones() as usize
     }
 
+    /// The number and the offset of the last object that starts at or before
+    /// this offset in a chunk.
     #[inline]
-    fn variable_owner(&self, range: &ChunkRange, relative: usize) -> Option<usize> {
-        let word = relative / align_of::<usize>();
-        let block = &self.blocks[range.variable_block_first + word / 64];
-        let mask = u64::MAX >> (63 - word % 64);
-        (block.preceding + self.count_starts(block.starts & mask)).checked_sub(1)
+    fn variable_owner(&self, range: &ChunkRange, relative: usize) -> Option<(usize, usize)> {
+        let word = relative / size_of::<usize>();
+        let block = &self.blocks[range.block_first + word / 64];
+        let starts = block.starts & (u64::MAX >> (63 - word % 64));
+        let count = block.preceding as usize + self.count_starts(starts);
+        let start = if starts != 0 {
+            (word | 63) - starts.leading_zeros() as usize
+        } else {
+            block.last as usize
+        };
+        Some((count.checked_sub(1)?, start * size_of::<usize>()))
     }
 
     #[inline]
@@ -1667,33 +1950,28 @@ impl RangeIndex {
 }
 
 #[inline(always)]
-fn find(
-    variables: &[VariableObject],
-    ranges: &[ChunkRange],
-    index: &RangeIndex,
-    pointer: Pointer,
-) -> Option<Located> {
+fn find(ranges: &[ChunkRange], index: &RangeIndex, pointer: Pointer) -> Option<Located> {
     let address = pointer.as_ptr() as usize;
     let range = index.find(ranges, address)?;
     let relative = address - range.pointer.as_ptr() as usize;
-    let local = if let Some(extent) = range.fixed_extent {
-        slot_index(relative, extent, range.reciprocal)
-    } else {
-        index.variable_owner(range, relative)?
-    };
-    let (source, bytes) = range.object(variables, local);
-    let offset = address - source.as_ptr() as usize;
-    (offset < bytes.max(1)).then_some(Located {
-        index: range.first + local,
-        small: if range.small_first == usize::MAX {
-            usize::MAX
+    let (local, start, bytes) =
+        if let (Some(extent), Some(bytes)) = (range.fixed_extent, range.fixed_size) {
+            let local = slot_index(relative, extent, range.reciprocal);
+            (local, local * extent, bytes)
         } else {
-            range.small_first + local
-        },
+            let (local, start) = index.variable_owner(range, relative)?;
+            // SAFETY: the index has the starts of this chunk's objects.
+            (local, start, unsafe { range.variable_bytes(start) })
+        };
+    let offset = relative - start;
+    if offset >= bytes.max(1) {
+        return None;
+    }
+    // SAFETY: an initialized allocation in this chunk starts there.
+    let source = unsafe { Pointer::new_unchecked(range.pointer.as_ptr().add(start)) };
+    Some(Located {
         offset,
-        source,
-        bytes,
-        kind: range.kind,
+        ..range.located(local, source, bytes)
     })
 }
 
@@ -1777,7 +2055,9 @@ struct Worklist {
 }
 
 impl Worklist {
-    const BLOCK: usize = 32 * 1024;
+    /// Half a MiB: the smaller the blocks, the more of them have a first page,
+    /// which the allocator writes to. From 1 MiB on they would be pre-faulted.
+    const BLOCK: usize = 64 * 1024;
 
     fn new(capacity: usize) -> Result<Self> {
         let mut blocks = reserved(capacity.div_ceil(Self::BLOCK))?;
@@ -1857,7 +2137,6 @@ struct SerialTracer<'a> {
     #[cfg(feature = "trace-counts")]
     counts: &'a mut TraceCounts,
     forwarded: &'a mut Forwarding,
-    variables: &'a [VariableObject],
     ranges: &'a [ChunkRange],
     range_index: &'a RangeIndex,
     spaces: &'a [Space],
@@ -1865,6 +2144,9 @@ struct SerialTracer<'a> {
     descriptors: &'static [Descriptor],
     major: bool,
     compaction: Option<&'a Compaction>,
+    pruning: Option<&'a Pruning<'a>>,
+    pruning_counts: &'a mut pruning::Counts,
+    remembered: bool,
     pending: &'a mut Worklist,
 }
 
@@ -1912,6 +2194,90 @@ impl<'a> Tracer<'a> {
             #[cfg(not(target_family = "wasm"))]
             TracerKind::Repair(repair) => repair.relocate(pointer.cast()).cast(),
         }
+    }
+
+    /// The context of a pruned collection while it is marking, and `None` in
+    /// every other pass: in collections that prune nothing, and during pointer
+    /// repair, where every field is an edge again.
+    ///
+    /// While this is `Some`, `relocate` returns the surviving copy of an
+    /// object, which stays where it is until marking ends. It may be read if
+    /// this collection [`weakens`](Tracer::weakens) it.
+    #[inline(always)]
+    pub fn pruning(&self) -> Option<&'a Context> {
+        let pruning = match &self.inner {
+            TracerKind::Serial(serial) => serial.pruning,
+            #[cfg(not(target_family = "wasm"))]
+            TracerKind::Parallel(parallel) => parallel.pruning(),
+            #[cfg(not(target_family = "wasm"))]
+            TracerKind::Repair(_) => None,
+        };
+        pruning.map(|pruning| pruning.context)
+    }
+
+    /// Whether the fields of a pruned kind's object are weak in this collection,
+    /// so that an owner has to ask for those it needs: `survivor` is what
+    /// `relocate` returned for the unmodified edge `edge`. A major collection
+    /// weakens them all. A minor one weakens what it promotes, which has moved,
+    /// and not what was old before: that stays in place and is traced in full if
+    /// it has changed, perhaps by another worker at this moment.
+    #[inline(always)]
+    pub fn weakens(&self, edge: Pointer, survivor: Pointer) -> bool {
+        edge != survivor
+            || match &self.inner {
+                TracerKind::Serial(serial) => serial.major,
+                #[cfg(not(target_family = "wasm"))]
+                TracerKind::Parallel(parallel) => parallel.major(),
+                #[cfg(not(target_family = "wasm"))]
+                TracerKind::Repair(_) => false,
+            }
+    }
+
+    /// Whether the object whose callback is running was old before this minor
+    /// collection, and is traced because it has changed.
+    #[inline(always)]
+    pub fn is_remembered(&self) -> bool {
+        match &self.inner {
+            TracerKind::Serial(serial) => serial.remembered,
+            #[cfg(not(target_family = "wasm"))]
+            TracerKind::Parallel(parallel) => parallel.remembered,
+            #[cfg(not(target_family = "wasm"))]
+            TracerKind::Repair(_) => false,
+        }
+    }
+
+    /// Claim the request for every field of `survivor`, for an owner that may
+    /// read any of them. Returns whether the caller has to make it: the first
+    /// claim in a collection wins, and later ones have nothing left to do. An
+    /// external object is never claimed, as none of its fields are traced.
+    ///
+    /// # Safety
+    /// `survivor` must have been returned by `relocate` in this marking pass,
+    /// which must [weaken](Tracer::weakens) it.
+    pub unsafe fn claim_all_fields(&mut self, survivor: Pointer) -> bool {
+        debug_assert!(self.pruning().is_some());
+        match &mut self.inner {
+            TracerKind::Serial(serial) => serial.old.claim_all_fields(survivor),
+            #[cfg(not(target_family = "wasm"))]
+            TracerKind::Parallel(parallel) => parallel.claim_all_fields(survivor),
+            #[cfg(not(target_family = "wasm"))]
+            TracerKind::Repair(_) => unreachable!("repair requests no fields"),
+        }
+    }
+
+    /// Report how many objects an owner walked through, and how many fields it
+    /// requested, for [`Stats`].
+    #[inline]
+    pub fn count_requests(&mut self, steps: usize, requests: usize) {
+        let counts = match &mut self.inner {
+            TracerKind::Serial(serial) => &mut *serial.pruning_counts,
+            #[cfg(not(target_family = "wasm"))]
+            TracerKind::Parallel(parallel) => parallel.pruning_counts(),
+            #[cfg(not(target_family = "wasm"))]
+            TracerKind::Repair(_) => unreachable!("repair requests no fields"),
+        };
+        counts.steps += steps;
+        counts.requests += requests;
     }
 
     /// Rewrite an explicit pointer slot.
@@ -2050,7 +2416,7 @@ impl SerialTracer<'_> {
 
     #[inline(always)]
     fn relocate_young(&mut self, pointer: Pointer) -> Pointer {
-        let Some(object) = find(self.variables, self.ranges, self.range_index, pointer) else {
+        let Some(object) = find(self.ranges, self.range_index, pointer) else {
             return pointer;
         };
         let target = self.forward_with(&object, Self::promote);
@@ -2140,7 +2506,6 @@ pub struct Relocation<'a> {
     major: bool,
     compaction: Option<&'a Compaction>,
     forwarded: &'a Forwarding,
-    variables: &'a [VariableObject],
     ranges: &'a [ChunkRange],
     range_index: &'a RangeIndex,
 }
@@ -2157,7 +2522,7 @@ impl Relocation<'_> {
     /// or the unchanged address for an external/permanent pointer. Interior
     /// offsets are preserved. This lookup never makes an object live.
     pub fn lookup(&self, pointer: Pointer) -> Option<Pointer> {
-        let Some(object) = find(self.variables, self.ranges, self.range_index, pointer) else {
+        let Some(object) = find(self.ranges, self.range_index, pointer) else {
             return if let Some(plan) = self.compaction {
                 self.old.compacted(pointer, self.descriptors, plan)
             } else {
@@ -2243,9 +2608,7 @@ mod tests {
 
     fn chunk(layout: Layout) -> Chunk {
         Chunk {
-            // SAFETY: the layouts used below are nonempty.
-            pointer: Pointer::new(unsafe { alloc(layout) }).unwrap(),
-            layout,
+            run: Run::allocate(&BlockBudget::new(None), Region::Other, layout).unwrap(),
             used: 0,
             first_variable: 0,
         }
@@ -2254,8 +2617,12 @@ mod tests {
     #[test]
     fn spare_chunks_keep_only_the_pooled_layout_up_to_the_limit() {
         let pooled = Layout::from_size_align(1 << 20, 4096).unwrap();
-        let mut spare = SpareChunks::new(1 << 20);
-        assert_eq!(spare.take(pooled), None);
+        let mut spare = SpareChunks::new(1 << 20, BlockBudget::new(None));
+        let take = |spare: &mut SpareChunks, layout| {
+            let run = spare.take(Region::Cells, layout)?;
+            Some(run.pointer())
+        };
+        assert_eq!(take(&mut spare, pooled), None);
 
         let first = chunk(pooled);
         let address = first.pointer;
@@ -2276,17 +2643,12 @@ mod tests {
         assert_eq!(spare.bytes(), 2 << 20);
 
         assert_eq!(
-            spare.take(Layout::from_size_align(1 << 20, 8).unwrap()),
+            take(&mut spare, Layout::from_size_align(1 << 20, 8).unwrap()),
             None
         );
-        let second = spare.take(pooled).unwrap();
-        assert_eq!(spare.take(pooled), Some(address));
-        assert_eq!(spare.take(pooled), None);
-        // SAFETY: both were allocated with `pooled` and are owned here again.
-        unsafe {
-            dealloc(second.as_ptr(), pooled);
-            dealloc(address.as_ptr(), pooled);
-        }
+        assert!(take(&mut spare, pooled).is_some());
+        assert_eq!(take(&mut spare, pooled), Some(address));
+        assert_eq!(take(&mut spare, pooled), None);
     }
 
     #[test]
@@ -2449,10 +2811,13 @@ mod tests {
                 trace,
                 drop: None,
             };
-            let mut space = Space::new(&descriptor).unwrap();
+            let mut space = Space::new(&descriptor, Region::Other).unwrap();
             let extent = space.extent(8).unwrap();
             space
-                .add_chunk(1 << 20, &mut SpareChunks::new(1 << 20))
+                .add_chunk(
+                    1 << 20,
+                    &mut SpareChunks::new(1 << 20, BlockBudget::new(None)),
+                )
                 .unwrap();
             assert_eq!(space.chunks[0].layout.align(), alignment.max(4096));
             assert_eq!(space.chunks[0].layout.size(), 1 << 20);
@@ -2480,7 +2845,7 @@ mod tests {
                 steady_threshold_bytes: None,
                 trace_collections: false,
                 threshold_bytes: usize::MAX,
-                stress: false,
+                ..Config::default()
             },
             &FIXED,
         )
@@ -2522,7 +2887,7 @@ mod tests {
 
     #[test]
     fn bitmap_rank_counts_set_bits() {
-        let index = RangeIndex::new(&mut [], &[]).unwrap();
+        let index = RangeIndex::new(&[], 0, &[]).unwrap();
         let mut bits = 0x123456789abcdef0u64;
         for _ in 0..10000 {
             bits ^= bits << 13;
@@ -2537,23 +2902,34 @@ mod tests {
         }
     }
 
+    /// Writes the objects' lengths where the nursery has them.
+    fn write_lengths(chunk: *mut u8, objects: &[(usize, usize)]) {
+        for &(offset, bytes) in objects {
+            // SAFETY: the callers' chunks are aligned and have room for it.
+            unsafe { chunk.add(offset).cast::<usize>().sub(1).write(bytes) };
+        }
+    }
+
+    fn variable_space() -> Space {
+        unsafe fn trace(_: Pointer, _: usize, _: &mut Tracer<'_>) {}
+        let descriptor = Descriptor {
+            name: "variable",
+            fixed_size: None,
+            alignment: align_of::<usize>(),
+            trace,
+            drop: None,
+        };
+        Space::new(&descriptor, Region::Other).unwrap()
+    }
+
     #[test]
     fn chunk_lookup_handles_unordered_chunks_padding_and_interior_offsets() {
-        let mut backing = [0u8; 128];
-        let base = backing.as_mut_ptr();
+        let mut backing = [0usize; 16];
+        let base = backing.as_mut_ptr().cast::<u8>();
         let pointer = |offset| Pointer::new(base.wrapping_add(offset)).unwrap();
         // Object ordinals follow allocation order, not virtual-address order.
-        let variables = [
-            VariableObject {
-                offset: 8,
-                bytes: 3,
-            },
-            VariableObject {
-                offset: 24,
-                bytes: 9,
-            },
-        ];
-        let mut ranges = [
+        write_lengths(base, &[(8, 3), (24, 9)]);
+        let ranges = [
             ChunkRange {
                 reciprocal: 0,
                 pointer: pointer(0),
@@ -2561,10 +2937,11 @@ mod tests {
                 first: 2,
                 count: 2,
                 kind: 1,
+                prefix: size_of::<usize>(),
                 fixed_size: None,
                 fixed_extent: None,
-                variable_first: 0,
-                variable_block_first: 0,
+                alignment: align_of::<usize>(),
+                block_first: 0,
                 small_first: usize::MAX,
             },
             ChunkRange {
@@ -2574,14 +2951,15 @@ mod tests {
                 first: 0,
                 count: 2,
                 kind: 0,
+                prefix: 0,
                 fixed_size: Some(12),
                 fixed_extent: Some(16),
-                variable_first: 0,
-                variable_block_first: 0,
+                alignment: align_of::<usize>(),
+                block_first: 0,
                 small_first: usize::MAX,
             },
         ];
-        let index = RangeIndex::new(&mut ranges, &variables).unwrap();
+        let index = RangeIndex::new(&ranges, 1, &[variable_space(), variable_space()]).unwrap();
         for (address, expected) in [
             (0, None),
             (8, Some((2, 0))),
@@ -2599,8 +2977,7 @@ mod tests {
             (96, None),
         ] {
             assert_eq!(
-                find(&variables, &ranges, &index, pointer(address))
-                    .map(|object| (object.index, object.offset)),
+                find(&ranges, &index, pointer(address)).map(|object| (object.index, object.offset)),
                 expected,
                 "{address:x}"
             );
@@ -2625,43 +3002,55 @@ mod tests {
 
     #[test]
     fn variable_rank_index_matches_owners_across_bitmap_and_chunk_boundaries() {
-        let mut backing = vec![0usize; 2048];
-        let base = backing.as_mut_ptr().cast::<u8>();
-        let variables = [
-            (8, 100),
-            (504, 0),
-            (512, 128),
-            (1024, 1000),
-            (2040, 2048),
-            (4096, 4096),
-            (8200, 32),
-        ]
-        .map(|(offset, bytes)| VariableObject { offset, bytes });
-        let mut ranges = [ChunkRange {
-            reciprocal: 0,
-            pointer: Pointer::new(base).unwrap(),
-            end: base as usize + 8240,
-            first: 17,
-            count: variables.len(),
-            kind: 1,
-            fixed_size: None,
-            fixed_extent: None,
-            variable_first: 0,
-            variable_block_first: 0,
-            small_first: usize::MAX,
-        }];
-        let index = RangeIndex::new(&mut ranges, &variables).unwrap();
-        for address in 0..8248 {
-            let expected = variables.iter().enumerate().find_map(|(i, object)| {
-                (address >= object.offset && address < object.offset + object.bytes.max(1))
-                    .then_some((17 + i, address.wrapping_sub(object.offset)))
+        // The second object starts in the first word of a bitmap block or in the
+        // last one. Some blocks have no start, among them the last ones.
+        for first in [480, 488] {
+            let mut backing = vec![0usize; 2048];
+            let base = backing.as_mut_ptr().cast::<u8>();
+            let mut end = 0;
+            let objects = [first, 0, 128, 1000, 2048, 4096, 32, 3000].map(|bytes: usize| {
+                let offset = end + size_of::<usize>();
+                end = offset + bytes.max(1).next_multiple_of(size_of::<usize>());
+                (offset, bytes)
             });
-            let pointer = Pointer::new(base.wrapping_add(address)).unwrap();
-            assert_eq!(
-                find(&variables, &ranges, &index, pointer).map(|o| (o.index, o.offset)),
-                expected,
-                "address {address}"
-            );
+            write_lengths(base, &objects);
+            let ranges = [ChunkRange {
+                reciprocal: 0,
+                pointer: Pointer::new(base).unwrap(),
+                end: base as usize + end,
+                first: 17,
+                count: objects.len(),
+                kind: 0,
+                prefix: size_of::<usize>(),
+                fixed_size: None,
+                fixed_extent: None,
+                alignment: align_of::<usize>(),
+                block_first: 0,
+                small_first: usize::MAX,
+            }];
+            let blocks = VariableBlock::count(end).unwrap();
+            let index = RangeIndex::new(&ranges, blocks, &[variable_space()]).unwrap();
+            for address in 0..end + 8 {
+                let expected = objects
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, &(offset, bytes))| {
+                        (address >= offset && address < offset + bytes.max(1))
+                            .then(|| (17 + i, address - offset))
+                    });
+                let pointer = Pointer::new(base.wrapping_add(address)).unwrap();
+                assert_eq!(
+                    find(&ranges, &index, pointer).map(|o| (o.index, o.offset)),
+                    expected,
+                    "address {address}"
+                );
+            }
+            let mut listed = Vec::new();
+            ranges[0].objects(|local, source, bytes| {
+                assert_eq!(local, listed.len());
+                listed.push((source.as_ptr() as usize - base as usize, bytes));
+            });
+            assert_eq!(listed, objects);
         }
     }
 

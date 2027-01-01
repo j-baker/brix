@@ -625,18 +625,11 @@ fn derivation_strict_internal<'a>(
     };
     // `fillInOutputPaths` if the outputs are deferred, then
     // `writeDerivation`.
-    let drv_path = ev
+    let (drv_path, drv_outputs) = ev
         .add_derivation(drv, deferred)
         .map_err(|e| add_error(ev, e))?;
 
     let interned = ev.intern_store_path(&drv_path);
-    // The derivation now lives in the store; its outputs are read back from
-    // there rather than cloned before the move.
-    let store = ev.store.borrow();
-    let drv_outputs = &store
-        .derivation(&drv_path)
-        .expect("derivation was just added")
-        .outputs;
     let mut result: Vec<Attr<'a>> = Vec::with_capacity(1 + drv_outputs.len());
     let drv_context = ev
         .bump
@@ -645,7 +638,7 @@ fn derivation_strict_internal<'a>(
         sym::DRV_PATH,
         ev.mk_string_view(interned.full.as_bytes(), drv_context),
     ));
-    for (name, output) in drv_outputs {
+    for (name, output) in &drv_outputs {
         let value = match (output, &fixed_path) {
             // Computed above; no need to hash it again.
             (DerivationOutput::CAFixed(_), Some(path)) => {
@@ -655,7 +648,6 @@ fn derivation_strict_internal<'a>(
         };
         result.push(ev.attr(ev.intern(name), value));
     }
-    drop(store);
     Ok(ev.mk_attrs(result, SrcPos::NONE))
 }
 
@@ -740,7 +732,8 @@ fn add_drv_closure(ev: &Evaluator<'_>, drv: &mut Derivation, d: &str) -> Result<
     for j in ev.closure_of(&d) {
         if j.is_derivation() {
             if let Some(inner) = ev.store.borrow().derivation(&j) {
-                drv.input_drvs.insert(j.clone(), inner.output_names());
+                drv.input_drvs
+                    .insert(j.clone(), inner.output_names().clone());
             }
         }
         drv.input_srcs.insert(j);
@@ -868,12 +861,17 @@ impl<'a> Evaluator<'a> {
     /// `VirtualStore::add_derivation`, holding the store only to look up
     /// the inputs' hashes and to record the result. Serialising and
     /// hashing the derivation, which is most of the work, happens in
-    /// between, so evaluation threads do not queue for the store here.
+    /// between, and compressing the block of derivations it may fill
+    /// happens afterwards, so evaluation threads do not queue for the
+    /// store here. Returns the derivation's path and its outputs.
     pub(crate) fn add_derivation(
         &self,
         drv: Derivation,
         fill_in: bool,
-    ) -> std::result::Result<StorePath, brix_store::VirtualStoreError> {
+    ) -> std::result::Result<
+        (StorePath, BTreeMap<BString, DerivationOutput>),
+        brix_store::VirtualStoreError,
+    > {
         let (known, xp) = {
             let store = self.store.borrow();
             (store.input_hashes(&drv), store.xp())
@@ -882,7 +880,7 @@ impl<'a> Evaluator<'a> {
             Some(inputs) => inputs,
             None => self.store.borrow_mut().memoise_input_hashes(&drv),
         };
-        let hashed = brix_store::HashedDerivation::new(
+        let mut hashed = brix_store::HashedDerivation::new(
             &self.config.store_dir,
             xp,
             drv,
@@ -890,11 +888,15 @@ impl<'a> Evaluator<'a> {
             &inputs,
             |path| self.store.borrow().is_hashed_derivation(path),
         )?;
-        if hashed.is_stored() {
-            // Nothing to record: leave the store to its readers.
-            return Ok(hashed.path().clone());
+        // With nothing to record, leave the store to its readers.
+        if !hashed.is_stored() {
+            // The store is locked for this statement only.
+            let full_block = self.store.borrow_mut().add_hashed_derivation(&mut hashed);
+            if let Some(block) = full_block {
+                block.compress();
+            }
         }
-        Ok(self.store.borrow_mut().add_hashed_derivation(hashed))
+        Ok(hashed.into_path_and_outputs())
     }
 
     /// The interned form of `path`, rendered on first use.
@@ -993,7 +995,9 @@ impl<'a> Evaluator<'a> {
                 continue;
             }
             match store.get(&p) {
-                Some(brix_store::StoreObject::Derivation(d)) => todo.extend(d.references()),
+                Some(brix_store::StoreObject::Derivation(d)) => {
+                    todo.extend(d.input_drvs().iter().chain(d.input_srcs()).cloned())
+                }
                 Some(brix_store::StoreObject::Text { references, .. }) => {
                     todo.extend(references.iter().cloned())
                 }
@@ -1011,18 +1015,16 @@ pub fn imported_drv_to_value<'a>(
     path: &PathVal<'a>,
     store_path: &StorePath,
 ) -> Result<Value<'a>> {
-    let drv = ev
-        .store
-        .borrow()
-        .derivation(store_path)
-        .cloned()
+    let stored = ev.store.borrow().derivation(store_path).cloned();
+    let drv = stored
         .ok_or_else(|| {
             ev.error_at(
                 ErrorKind::Eval,
                 msg!("path '", path.path, "' is not a valid derivation"),
                 pos,
             )
-        })?;
+        })?
+        .read();
     let drv_base = ev.intern_store_path(store_path).base;
     let mut attrs: Vec<Attr<'a>> = Vec::new();
     attrs.push(ev.attr(

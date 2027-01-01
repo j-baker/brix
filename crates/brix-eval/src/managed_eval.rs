@@ -34,9 +34,11 @@ pub(crate) trait Code {
     ) -> Result<ValueRoot<'r, 'h>>;
 
     /// A suspended application supplies its own temporary frame. Implementors
-    /// may use it for one reduction: the caller stores a successful result
-    /// without collecting, then drops the frame. Error temporaries may survive
-    /// the single failure-memoization allocation, never a subsequent call loop.
+    /// may use it for one reduction: the caller stores a successful result, then
+    /// drops the frame. Storing collects at most once, for a number that does not
+    /// fit in a cell, so the result has to be rooted like anything else. Error
+    /// temporaries may survive the single failure-memoization allocation, never a
+    /// subsequent call loop.
     /// Stack and call-depth guards remain the implementation's responsibility.
     fn call_in_frame<'r, 'h>(
         &self,

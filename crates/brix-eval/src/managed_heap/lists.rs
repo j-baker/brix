@@ -102,7 +102,7 @@ impl<'h> Heap<'h> {
                 elements.add(index).write(CellRef::new(cell.raw.read()));
             }
         }
-        let value = roots.push::<ValueKind>(RawValue::List(pointer));
+        let value = roots.push_value(RawValue::List(pointer));
         if elems.is_empty() {
             self.empty_list = Some(self.persist(value));
         }
@@ -130,7 +130,7 @@ impl<'h> Heap<'h> {
         // takes more than one byte of memory.
         let len = left_len + right_len;
         let pointer = self.reserve(LIST, RawList::bytes(len)?)?.cast::<RawList>();
-        let (RawValue::List(left), RawValue::List(right)) = (left.raw.read(), right.raw.read())
+        let (RawValue::List(left), RawValue::List(right)) = (left.raw_value(), right.raw_value())
         else {
             unreachable!("a collection does not change what a value is")
         };
@@ -143,7 +143,7 @@ impl<'h> Heap<'h> {
             std::ptr::copy_nonoverlapping(left.as_ptr(), elements.as_ptr(), left.len());
             std::ptr::copy_nonoverlapping(right.as_ptr(), end.as_ptr(), right.len());
         }
-        Ok(roots.push::<ValueKind>(RawValue::List(pointer)))
+        Ok(roots.push_value(RawValue::List(pointer)))
     }
 }
 
@@ -164,6 +164,6 @@ impl<'v, 'h> ListView<'v, 'h> {
         Some(CellView::new(cell.get()))
     }
     pub fn root<'r>(self, roots: &Roots<'r, 'h>) -> ValueRoot<'r, 'h> {
-        roots.push::<ValueKind>(RawValue::List(self.pointer))
+        roots.push_value(RawValue::List(self.pointer))
     }
 }

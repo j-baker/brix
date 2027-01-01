@@ -14,7 +14,7 @@ use brix_gc::range::{
     free_space, install_prefault, may_be_old, purge, BlockBudget, RangeError, Region, Run, BLOCK,
     END, START,
 };
-use brix_gc::raw::{Descriptor, RawHeap, SpareChunkPool, Tracer};
+use brix_gc::raw::{Batch, Descriptor, RawHeap, SpareChunkPool, Tracer};
 use brix_gc::{Config, Error};
 use rustix::mm::{mmap_anonymous, MapFlags, ProtFlags};
 use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
@@ -537,10 +537,10 @@ fn object_with_room(
     roots: &mut [NonNull<u8>],
     len: usize,
 ) -> Result<NonNull<u8>, Error> {
-    let extent = heap.allocation_extent(0, len)?;
-    if !heap.claim(extent) {
+    let batch = Batch::one(heap.allocation_extent(0, len)?);
+    if !heap.claim(batch) {
         collect(heap, roots)?;
-        heap.claim_after_compaction(extent)?;
+        heap.claim_after_compaction(batch)?;
     }
     object(heap, len, len as u8)
 }
@@ -647,6 +647,52 @@ fn a_large_object_gets_the_memory_of_garbage_or_an_error_about_pieces() {
     );
 }
 
+/// Only an object needs its memory in one piece, not all that are made together.
+#[test]
+fn many_small_objects_fit_into_scattered_blocks() {
+    alone("many_small_objects_fit_into_scattered_blocks", || {
+        limit_address_space(512 * MIB);
+        // Leaves no free run of more than 1 MiB.
+        let other = BlockBudget::new(None);
+        let mut kept: Vec<_> = std::iter::from_fn(|| allocate(&other, MIB / BLOCK).ok())
+            .enumerate()
+            .collect();
+        kept.retain(|(index, _)| index % 2 == 0);
+
+        for chunk_bytes in [BLOCK, 2 * MIB] {
+            let mut heap = heap(Config {
+                chunk_bytes,
+                threshold_bytes: usize::MAX,
+                ..Config::default()
+            });
+            const SMALL: usize = 1000;
+            let extent = heap.allocation_extent(0, SMALL).unwrap();
+            let mut batch = Batch::default();
+            batch.add(extent, 8 * MIB / extent).unwrap();
+            assert!(!heap.claim(Batch::one(batch.bytes)));
+            // Too large for the free runs, though not for the larger chunks.
+            assert!(!heap.claim(Batch::one(3 * MIB / 2)));
+            assert!(heap.claim(batch));
+            heap.claim_after_compaction(batch).unwrap();
+            // And all of them can survive.
+            let mut roots: Vec<_> = (0..batch.bytes / extent)
+                .map(|_| object(&mut heap, SMALL, 3).unwrap())
+                .collect();
+            collect(&mut heap, &mut roots).unwrap();
+            for &object in &roots {
+                assert_object(object, SMALL, 3);
+            }
+            // So can an object of several blocks.
+            const MEDIUM: usize = 5 * BLOCK;
+            let medium = Batch::one(heap.allocation_extent(0, MEDIUM).unwrap());
+            assert!(heap.claim(medium));
+            let mut roots = [object(&mut heap, MEDIUM, 4).unwrap()];
+            collect(&mut heap, &mut roots).unwrap();
+            assert_object(roots[0], MEDIUM, 4);
+        }
+    });
+}
+
 #[test]
 fn heaps_that_share_their_chunks_cannot_count_on_the_same_blocks() {
     let config = Config {
@@ -661,7 +707,7 @@ fn heaps_that_share_their_chunks_cannot_count_on_the_same_blocks() {
     const LEN: usize = 3 * MIB;
     let granted = heaps
         .iter_mut()
-        .filter_map(|heap| heap.claim(LEN).then_some(()))
+        .filter_map(|heap| heap.claim(Batch::one(LEN)).then_some(()))
         .count();
     assert!((1..4).contains(&granted), "{granted}");
     // Whoever has a claim can use it, and then everything can survive.
@@ -679,7 +725,7 @@ fn heaps_that_share_their_chunks_cannot_count_on_the_same_blocks() {
         .iter()
         .for_each(|&object| assert_object(object, LEN, 5));
     // The collection ended all claims.
-    assert!(heaps[3].claim(LEN));
+    assert!(heaps[3].claim(Batch::one(LEN)));
 }
 
 /// The first nursery is much larger than the later ones, and the old generation

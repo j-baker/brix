@@ -35,6 +35,37 @@ const CHUNKS_AHEAD: usize = 2;
 /// memory each collection finds.
 const LEAST_FREE: usize = 16;
 
+/// Objects that are to be allocated without a collection in between.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Batch {
+    /// The sum of their extents.
+    pub bytes: usize,
+    /// The extent of the largest, or more. Only one that is larger than the smallest
+    /// nursery chunk makes a difference: it needs free blocks that are next to each
+    /// other.
+    pub largest: usize,
+}
+
+impl Batch {
+    /// A single object.
+    pub fn one(extent: usize) -> Self {
+        Self {
+            bytes: extent,
+            largest: extent,
+        }
+    }
+
+    /// Adds `count` objects of this extent.
+    pub fn add(&mut self, extent: usize, count: usize) -> Result<()> {
+        self.bytes = extent
+            .checked_mul(count)
+            .and_then(|bytes| bytes.checked_add(self.bytes))
+            .ok_or(Error::AllocationTooLarge)?;
+        self.largest = self.largest.max(extent);
+        Ok(())
+    }
+}
+
 /// What has to stay free, in bytes of blocks.
 #[derive(Default)]
 pub(super) struct Claims {
@@ -116,9 +147,19 @@ impl RawHeap {
 
     /// Opens a nursery chunk that an object of this extent fits into.
     pub(super) fn refill(&mut self, kind: usize, extent: usize) -> Result<()> {
-        let bytes = self.chunk_bytes.max(extent);
+        let mut bytes = self.chunk_bytes.max(extent);
+        let smallest_chunk = self.smallest_chunk();
         let mut spare = self.spare.lock();
-        self.spaces[kind].add_chunk(bytes, &mut spare)?;
+        match self.spaces[kind].add_chunk(bytes, &mut spare) {
+            // A claim counts free blocks, and these may be too scattered for a large
+            // chunk. Small ones then have to do until the next claim.
+            Err(Error::AddressSpace(_)) if smallest_chunk.max(extent) < bytes => {
+                self.chunk_bytes = smallest_chunk;
+                bytes = smallest_chunk.max(extent);
+                self.spaces[kind].add_chunk(bytes, &mut spare)?;
+            }
+            added => added?,
+        }
         let copies = copies(bytes, bytes > self.chunk_bytes);
         let used = (whole_blocks(bytes) + copies).min(self.promised);
         self.promised -= used;
@@ -128,15 +169,15 @@ impl RawHeap {
         Ok(())
     }
 
-    /// Before allocating objects of `pending` bytes in all without collecting in
-    /// between: whether there is room for them and for the collection after them.
+    /// Before allocating `pending`: whether there is room for it and for the
+    /// collection after it.
     /// If not, run a compacting collection and call
     /// [`RawHeap::claim_after_compaction`].
     #[inline]
-    pub fn claim(&mut self, pending: usize) -> bool {
+    pub fn claim(&mut self, pending: Batch) -> bool {
         // The common case. A large object also needs a free run of its size.
-        if pending <= self.chunk_bytes
-            && self.promised >= claim_size(self.chunk_bytes, PARTIAL_CHUNKS, pending)
+        if pending.largest <= self.smallest_chunk()
+            && self.promised >= claim_size(self.chunk_bytes, PARTIAL_CHUNKS, pending.bytes)
         {
             return true;
         }
@@ -146,7 +187,7 @@ impl RawHeap {
     /// [`RawHeap::claim`] when a compacting collection has just ended and no
     /// mutator has run since. Fails if the heap is as good as full: if this
     /// mutator or the others would soon have to compact it again.
-    pub fn claim_after_compaction(&mut self, pending: usize) -> Result<()> {
+    pub fn claim_after_compaction(&mut self, pending: Batch) -> Result<()> {
         // Large objects may need the blocks in one piece, and the error should
         // not count them as used.
         let (capacity, for_others) = {
@@ -172,7 +213,7 @@ impl RawHeap {
     /// Replaces this heap's claim, provided that `least` bytes stay free. Settles
     /// the size of the chunks that it covers.
     #[cold]
-    fn try_claim(&mut self, pending: usize, least: usize) -> std::result::Result<(), RangeError> {
+    fn try_claim(&mut self, pending: Batch, least: usize) -> std::result::Result<(), RangeError> {
         let for_others = {
             let claims = &mut self.spare.lock().claims;
             claims.mutators += usize::from(!self.counted);
@@ -187,12 +228,12 @@ impl RawHeap {
 
     fn claim_chunks(
         &mut self,
-        pending: usize,
+        pending: Batch,
         chunks: usize,
         chunk_bytes: usize,
         least: usize,
     ) -> std::result::Result<(), RangeError> {
-        let claim = claim_size(chunk_bytes, chunks, pending);
+        let claim = claim_size(chunk_bytes, chunks, pending.bytes);
         let mut spare = self.spare.lock();
         let claims = &mut spare.claims;
         let before = claims.promised;
@@ -204,12 +245,11 @@ impl RawHeap {
             .saturating_add(least);
         let room = if needed > spare.available() {
             Err(spare.budget.shortage(needed))
-        } else if pending > chunk_bytes {
-            // The object, and its copy in the old generation.
-            range::find_runs(
-                Region::Other,
-                [pending, pending.saturating_add(pending / 4)],
-            )
+        } else if pending.largest > self.smallest_chunk() {
+            // The object, and its copy in the old generation. That there is a run for
+            // a chunk of more than one object is not checked: see `refill`.
+            let copy = pending.largest.saturating_add(pending.largest / 4);
+            range::find_runs(Region::Other, [pending.largest, copy])
         } else {
             Ok(())
         };
@@ -294,11 +334,14 @@ mod tests {
             'run: for turn in 0..(live + 64) * MIB / (64 * OBJECT) {
                 let heap = turn % heaps.len();
                 for _ in 0..64 {
-                    if !heaps[heap].claim(OBJECT) {
+                    if !heaps[heap].claim(Batch::one(OBJECT)) {
                         compactions += 1;
                         assert!(compactions < 40, "{live} MiB live: turn {turn}");
                         compact(&mut heaps, &mut roots);
-                        if heaps[heap].claim_after_compaction(OBJECT).is_err() {
+                        if heaps[heap]
+                            .claim_after_compaction(Batch::one(OBJECT))
+                            .is_err()
+                        {
                             full = true;
                             break 'run;
                         }
@@ -338,11 +381,11 @@ mod tests {
         for _ in 0..300 {
             for &bytes in &sizes {
                 let [heap] = &mut heaps;
-                let extent = heap.allocation_extent(0, bytes).unwrap();
-                if !heap.claim(extent) {
+                let batch = Batch::one(heap.allocation_extent(0, bytes).unwrap());
+                if !heap.claim(batch) {
                     compact(&mut heaps, &mut []);
                     let [heap] = &mut heaps;
-                    heap.claim_after_compaction(extent).unwrap();
+                    heap.claim_after_compaction(batch).unwrap();
                     with_one_worker += usize::from(heap.stats().last_collection_workers == 1);
                 }
                 // SAFETY: nothing reads the contents, and there are no edges.
@@ -383,7 +426,7 @@ mod tests {
                     let mut allocated = 0;
                     while allocated < 6 << 20 {
                         let extent = heap.allocation_extent(kind, bytes).unwrap();
-                        assert!(heap.claim(extent));
+                        assert!(heap.claim(Batch::one(extent)));
                         // SAFETY: nothing reads the contents, and there are no edges.
                         roots.push(unsafe { heap.allocate_slow(kind, bytes).unwrap() });
                         allocated += extent;

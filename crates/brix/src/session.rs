@@ -141,6 +141,11 @@ impl Drop for Session {
                         .ev
                         .take()
                         .expect("the evaluator lives as long as the session");
+                    evaluator
+                        .borrow()
+                        .services()
+                        .virtual_store()
+                        .stop_compressing();
                     if owner.eval_config.timings {
                         eprintln!(
                             "brix timings:\n{}",
@@ -1103,7 +1108,13 @@ in (builtins.foldl' make "" (builtins.genList (i: i) {COUNT})).drvPath"#
         let expected: Vec<String> = (0..COUNT).map(|i| format!("link-{i}.drv")).collect();
         assert_eq!(names, expected);
 
-        let stats = session.with(|ctx| ctx.ev.services().virtual_store().derivation_stats());
+        let stats = || session.with(|ctx| ctx.ev.services().virtual_store().derivation_stats());
+        // Another thread compresses them.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while stats().compressed_blocks < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let stats = stats();
         assert_eq!(stats.derivations, COUNT as u64);
         assert!(stats.compressed_blocks >= 2, "{stats}");
         assert!(

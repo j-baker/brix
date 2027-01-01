@@ -166,6 +166,13 @@ impl VirtualStore {
         self.blocks.stats()
     }
 
+    /// End the thread that compresses the store's derivations, once it is done
+    /// with the block it is at. Those that wait for it stay as they are. Dropping
+    /// the store does this too; a store that is leaked needs the call.
+    pub fn stop_compressing(&self) {
+        self.blocks.stop_compressing();
+    }
+
     /// `Store::addToStore` without the writing: hash `source` as
     /// `ingestion` says, compute the store path, and remember the object.
     /// The filter receives each entry's absolute path on the accessor, as
@@ -371,7 +378,7 @@ impl VirtualStore {
     /// from then on ([`HashedDerivation::is_stored`]).
     ///
     /// A block of derivations this fills is returned for the caller to
-    /// compress after unlocking the store.
+    /// have compressed after unlocking the store.
     pub fn add_hashed_derivation(&mut self, hashed: &mut HashedDerivation) -> Option<FullBlock> {
         let (hash, new) = hashed.new.take()?;
         self.drv_hashes.entry(hashed.path.clone()).or_insert(hash);

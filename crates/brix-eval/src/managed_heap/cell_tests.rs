@@ -62,6 +62,9 @@ fn a_claim_takes_the_suspension_and_every_result_can_follow() {
                 assert!(!running.has_edge() && running.edge().is_none());
                 assert!(!cell.is_whnf() && !cell.is_suspended());
                 assert_eq!(decoded(running), "Blackhole");
+                // Nobody evaluates a new cell that is made from this one's value.
+                let copy = RootedWord::from(running).for_cell().unwrap();
+                assert!(copy == Word::BLACKHOLE);
                 assert!(cell.claim(b) == Claim::Running(owner));
                 assert!(!cell.mark_awaited(b));
                 if awaited {
@@ -379,8 +382,10 @@ fn collections_relocate_edges_and_keep_every_state() {
         let Claim::Acquired(suspension) = cell(&cells, 11).claim(b) else {
             panic!("nobody else evaluates it")
         };
-        // SAFETY: just read from the cell.
-        let mut suspension = unsafe { suspension.decode() };
+        let mut suspension = RootedWord::from(suspension);
+        // Values that are in no cell yet.
+        let mut thunk_to_store = RootedWord::new(thunk(shared, u32::MAX));
+        let mut number_to_store = RootedWord::new(RawValue::Int(i64::MAX));
         let running = [9, 10, 11].map(|index| cell(&cells, index).word());
 
         for major in [false, true, false, true] {
@@ -390,8 +395,10 @@ fn collections_relocate_edges_and_keep_every_state() {
                     // SAFETY: a root is the start of a cell.
                     *cell = unsafe { tracer.relocate_fixed::<RawCell, CELL>(*cell) };
                 }
-                // SAFETY: a value that is in no cell.
-                unsafe { trace_raw_value(NonNull::from(&mut suspension), tracer) };
+                for root in [&mut suspension, &mut thunk_to_store, &mut number_to_store] {
+                    // SAFETY: a value that is in no cell.
+                    unsafe { trace_rooted(NonNull::from(root).cast(), tracer) };
+                }
             };
             // SAFETY: `cells` and `suspension` hold every pointer that is used
             // afterwards.
@@ -431,7 +438,11 @@ fn collections_relocate_edges_and_keep_every_state() {
             assert_eq!(shown(value(7)), "Bool(true)");
             assert_eq!(shown(value(8)), "Blackhole");
             assert!([9, 10, 11].map(|index| cell(&cells, index).word()) == running);
-            assert_eq!(shown(suspension), shown(RawValue::App(application)));
+            // SAFETY: nothing has been collected since they were traced.
+            let root = |root: RootedWord| shown(unsafe { root.decode() });
+            assert_eq!(root(suspension), shown(RawValue::App(application)));
+            assert_eq!(root(thunk_to_store), shown(thunk(shared, u32::MAX)));
+            assert_eq!(root(number_to_store), shown(RawValue::Int(i64::MAX)));
         }
         // What the first two running cells were suspended on is gone: one of the two
         // environments and one of the two closures.
@@ -446,8 +457,8 @@ fn collections_relocate_edges_and_keep_every_state() {
         // The collections kept the one waiter's mark, and added none.
         assert!(!cell(&cells, 9).release(a, inline(RawValue::Null)));
         assert!(cell(&cells, 10).release(b, inline(RawValue::Int(5))));
-        assert!(!cell(&cells, 11).release(b, inline(suspension)));
-        // SAFETY: nothing has been collected since.
-        assert_eq!(shown(unsafe { cell(&cells, 11).load() }), shown(suspension));
+        let suspension = suspension.for_cell().unwrap();
+        assert!(!cell(&cells, 11).release(b, suspension));
+        assert!(cell(&cells, 11).word() == suspension);
     }
 }

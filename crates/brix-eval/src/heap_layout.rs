@@ -14,7 +14,7 @@
 
 use std::alloc::{Layout, LayoutError};
 use std::mem::{align_of, size_of};
-use std::ptr::{addr_of_mut, from_mut, NonNull};
+use std::ptr::{addr_of_mut, NonNull};
 
 use brix_gc::compressed::{self, Compressed};
 use brix_gc::raw::{Descriptor, Tracer};
@@ -73,37 +73,32 @@ impl<T> RawSlice<T> {
     }
 }
 
-/// A value as roots and local variables hold it, with ordinary pointers. Cells hold
-/// a [`cell_word::Word`].
-///
-/// The layout is defined, and the tags are those of the words, because
-/// `Word::snapshot` assembles a value from its parts. `node` is declared before
-/// `env` to take the place next to the tag; the other order would need 24 bytes.
-#[repr(u8)]
+/// A value taken apart, with ordinary pointers. Cells hold a [`cell_word::Word`] and
+/// roots a [`cell_word::RootedWord`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RawValue {
-    Null = 0,
-    Int(i64) = cell_word::INT as u8,
-    Float(f64) = cell_word::NUMBER as u8,
-    Bool(bool) = cell_word::CONST as u8,
-    String(NonNull<RawStr>) = cell_word::STRING as u8,
-    Path(NonNull<RawPath>) = cell_word::PATH as u8,
-    Attrs(NonNull<RawBindings>) = cell_word::ATTRS as u8,
-    List(NonNull<RawList>) = cell_word::LIST as u8,
+    Null,
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    String(NonNull<RawStr>),
+    Path(NonNull<RawPath>),
+    Attrs(NonNull<RawBindings>),
+    List(NonNull<RawList>),
     Lambda {
         node: GlobalNode,
         env: NonNull<RawEnv>,
-    } = cell_word::LAMBDA as u8,
-    /// The number of a built-in function. Never traced.
-    PrimOp(usize) = cell_word::PRIMOP as u8,
-    PrimOpApp(NonNull<RawApp>) = cell_word::PRIMOP_APP as u8,
-    Failed(NonNull<RawError>) = cell_word::FAILED as u8,
-    Blackhole = cell_word::HOLE as u8,
+    },
+    /// The number of a built-in function.
+    PrimOp(usize),
+    PrimOpApp(NonNull<RawApp>),
+    Failed(NonNull<RawError>),
+    Blackhole,
     Thunk {
         node: GlobalNode,
         env: NonNull<RawEnv>,
-    } = cell_word::THUNK as u8,
-    App(NonNull<RawApp>) = cell_word::APP as u8,
+    },
+    App(NonNull<RawApp>),
 }
 
 /// Both suspended applications and partial primop applications. No object can be
@@ -167,7 +162,7 @@ pub(crate) struct RawError {
 }
 
 const _: () = {
-    assert!(size_of::<RawValue>() == 16);
+    assert!(size_of::<cell_word::RootedWord>() == 16);
     assert!(size_of::<RawCell>() == 8);
     assert!(size_of::<RawNumber>() == 8);
     assert!(size_of::<RawClosure>() == 8);
@@ -294,24 +289,6 @@ pub(super) trait TraceField {
     unsafe fn trace_field(slot: *mut Self, tracer: &mut Tracer<'_>);
 }
 
-/// Edges pointing at the start of their target's allocation, relocated through
-/// the generic owner lookup. `NonNull<RawApp>` is excluded: it uses the cheaper
-/// fixed-kind relocation below, as the compressed edges do.
-macro_rules! trace_owner_pointer {
-    ($($ty:ty),+ $(,)?) => {$(
-        impl TraceField for NonNull<$ty> {
-            #[inline(always)]
-            unsafe fn trace_field(slot: *mut Self, tracer: &mut Tracer<'_>) {
-                // SAFETY: the descriptor identifies this initialized managed
-                // pointer field; relocation preserves the target's identity.
-                unsafe { slot.write(tracer.relocate(slot.read().cast()).cast()) };
-            }
-        }
-    )+};
-}
-
-trace_owner_pointer!(RawStr, RawPath, RawBindings, RawList, RawEnv, RawError);
-
 impl TraceField for CellRef {
     #[inline(always)]
     unsafe fn trace_field(slot: *mut Self, tracer: &mut Tracer<'_>) {
@@ -326,15 +303,6 @@ impl TraceField for NodeRef {
         // SAFETY: these fields always point to the start of a node. It is a NODE or,
         // if it is a leaf, an ATTRS, so its kind is looked up.
         unsafe { slot.write(tracer.relocate_compressed_any(slot.read())) };
-    }
-}
-
-impl TraceField for NonNull<RawApp> {
-    #[inline(always)]
-    unsafe fn trace_field(slot: *mut Self, tracer: &mut Tracer<'_>) {
-        // SAFETY: application edges point to the exact start of an APP
-        // allocation, for ordinary and partial primop applications alike.
-        unsafe { slot.write(tracer.relocate_fixed::<RawApp, APP>(slot.read())) };
     }
 }
 
@@ -429,39 +397,6 @@ macro_rules! trace_fields {
     };
 }
 
-/// Traces a rooted value snapshot. `cell::trace_cell` is its counterpart for cells.
-pub(super) unsafe fn trace_raw_value(value: NonNull<RawValue>, tracer: &mut Tracer<'_>) {
-    // SAFETY: matching the place reads its tag and, in the active variant
-    // only, borrows the pointer field, which becomes a raw slot before any
-    // relocation; an Int's bits are not examined even when they resemble an
-    // allocated address. Mutators are stopped, so nothing changes the tag.
-    // No wildcard arm: a new variant must choose its tracing here.
-    unsafe {
-        match *value.as_ptr() {
-            RawValue::String(ref mut p) => TraceField::trace_field(from_mut(p), tracer),
-            RawValue::Path(ref mut p) => TraceField::trace_field(from_mut(p), tracer),
-            RawValue::Attrs(ref mut p) => TraceField::trace_field(from_mut(p), tracer),
-            RawValue::List(ref mut p) => TraceField::trace_field(from_mut(p), tracer),
-            RawValue::Lambda { ref mut env, node } | RawValue::Thunk { ref mut env, node } => {
-                let edge = *env;
-                TraceField::trace_field(from_mut(env), tracer);
-                environments::trace_captured(edge, *env, node, tracer);
-            }
-            // Both variants point to the exact start of an APP allocation.
-            RawValue::PrimOpApp(ref mut p) | RawValue::App(ref mut p) => {
-                TraceField::trace_field(from_mut(p), tracer)
-            }
-            RawValue::Failed(ref mut p) => TraceField::trace_field(from_mut(p), tracer),
-            RawValue::Int(_)
-            | RawValue::Float(_)
-            | RawValue::Bool(_)
-            | RawValue::Null
-            | RawValue::PrimOp(_)
-            | RawValue::Blackhole => {}
-        }
-    }
-}
-
 trace_fields!(trace_app, RawApp { fun, arg });
 trace_fields!(trace_tree_bindings, RawTreeBindings { header, root });
 
@@ -550,7 +485,7 @@ mod tests {
 
     use super::super::attributes::{block_bytes, inner_bytes, view_node, write_inner};
     use super::super::attributes::{Attributes, NodeView, RawAttr, SourceList};
-    use super::super::cell::{word_for, Word};
+    use super::super::cell::{word_for, RootedWord};
     use super::super::strings::RawPlace;
     use crate::context_table::{ContextItem, ContextTable};
     use crate::error::{ErrorKind, EvalError};
@@ -600,7 +535,7 @@ mod tests {
 
     unsafe fn cell(heap: &mut RawHeap, value: RawValue) -> CellPtr {
         unsafe {
-            let word = word_for(heap, value).unwrap();
+            let word = word_for(heap, RootedWord::new(value)).unwrap();
             put(heap, CELL, RawCell::new(word))
         }
     }
@@ -808,7 +743,10 @@ mod tests {
                 values.push(cell(&mut heap, value));
             }
             let root_list = list_object(&mut heap, &values);
-            RawCell::set(root, Word::encode(RawValue::List(root_list)).unwrap());
+            RawCell::set(
+                root,
+                word_for(&mut heap, RootedWord::new(RawValue::List(root_list))).unwrap(),
+            );
             // Exact survivor accounting per kind, checked after each cycle: an
             // untraced edge leaves its target dead and shrinks a kind's
             // occupancy; a false retention inflates it. Occupancy counts each

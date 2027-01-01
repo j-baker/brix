@@ -36,7 +36,7 @@ use std::ops::Range;
 use std::ptr::{addr_of_mut, null_mut, NonNull};
 
 use brix_gc::compressed::{Compressed, ALIGNMENT};
-use brix_gc::raw::Tracer;
+use brix_gc::raw::{Batch, Tracer};
 use brix_gc::{Error, Result};
 use brix_store::AccessorId;
 use smallvec::SmallVec;
@@ -420,7 +420,7 @@ impl<'h> Heap<'h> {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), text.as_ptr(), bytes.len());
             });
         }
-        let value = roots.push::<ValueKind>(RawValue::String(pointer));
+        let value = roots.push_value(RawValue::String(pointer));
         if empty {
             self.empty_string = Some(self.persist(value));
         }
@@ -446,7 +446,7 @@ impl<'h> Heap<'h> {
             let place = RawPlace::new(bytes.raw.read().ptr, 0);
             pointer.write(RawStr::outside(context.raw.read(), place, len));
         }
-        Ok(roots.push::<ValueKind>(RawValue::String(pointer)))
+        Ok(roots.push_value(RawValue::String(pointer)))
     }
 
     /// A block with these contents, which are long enough to share an equal one.
@@ -622,12 +622,9 @@ impl<'h> Heap<'h> {
         } else {
             RawStr::bytes_with_text_inside(total)?
         };
-        let mut pending = self.raw.allocation_extent(STRING, string_bytes)?;
+        let mut pending = Batch::one(self.raw.allocation_extent(STRING, string_bytes)?);
         let mut account = |kind, bytes| -> Result<()> {
-            pending = pending
-                .checked_add(self.raw.allocation_extent(kind, bytes)?)
-                .ok_or(Error::AllocationTooLarge)?;
-            Ok(())
+            pending.add(self.raw.allocation_extent(kind, bytes)?, 1)
         };
         if outside {
             account(BYTES, total)?;
@@ -661,7 +658,7 @@ impl<'h> Heap<'h> {
             }
             pointer
         };
-        let value = roots.push::<ValueKind>(RawValue::String(pointer));
+        let value = roots.push_value(RawValue::String(pointer));
         if empty {
             self.empty_string = Some(self.persist(value));
         }
@@ -693,7 +690,7 @@ impl<'h> Heap<'h> {
             let pending = self
                 .raw
                 .allocation_extent(CONTEXTS, RawContext::bytes(count)?)?;
-            self.make_room(pending)?;
+            self.make_room(Batch::one(pending))?;
         }
         let context = unsafe { self.combine_contexts_uncollected(segments, count)? };
         Ok(roots.push::<ContextKind>(context))
@@ -872,7 +869,7 @@ impl<'h> Heap<'h> {
             size_of::<RawStr>()
         };
         let pointer = self.reserve(STRING, size)?.cast::<RawStr>();
-        let RawValue::String(source) = source.raw.read() else {
+        let RawValue::String(source) = source.raw_value() else {
             unreachable!("a collection does not change what a value is")
         };
         // SAFETY: a new object of the size that either form needs, and a source
@@ -889,7 +886,7 @@ impl<'h> Heap<'h> {
                 pointer.write(RawStr::outside(context.raw.read(), place, len));
             }
         }
-        Ok(roots.push::<ValueKind>(RawValue::String(pointer)))
+        Ok(roots.push_value(RawValue::String(pointer)))
     }
 
     pub fn path<'r>(
@@ -904,13 +901,13 @@ impl<'h> Heap<'h> {
             .cast::<RawPath>();
         // SAFETY: a new object of this size.
         unsafe { RawPath::write(pointer, accessor, path) };
-        Ok(roots.push::<ValueKind>(RawValue::Path(pointer)))
+        Ok(roots.push_value(RawValue::Path(pointer)))
     }
 
     /// Associate a freshly imported path literal with permanent code metadata.
     pub fn set_path_literal(&mut self, value: ValueRoot<'_, 'h>, node: GlobalNode) {
         assert!(node != DEAD_SLOT_NODE, "the node of no literal");
-        let RawValue::Path(pointer) = value.raw.read() else {
+        let RawValue::Path(pointer) = value.raw_value() else {
             panic!("path literal required")
         };
         // SAFETY: the root is current, and nobody else has the new path yet.
@@ -935,7 +932,7 @@ impl<'v, 'h> StringView<'v, 'h> {
         roots.push::<ContextKind>(unsafe { self.pointer.as_ref().context })
     }
     pub fn root<'r>(self, roots: &Roots<'r, 'h>) -> ValueRoot<'r, 'h> {
-        roots.push::<ValueKind>(RawValue::String(self.pointer))
+        roots.push_value(RawValue::String(self.pointer))
     }
     /// In Nix's order, without duplicates.
     #[inline]
@@ -960,6 +957,6 @@ impl<'v, 'h> PathView<'v, 'h> {
         unsafe { RawPath::text(self.pointer) }
     }
     pub fn root<'r>(self, roots: &Roots<'r, 'h>) -> ValueRoot<'r, 'h> {
-        roots.push::<ValueKind>(RawValue::Path(self.pointer))
+        roots.push_value(RawValue::Path(self.pointer))
     }
 }

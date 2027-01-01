@@ -34,13 +34,24 @@
 //! Since the word is all there is, one atomic load gives a reader a consistent
 //! value and one exchange publishes it. No state is needed in which a reader
 //! holds a cell. `cell` has the operations.
+//!
+//! # A value in a root
+//!
+//! A root holds the word that a cell with its value would, as a [`RootedWord`], so
+//! that values go from cells to roots and back without being taken apart. What a
+//! cell would need an object for lies next to the word until it is stored. The kind
+//! LOOSE, which no cell has, says so, and the code number says what it is.
+//!
+//! A root gets the flag along with the value: whoever starts to set flags has to
+//! remove them there.
 
+use std::mem::MaybeUninit;
 use std::num::NonZeroU32;
 use std::ptr::NonNull;
 
 use brix_gc::compressed::Compressed;
 
-use super::heap_layout::{EnvRef, RawApp, RawValue};
+use super::heap_layout::{EnvRef, RawApp, RawEnv, RawValue};
 #[cfg(brix_parallel)]
 use crate::parallel::{WorkerId, MAX_WORKERS};
 use crate::value::GlobalNode;
@@ -59,38 +70,42 @@ const _: () = assert!(FLAG.trailing_zeros() + 1 == KIND_SHIFT);
 /// stored in the word.
 pub(super) const BOXED_CODE: u32 = CODE_MASK as u32;
 
-// The kinds. `RawValue` uses the same numbers as tags: see `Word::snapshot`.
-
 /// A cell of zeros is memory that nobody initialized.
-pub(super) const INVALID: u64 = 0;
-pub(super) const INT: u64 = 1;
+const INVALID: u64 = 0;
+const INT: u64 = 1;
 /// A [`RawNumber`]; the code number is one of the two below.
-pub(super) const NUMBER: u64 = 2;
+const NUMBER: u64 = 2;
 const NUMBER_INT: u64 = 0;
 const NUMBER_FLOAT: u64 = 1;
 /// The code number is one of the three below.
-pub(super) const CONST: u64 = 3;
+const CONST: u64 = 3;
 const CONST_NULL: u64 = 0;
 const CONST_FALSE: u64 = 1;
 const CONST_TRUE: u64 = 2;
-pub(super) const STRING: u64 = 4;
-pub(super) const PATH: u64 = 5;
-pub(super) const ATTRS: u64 = 6;
-pub(super) const LIST: u64 = 7;
-pub(super) const LAMBDA: u64 = 8;
-pub(super) const PRIMOP: u64 = 9;
-pub(super) const PRIMOP_APP: u64 = 10;
+const STRING: u64 = 4;
+const PATH: u64 = 5;
+const ATTRS: u64 = 6;
+const LIST: u64 = 7;
+const LAMBDA: u64 = 8;
+const PRIMOP: u64 = 9;
+const PRIMOP_APP: u64 = 10;
 /// From here on, the cell is not a value: one comparison tells.
-pub(super) const FAILED: u64 = 11;
-pub(super) const HOLE: u64 = 12;
+const FAILED: u64 = 11;
+const HOLE: u64 = 12;
 /// From here on, the cell is a suspension that can be claimed.
-pub(super) const THUNK: u64 = 13;
-pub(super) const APP: u64 = 14;
-// 15 is unused. Testing for a suspension has to exclude it once it is not.
+const THUNK: u64 = 13;
+const APP: u64 = 14;
+/// Not in cells: see [`RootedWord`]. The code number is one of those below, and a
+/// closure's reference is its environment.
+const LOOSE: u64 = 15;
+const LOOSE_INT: u64 = 0;
+const LOOSE_FLOAT: u64 = 1;
+const LOOSE_LAMBDA: u64 = 2;
+const LOOSE_THUNK: u64 = 3;
 
-/// The kinds whose value is nothing but the kind, the code number, which is zero if
-/// the value has none, and the pointer.
-const PLAIN: u64 = 1 << STRING
+/// The kinds with a pointer.
+const WITH_EDGE: u64 = 1 << NUMBER
+    | 1 << STRING
     | 1 << PATH
     | 1 << ATTRS
     | 1 << LIST
@@ -130,6 +145,15 @@ const _: () = assert!(size_of::<RawClosure>() == 8 && align_of::<RawClosure>() =
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Word(u64);
 
+/// A value as a root holds it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct RootedWord {
+    word: Word,
+    /// If the word is LOOSE, the number, or the node of the closure.
+    beside: MaybeUninit<u64>,
+}
+
 /// An object that has to be made before a value fits in a cell.
 #[derive(Debug)]
 pub(crate) struct Boxed<T> {
@@ -166,26 +190,6 @@ pub(crate) enum Edge {
     /// An object whose kind has to be looked up.
     Other(Compressed<u8>),
 }
-
-/// The parts of a [`RawValue`] of one of the [`PLAIN`] kinds, in its layout.
-#[cfg(target_pointer_width = "64")]
-#[repr(C)]
-struct PlainValue {
-    /// The tag is the lowest byte.
-    tag: u32,
-    node: u32,
-    pointer: NonNull<u8>,
-}
-
-// What `Word::snapshot` relies on. Besides, `RawValue` takes its tags from here and
-// is `repr(u8)`, which fixes where each variant's fields are.
-#[cfg(target_pointer_width = "64")]
-const _: () = {
-    assert!(size_of::<PlainValue>() == size_of::<RawValue>());
-    assert!(align_of::<PlainValue>() == align_of::<RawValue>());
-};
-#[cfg(not(target_endian = "little"))]
-compile_error!("cells are decoded on the assumption of a little-endian target");
 
 #[inline(always)]
 fn reference<T>(pointer: NonNull<T>) -> u64 {
@@ -228,68 +232,37 @@ impl Word {
         node.0 >= BOXED_CODE
     }
 
-    /// The word for `value`, or what it needs in an object of its own. Making
-    /// that is up to the caller, who knows whether it can collect.
-    ///
-    /// # Panics
-    /// If a pointer is not one to heap memory.
-    #[inline]
-    pub fn encode(value: RawValue) -> Result<Self, NeedsBox> {
-        Self::encode_below(value, BOXED_CODE)
+    /// The word for a thunk, unless it [needs an object](Self::needs_closure).
+    #[inline(always)]
+    pub fn thunk(node: GlobalNode, env: NonNull<RawEnv>) -> Option<Self> {
+        Self::closure_below(BOXED_CODE, THUNK, node, env)
     }
 
-    /// `encode`, with nodes from `limit` on in an object, for tests of that.
     #[inline(always)]
-    fn encode_below(value: RawValue, limit: u32) -> Result<Self, NeedsBox> {
+    fn closure_below(
+        limit: u32,
+        kind: u64,
+        node: GlobalNode,
+        env: NonNull<RawEnv>,
+    ) -> Option<Self> {
         debug_assert!(limit <= BOXED_CODE);
-        let closure = |kind, node: GlobalNode, env| {
-            if node.0 < limit {
-                Ok(Self(head(kind, u64::from(node.0)) | reference(env)))
-            } else {
-                Err(NeedsBox::Closure(Boxed {
-                    contents: RawClosure {
-                        node,
-                        env: Compressed::new(env),
-                    },
-                    head: head(kind, u64::from(BOXED_CODE)),
-                }))
-            }
-        };
-        let number = |contents, which| {
-            Err(NeedsBox::Number(Boxed {
-                contents: RawNumber(contents),
-                head: head(NUMBER, which),
-            }))
-        };
-        Ok(Self(match value {
-            RawValue::Int(int) => {
-                // Shifting out the kind's bits and back loses nothing if they
-                // only repeat the sign.
-                const SPARE: u32 = u64::BITS - INT_BITS;
-                if int << SPARE >> SPARE != int {
-                    return number(int as u64, NUMBER_INT);
-                }
-                INT << KIND_SHIFT | int as u64 & ((1 << INT_BITS) - 1)
-            }
-            RawValue::Float(float) => return number(float.to_bits(), NUMBER_FLOAT),
-            RawValue::Null => head(CONST, CONST_NULL),
-            RawValue::Bool(false) => head(CONST, CONST_FALSE),
-            RawValue::Bool(true) => head(CONST, CONST_TRUE),
-            RawValue::String(p) => head(STRING, 0) | reference(p),
-            RawValue::Path(p) => head(PATH, 0) | reference(p),
-            RawValue::Attrs(p) => head(ATTRS, 0) | reference(p),
-            RawValue::List(p) => head(LIST, 0) | reference(p),
-            RawValue::Lambda { node, env } => return closure(LAMBDA, node, env),
-            RawValue::PrimOp(id) => {
-                let id = u32::try_from(id).expect("built-in functions are numbered from zero");
-                head(PRIMOP, 0) | u64::from(id)
-            }
-            RawValue::PrimOpApp(p) => head(PRIMOP_APP, 0) | reference(p),
-            RawValue::Failed(p) => head(FAILED, 0) | reference(p),
-            RawValue::Blackhole => return Ok(Self::BLACKHOLE),
-            RawValue::Thunk { node, env } => return closure(THUNK, node, env),
-            RawValue::App(p) => return Ok(Self::app(p)),
-        }))
+        let code = u64::from(node.0) << CODE_SHIFT;
+        (node.0 < limit).then(|| Self(kind << KIND_SHIFT | code | reference(env)))
+    }
+
+    /// The word for an integer, if it has at most 60 bits.
+    #[inline(always)]
+    fn int(int: i64) -> Option<Self> {
+        // Shifting out the kind's bits and back loses nothing if they only repeat
+        // the sign.
+        const SPARE: u32 = u64::BITS - INT_BITS;
+        (int << SPARE >> SPARE == int)
+            .then_some(Self(INT << KIND_SHIFT | int as u64 & ((1 << INT_BITS) - 1)))
+    }
+
+    #[inline(always)]
+    fn object<T>(kind: u64, object: NonNull<T>) -> Self {
+        Self(head(kind, 0) | reference(object))
     }
 
     /// The value, with ordinary pointers. A cell that is being evaluated reads as
@@ -304,7 +277,22 @@ impl Word {
     /// Nothing may have been collected since this word was read from a live cell.
     #[inline(always)]
     pub unsafe fn decode(self) -> RawValue {
-        // SAFETY: the kind says what `encode` was given a pointer to.
+        // SAFETY: forwarded caller contract.
+        unsafe {
+            self.decode_or(|| {
+                self.debug_check(false);
+                RawValue::Blackhole
+            })
+        }
+    }
+
+    /// `decode`, with the value of a word that is LOOSE.
+    ///
+    /// # Safety
+    /// As for `decode`.
+    #[inline(always)]
+    unsafe fn decode_or(self, loose: impl FnOnce() -> RawValue) -> RawValue {
+        // SAFETY: the kind says what the word was made from a pointer to.
         unsafe {
             match self.kind() {
                 INT => RawValue::Int(
@@ -348,61 +336,13 @@ impl Word {
                     }
                 }
                 APP => RawValue::App(self.pointer()),
+                LOOSE => loose(),
                 _ => {
                     self.debug_check(self.kind() == HOLE);
                     RawValue::Blackhole
                 }
             }
         }
-    }
-
-    /// [`decode`](Self::decode) for callers that copy the value somewhere, whatever
-    /// it is. Most values are assembled without telling their kinds apart, where
-    /// `decode` would jump to one of fourteen places.
-    ///
-    /// # Safety
-    /// As for `decode`.
-    #[cfg(target_pointer_width = "64")]
-    #[inline(always)]
-    pub unsafe fn snapshot(self) -> RawValue {
-        if PLAIN >> self.kind() & 1 == 0 || self.code() == u64::from(BOXED_CODE) {
-            // SAFETY: forwarded caller contract.
-            return unsafe { self.decode_apart() };
-        }
-        let value = PlainValue {
-            tag: self.kind() as u32,
-            node: self.code() as u32,
-            // SAFETY: each of these kinds has a pointer.
-            pointer: unsafe { self.pointer() },
-        };
-        // SAFETY: a RawValue is a tag of one byte and then, in each variant of these
-        // kinds, a node at byte 4 if it has one and a pointer at byte 8. All other
-        // bytes are padding. A test compares the result with that of `decode`.
-        unsafe { std::mem::transmute::<PlainValue, RawValue>(value) }
-    }
-
-    /// `decode` in a function of its own, which keeps `snapshot` small enough to be
-    /// inlined where values are copied.
-    ///
-    /// # Safety
-    /// As for `decode`.
-    #[cfg(target_pointer_width = "64")]
-    #[inline(never)]
-    unsafe fn decode_apart(self) -> RawValue {
-        // SAFETY: forwarded caller contract.
-        unsafe { self.decode() }
-    }
-
-    /// Pointers of 4 bytes are not all in the same place, and copying is not what
-    /// makes evaluation in a browser slow.
-    ///
-    /// # Safety
-    /// As for `decode`.
-    #[cfg(not(target_pointer_width = "64"))]
-    #[inline(always)]
-    pub unsafe fn snapshot(self) -> RawValue {
-        // SAFETY: forwarded caller contract.
-        unsafe { self.decode() }
     }
 
     /// Whether this is a value in weak head normal form: not a suspension, not a
@@ -500,7 +440,7 @@ impl Word {
     /// [`edge`](Self::edge).
     #[inline(always)]
     pub fn has_edge(self) -> bool {
-        (PLAIN | 1 << NUMBER) >> self.kind() & 1 != 0
+        WITH_EDGE >> self.kind() & 1 != 0
     }
 
     /// The object this cell keeps alive, for the collector. Aborts if this is not a
@@ -529,7 +469,7 @@ impl Word {
     /// The same cell after the collector has moved its object to `target`.
     #[inline(always)]
     pub fn moved<T>(self, target: Compressed<T>) -> Self {
-        debug_assert!(self.has_edge());
+        debug_assert!(self.0 & REFERENCE_MASK != 0);
         Self(self.0 & !REFERENCE_MASK | u64::from(target.bits().get()))
     }
 
@@ -594,6 +534,164 @@ impl Word {
             self.0
         );
         std::process::abort()
+    }
+}
+
+impl From<Word> for RootedWord {
+    #[inline(always)]
+    fn from(word: Word) -> Self {
+        debug_assert!(word.kind() != LOOSE, "a cell has no loose parts");
+        Self {
+            word,
+            beside: MaybeUninit::uninit(),
+        }
+    }
+}
+
+impl RootedWord {
+    /// # Panics
+    /// If a pointer is not one to heap memory.
+    #[inline(always)]
+    pub fn new(value: RawValue) -> Self {
+        Self::new_below(value, BOXED_CODE)
+    }
+
+    /// `new`, with nodes from `limit` on next to the word, for tests of that.
+    #[inline(always)]
+    fn new_below(value: RawValue, limit: u32) -> Self {
+        let closure = |kind, loose, node: GlobalNode, env| {
+            let loose = || (Word(head(LOOSE, loose) | reference(env)), u64::from(node.0));
+            Word::closure_below(limit, kind, node, env).ok_or_else(loose)
+        };
+        let number = |which, bits| (Word(head(LOOSE, which)), bits);
+        let word = match value {
+            RawValue::Int(int) => Word::int(int).ok_or_else(|| number(LOOSE_INT, int as u64)),
+            RawValue::Float(float) => Err(number(LOOSE_FLOAT, float.to_bits())),
+            RawValue::Lambda { node, env } => closure(LAMBDA, LOOSE_LAMBDA, node, env),
+            RawValue::Thunk { node, env } => closure(THUNK, LOOSE_THUNK, node, env),
+            RawValue::Null => Ok(Word(head(CONST, CONST_NULL))),
+            RawValue::Bool(false) => Ok(Word(head(CONST, CONST_FALSE))),
+            RawValue::Bool(true) => Ok(Word(head(CONST, CONST_TRUE))),
+            RawValue::String(p) => Ok(Word::object(STRING, p)),
+            RawValue::Path(p) => Ok(Word::object(PATH, p)),
+            RawValue::Attrs(p) => Ok(Word::object(ATTRS, p)),
+            RawValue::List(p) => Ok(Word::object(LIST, p)),
+            RawValue::PrimOp(id) => {
+                let id = u32::try_from(id).expect("built-in functions are numbered from zero");
+                Ok(Word(head(PRIMOP, 0) | u64::from(id)))
+            }
+            RawValue::PrimOpApp(p) => Ok(Word::object(PRIMOP_APP, p)),
+            RawValue::Failed(p) => Ok(Word::object(FAILED, p)),
+            RawValue::Blackhole => Ok(Word::BLACKHOLE),
+            RawValue::App(p) => Ok(Word::app(p)),
+        };
+        match word {
+            Ok(word) => word.into(),
+            Err((word, beside)) => Self {
+                word,
+                beside: MaybeUninit::new(beside),
+            },
+        }
+    }
+
+    /// The word for a cell, or the object it needs. Making that is up to the
+    /// caller, who knows whether it can collect.
+    #[inline(always)]
+    pub fn for_cell(self) -> Result<Word, NeedsBox> {
+        if self.word.0 >= LOOSE << KIND_SHIFT {
+            return Err(self.needs_box());
+        }
+        // The value of a cell that was being evaluated. Nobody evaluates this one.
+        #[cfg(brix_parallel)]
+        if self.word.kind() == HOLE {
+            return Ok(Word::BLACKHOLE);
+        }
+        Ok(self.word)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn needs_box(self) -> NeedsBox {
+        let number = |which| {
+            NeedsBox::Number(Boxed {
+                contents: RawNumber(self.beside()),
+                head: head(NUMBER, which),
+            })
+        };
+        let closure = |kind| {
+            NeedsBox::Closure(Boxed {
+                contents: self.closure(),
+                head: head(kind, u64::from(BOXED_CODE)),
+            })
+        };
+        match self.word.code() {
+            LOOSE_INT => number(NUMBER_INT),
+            LOOSE_FLOAT => number(NUMBER_FLOAT),
+            LOOSE_LAMBDA => closure(LAMBDA),
+            _ => closure(THUNK),
+        }
+    }
+
+    /// The value, with ordinary pointers: see [`Word::decode`].
+    ///
+    /// # Safety
+    /// Nothing may have been collected since this was read from a root.
+    #[inline(always)]
+    pub unsafe fn decode(self) -> RawValue {
+        let loose = || match self.word.code() {
+            LOOSE_INT => RawValue::Int(self.beside() as i64),
+            LOOSE_FLOAT => RawValue::Float(f64::from_bits(self.beside())),
+            kind => {
+                let RawClosure { node, env } = self.closure();
+                let env = env.get();
+                if kind == LOOSE_LAMBDA {
+                    RawValue::Lambda { node, env }
+                } else {
+                    RawValue::Thunk { node, env }
+                }
+            }
+        };
+        // SAFETY: forwarded caller contract.
+        unsafe { self.word.decode_or(loose) }
+    }
+
+    /// The object this root keeps alive, for the collector: see [`Word::edge`].
+    #[inline(always)]
+    pub fn edge(self) -> Option<Edge> {
+        if self.word.kind() != LOOSE {
+            return self.word.edge();
+        }
+        (self.word.code() >= LOOSE_LAMBDA).then(|| {
+            let RawClosure { node, env } = self.closure();
+            Edge::Env { env, node }
+        })
+    }
+
+    /// The same value after the collector has moved its object to `target`.
+    #[inline(always)]
+    pub fn moved<T>(self, target: Compressed<T>) -> Self {
+        Self {
+            word: self.word.moved(target),
+            ..self
+        }
+    }
+
+    #[inline(always)]
+    fn beside(self) -> u64 {
+        assert!(self.word.kind() == LOOSE);
+        // SAFETY: such a word is only made together with what lies beside it.
+        unsafe { self.beside.assume_init() }
+    }
+
+    /// A loose closure.
+    #[inline(always)]
+    fn closure(self) -> RawClosure {
+        assert!(self.word.code() >= LOOSE_LAMBDA);
+        RawClosure {
+            node: GlobalNode(self.beside() as u32),
+            // SAFETY: a loose closure's word was made from a pointer.
+            env: unsafe { self.word.reference() },
+        }
     }
 }
 

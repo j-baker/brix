@@ -15,28 +15,28 @@ use std::ops::Range;
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 
-use brix_gc::raw::{RawHeap, Tracer};
+use brix_gc::raw::{Batch, RawHeap, Tracer};
 // Raw heap layouts are a private child: no module outside this subtree can
 // name a movable pointer type, so holding one across a collection is a
 // compile error everywhere except the audited implementation below.
-#[path = "heap_layout.rs"]
-mod heap_layout;
-// Safe persistent attribute sets live inside the wall for their test-only
-// layout accesses, but must stay free of unsafe code themselves.
-#[path = "managed_heap/environments.rs"]
-mod environments;
 #[path = "managed_heap/cell.rs"]
 mod cell;
 #[path = "managed_heap/cell_word.rs"]
 mod cell_word;
+#[path = "managed_heap/environments.rs"]
+mod environments;
+#[path = "heap_layout.rs"]
+mod heap_layout;
+#[path = "managed_heap/lists.rs"]
+mod lists;
+// Safe persistent attribute sets live inside the wall for their test-only
+// layout accesses, but must stay free of unsafe code themselves.
 #[deny(unsafe_code)]
 #[path = "managed_bindings.rs"]
 pub(crate) mod managed_bindings;
 #[cfg(brix_parallel)]
 #[path = "parallel/heap.rs"]
 mod parallel_heap;
-#[path = "managed_heap/lists.rs"]
-mod lists;
 #[path = "managed_heap/shared_bytes.rs"]
 mod shared_bytes;
 #[path = "managed_heap/strings.rs"]
@@ -56,7 +56,7 @@ use strings::{ContextRef, RawPath, RawStr};
 pub(crate) use weak_seen::{Address, WeakSeen};
 
 use self::attributes::*;
-use self::cell::{word_for, RawClosure, RawNumber, Word};
+use self::cell::{word_for, word_for_thunk, RawClosure, RawNumber, RootedWord, Word};
 use self::heap_layout::*;
 use crate::context_table::{ContextTable, ContextTableHandle};
 use crate::symbol::Symbol;
@@ -74,7 +74,7 @@ macro_rules! root_kind {
         }
     };
 }
-root_kind!(ValueKind, RawValue, 0);
+root_kind!(ValueKind, RootedWord, 0);
 root_kind!(CellKind, CellPtr, 1);
 root_kind!(EnvKind, NonNull<RawEnv>, 2);
 root_kind!(BindingsKind, NonNull<RawBindings>, 3);
@@ -83,9 +83,6 @@ root_kind!(ContextKind, Option<ContextRef>, 5);
 root_kind!(NodeKind, NonNull<RawNode>, 6);
 root_kind!(ClosureKind, NonNull<RawClosure>, 7);
 
-unsafe fn trace_value(pointer: NonNull<u8>, tracer: &mut Tracer<'_>) {
-    unsafe { heap_layout::trace_raw_value(pointer.cast(), tracer) };
-}
 unsafe fn trace_pointer(pointer: NonNull<u8>, tracer: &mut Tracer<'_>) {
     unsafe {
         let slot = pointer.cast::<NonNull<u8>>().as_ptr();
@@ -121,7 +118,7 @@ const fn descriptor<T>(trace: unsafe fn(NonNull<u8>, &mut Tracer<'_>)) -> RootDe
     }
 }
 static ROOT_DESCRIPTORS: [RootDescriptor; 8] = [
-    descriptor::<RawValue>(trace_value),
+    descriptor::<RootedWord>(cell::trace_rooted),
     descriptor::<CellPtr>(trace_pointer),
     descriptor::<NonNull<RawEnv>>(trace_running_env),
     descriptor::<NonNull<RawBindings>>(trace_pointer),
@@ -144,6 +141,14 @@ impl<K: RootKind> Clone for Root<'_, '_, K> {
 impl<K: RootKind> std::fmt::Debug for Root<'_, '_, K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Root(..)")
+    }
+}
+impl ValueRoot<'_, '_> {
+    /// Good until something is collected.
+    #[inline(always)]
+    fn raw_value(self) -> RawValue {
+        // SAFETY: a root is current, and this was read just now.
+        unsafe { self.raw.read().decode() }
     }
 }
 pub(crate) type ValueRoot<'r, 'h> = Root<'r, 'h, ValueKind>;
@@ -214,20 +219,24 @@ impl<'r, 'h> Roots<'r, 'h> {
             raw: unsafe { self.raw.push::<K>(value) },
         }
     }
+    #[inline(always)]
+    fn push_value(&self, value: RawValue) -> ValueRoot<'r, 'h> {
+        self.push::<ValueKind>(RootedWord::new(value))
+    }
     pub fn int(&self, value: i64) -> ValueRoot<'r, 'h> {
-        self.push::<ValueKind>(RawValue::Int(value))
+        self.push_value(RawValue::Int(value))
     }
     pub fn float(&self, value: f64) -> ValueRoot<'r, 'h> {
-        self.push::<ValueKind>(RawValue::Float(value))
+        self.push_value(RawValue::Float(value))
     }
     pub fn bool(&self, value: bool) -> ValueRoot<'r, 'h> {
-        self.push::<ValueKind>(RawValue::Bool(value))
+        self.push_value(RawValue::Bool(value))
     }
     pub fn null(&self) -> ValueRoot<'r, 'h> {
-        self.push::<ValueKind>(RawValue::Null)
+        self.push_value(RawValue::Null)
     }
     pub fn blackhole(&self) -> ValueRoot<'r, 'h> {
-        self.push::<ValueKind>(RawValue::Blackhole)
+        self.push_value(RawValue::Blackhole)
     }
     pub fn empty_context(&self) -> ContextRoot<'r, 'h> {
         self.push::<ContextKind>(None)
@@ -657,7 +666,7 @@ impl<'h> Heap<'h> {
         most_bytes: usize,
     ) -> Result<brix_gc::raw::VariableReservation<'_>> {
         if self.stress || !self.raw.has_room(kind, most_bytes) {
-            self.make_room(self.raw.allocation_extent(kind, most_bytes)?)?;
+            self.make_room(Batch::one(self.raw.allocation_extent(kind, most_bytes)?))?;
             #[cfg(test)]
             if FAIL_SLOW_RESERVATION.get() {
                 return Err(Error::OutOfMemory);
@@ -666,11 +675,10 @@ impl<'h> Heap<'h> {
         self.raw.reserve_variable(kind, most_bytes)
     }
 
-    /// Collect if it is time to, or if memory is short, so that objects of
-    /// `pending` bytes in all can then be allocated without collecting. True if
-    /// it did, and objects may have moved.
-    fn make_room(&mut self, pending: usize) -> Result<bool> {
-        let due = self.raw.collection_due(pending);
+    /// Collect if it is time to, or if memory is short, so that `pending` can then
+    /// be allocated without collecting. True if it did, and objects may have moved.
+    fn make_room(&mut self, pending: Batch) -> Result<bool> {
+        let due = self.raw.collection_due(pending.bytes);
         if due {
             self.collect_minor()?;
         }
@@ -683,7 +691,7 @@ impl<'h> Heap<'h> {
 
     /// The last resort before the heap counts as full.
     #[cfg(not(brix_parallel))]
-    fn compact_for(&mut self, pending: usize) -> Result<()> {
+    fn compact_for(&mut self, pending: Batch) -> Result<()> {
         self.collect_generation(true)?;
         self.raw.claim_after_compaction(pending)
     }
@@ -694,21 +702,25 @@ impl<'h> Heap<'h> {
         let extent = self.raw.allocation_extent(kind, bytes)?;
         // RawHeap owns the same immutable stress setting and includes it in
         // collection_due; repeating the wrapper's check adds no safeguard.
-        self.make_room(extent)?;
+        self.make_room(Batch::one(extent))?;
         #[cfg(test)]
         if FAIL_SLOW_RESERVATION.get() {
             return Err(Error::OutOfMemory);
         }
         unsafe { self.raw.allocate_slow(kind, bytes) }
     }
+    // These are inlined everywhere: a caller that asks "is it a set?" then compares the
+    // kind, and the other fourteen cases disappear.
+    #[inline(always)]
     pub fn view<'v>(&'v self, value: ValueRoot<'_, 'h>) -> ValueView<'v, 'h> {
-        self.decode(value.raw.read())
+        self.decode(value.raw_value())
     }
+    #[inline(always)]
     pub fn read<'v>(&'v self, cell: CellRoot<'_, 'h>) -> ValueView<'v, 'h> {
         self.decode(unsafe { cell.raw.read().as_ref().load() })
     }
     /// Read and classify once for callers whose fast path only accepts WHNF.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn read_whnf<'v>(&'v self, cell: CellRoot<'_, 'h>) -> Option<ValueView<'v, 'h>> {
         // One read for both: another worker may be changing the cell.
         let word = unsafe { cell.raw.read().as_ref().word() };
@@ -726,11 +738,12 @@ impl<'h> Heap<'h> {
     pub(crate) fn is_whnf_view(&self, cell: CellView<'_, 'h>) -> bool {
         unsafe { cell.pointer.as_ref().is_whnf() }
     }
+    #[inline(always)]
     pub fn read_view<'v>(&'v self, cell: CellView<'v, 'h>) -> ValueView<'v, 'h> {
         self.decode(unsafe { cell.pointer.as_ref().load() })
     }
     pub fn value<'r>(&self, roots: &Roots<'r, 'h>, cell: CellRoot<'_, 'h>) -> ValueRoot<'r, 'h> {
-        roots.push::<ValueKind>(unsafe { cell.raw.read().as_ref().snapshot() })
+        roots.push::<ValueKind>(unsafe { cell.raw.read().as_ref().word() }.into())
     }
     /// Snapshot a borrowed cell directly into an independently traced value.
     /// Root registration does not collect; the view's heap borrow keeps its
@@ -740,7 +753,7 @@ impl<'h> Heap<'h> {
         roots: &Roots<'r, 'h>,
         cell: CellView<'v, 'h>,
     ) -> ValueRoot<'r, 'h> {
-        roots.push::<ValueKind>(unsafe { cell.pointer.as_ref().snapshot() })
+        roots.push::<ValueKind>(unsafe { cell.pointer.as_ref().word() }.into())
     }
     #[inline]
     pub fn cell<'r>(
@@ -751,7 +764,7 @@ impl<'h> Heap<'h> {
         // SAFETY: CELL describes RawCell, whose Rust size includes alignment.
         let pointer =
             unsafe { self.reserve_fixed::<{ size_of::<RawCell>() }>(CELL)? }.cast::<RawCell>();
-        match Word::encode(value.raw.read()) {
+        match value.raw.read().for_cell() {
             Ok(word) => {
                 unsafe { RawCell::initialize(pointer, word) };
                 Ok(roots.push::<CellKind>(pointer))
@@ -783,7 +796,7 @@ impl<'h> Heap<'h> {
         // Every kind of box has the same size.
         const { assert!(size_of::<RawNumber>() == size_of::<RawClosure>()) };
         let (kind, bytes) = (NUMBER, size_of::<RawNumber>());
-        self.make_room(self.raw.allocation_extent(kind, bytes)?)?;
+        self.make_room(Batch::one(self.raw.allocation_extent(kind, bytes)?))?;
         unsafe { word_for(&mut self.raw, value.raw.read()) }
     }
     /// Allocate a suspension without rooting an intermediate value payload.
@@ -798,16 +811,12 @@ impl<'h> Heap<'h> {
         let pointer =
             unsafe { self.reserve_fixed::<{ size_of::<RawCell>() }>(CELL)? }.cast::<RawCell>();
         // Reservation may collect; reload the environment from its root after it.
-        let thunk = RawValue::Thunk {
-            node,
-            env: env.raw.read(),
-        };
-        match Word::encode(thunk) {
-            Ok(word) => {
+        match Word::thunk(node, env.raw.read()) {
+            Some(word) => {
                 unsafe { RawCell::initialize(pointer, word) };
                 Ok(roots.push::<CellKind>(pointer))
             }
-            Err(_) => self.cell_with_box(roots, pointer, roots.push::<ValueKind>(thunk)),
+            None => self.cell_with_box(roots, pointer, self.thunk(roots, env, node)),
         }
     }
     /// The only place a published cell is overwritten; `env_set` and
@@ -846,7 +855,7 @@ impl<'h> Heap<'h> {
         if FAIL_STORE.replace(false) {
             return Err(Error::OutOfMemory);
         }
-        let word = match Word::encode(value.raw.read()) {
+        let word = match value.raw.read().for_cell() {
             Ok(word) => word,
             Err(_) => self.boxed_word(value)?,
         };
@@ -880,15 +889,10 @@ impl<'h> Heap<'h> {
                 env,
                 node,
                 boxed: None,
-            } => {
-                let env = env.raw.read();
-                Word::encode(RawValue::Thunk { env, node }).expect("it has been in a cell")
-            }
+            } => Word::thunk(node, env.raw.read()).expect("it has been in a cell"),
             Suspension::App { saved, .. } => {
-                let RawValue::App(app) = saved.raw.read() else {
-                    unreachable!("the application that was claimed")
-                };
-                Word::app(app)
+                let word = saved.raw.read().for_cell();
+                word.expect("the application that was claimed")
             }
         };
         self.publish_cell(cell, word);
@@ -927,7 +931,7 @@ impl<'h> Heap<'h> {
         function: ValueRoot<'_, 'h>,
         value: CellRoot<'_, 'h>,
     ) -> Result<EnvRoot<'r, 'h>> {
-        if !matches!(function.raw.read(), RawValue::Lambda { .. }) {
+        if !matches!(function.raw_value(), RawValue::Lambda { .. }) {
             return Err(Error::InvalidRange);
         }
         // SAFETY: ENV_ONE is exactly RawEnvOne. Validate the source before
@@ -935,7 +939,7 @@ impl<'h> Heap<'h> {
         // the rooted lambda, never change its variant or invoke user code.
         let pointer = unsafe { self.reserve_fixed::<{ size_of::<RawEnvOne>() }>(ENV_ONE)? }
             .cast::<RawEnvOne>();
-        let RawValue::Lambda { env, .. } = function.raw.read() else {
+        let RawValue::Lambda { env, .. } = function.raw_value() else {
             unreachable!("reservation preserves the rooted lambda")
         };
         unsafe {
@@ -1033,7 +1037,7 @@ impl<'h> Heap<'h> {
         env: EnvRoot<'_, 'h>,
         node: GlobalNode,
     ) -> ValueRoot<'r, 'h> {
-        roots.push::<ValueKind>(RawValue::Thunk {
+        roots.push_value(RawValue::Thunk {
             env: env.raw.read(),
             node,
         })
@@ -1044,7 +1048,7 @@ impl<'h> Heap<'h> {
         env: EnvRoot<'_, 'h>,
         node: GlobalNode,
     ) -> ValueRoot<'r, 'h> {
-        roots.push::<ValueKind>(RawValue::Lambda {
+        roots.push_value(RawValue::Lambda {
             env: env.raw.read(),
             node,
         })
@@ -1096,7 +1100,7 @@ impl<'h> Heap<'h> {
                 arg: CellRef::new(arg.raw.read()),
             })
         };
-        Ok(roots.push::<ValueKind>(if partial {
+        Ok(roots.push_value(if partial {
             RawValue::PrimOpApp(pointer)
         } else {
             RawValue::App(pointer)
@@ -1111,11 +1115,12 @@ impl<'h> Heap<'h> {
         let pointer =
             unsafe { self.reserve_fixed::<{ size_of::<RawError>() }>(ERROR)? }.cast::<RawError>();
         unsafe { pointer.as_ptr().write(RawError { error }) };
-        Ok(roots.push::<ValueKind>(RawValue::Failed(pointer)))
+        Ok(roots.push_value(RawValue::Failed(pointer)))
     }
     pub fn primop<'r>(&self, roots: &Roots<'r, 'h>, id: usize) -> ValueRoot<'r, 'h> {
-        roots.push::<ValueKind>(RawValue::PrimOp(id))
+        roots.push_value(RawValue::PrimOp(id))
     }
+    #[inline(always)]
     fn decode<'v>(&'v self, value: RawValue) -> ValueView<'v, 'h> {
         match value {
             RawValue::Int(v) => ValueView::Int(v),
@@ -1173,8 +1178,7 @@ impl<'r, 'h> Suspension<'r, 'h> {
     #[inline]
     fn root(roots: &Roots<'r, 'h>, suspension: Word) -> Self {
         // SAFETY: just taken from a live cell.
-        let value = unsafe { suspension.decode() };
-        match value {
+        match unsafe { suspension.decode() } {
             RawValue::Thunk { env, node } => Self::Thunk {
                 env: roots.push::<EnvKind>(env),
                 node,
@@ -1185,7 +1189,7 @@ impl<'r, 'h> Suspension<'r, 'h> {
             RawValue::App(pointer) => {
                 let app = AppView::new(pointer);
                 Self::App {
-                    saved: roots.push::<ValueKind>(value),
+                    saved: roots.push::<ValueKind>(suspension.into()),
                     fun: app.fun().root(roots),
                     arg: app.arg().root(roots),
                 }
@@ -1229,8 +1233,6 @@ view!(CellView, RawCell);
 view!(AppView, RawApp);
 
 #[derive(Clone, Copy)]
-// Match RawValue's variant order so safe decoding can retain its discriminant.
-// decode still matches variants explicitly; correctness assumes no shared layout.
 pub(crate) enum ValueView<'v, 'h> {
     Null,
     Int(i64),
@@ -1288,7 +1290,7 @@ impl<'v, 'h> AppView<'v, 'h> {
         CellView::new(unsafe { self.pointer.as_ref().arg }.get())
     }
     pub fn root<'r>(self, roots: &Roots<'r, 'h>, partial: bool) -> ValueRoot<'r, 'h> {
-        roots.push::<ValueKind>(if partial {
+        roots.push_value(if partial {
             RawValue::PrimOpApp(self.pointer)
         } else {
             RawValue::App(self.pointer)
@@ -1426,7 +1428,7 @@ impl<'h> Heap<'h> {
         } else {
             set.raw.read()
         };
-        roots.push::<ValueKind>(RawValue::Attrs(pointer))
+        roots.push_value(RawValue::Attrs(pointer))
     }
     pub fn bindings_view<'v>(&'v self, set: BindingsRoot<'_, 'h>) -> BindingsView<'v, 'h> {
         BindingsView::new(set.raw.read())
@@ -1488,19 +1490,13 @@ impl<'h> Heap<'h> {
     ) -> Result<BindingsRoot<'r, 'h>> {
         // The plan validates payload geometry once. Physical extents belong to
         // the backend; account for both kinds without visiting individual attrs.
-        let cells = self
+        let block = self
             .raw
-            .allocation_extent(CELL, size_of::<RawCell>())?
-            .checked_mul(plan.attrs.len())
-            .ok_or(Error::AllocationTooLarge)?;
-        let pending = cells
-            .checked_add(plan.boxes_bytes)
-            .ok_or(Error::AllocationTooLarge)?
-            .checked_add(
-                self.raw
-                    .allocation_extent(FLAT_BINDINGS, plan.binding_bytes)?,
-            )
-            .ok_or(Error::AllocationTooLarge)?;
+            .allocation_extent(FLAT_BINDINGS, plan.binding_bytes)?;
+        let mut pending = Batch::one(block);
+        let cell = self.raw.allocation_extent(CELL, size_of::<RawCell>())?;
+        pending.add(cell, plan.attrs.len())?;
+        pending.add(plan.boxes_bytes, 1)?;
         self.make_room(pending)?;
         // No collecting allocations or callbacks below. Each cell is fully
         // initialized before another allocation can fail. Ordinary scratch
@@ -1513,7 +1509,7 @@ impl<'h> Heap<'h> {
             let node = attr.node;
             // SAFETY: CELL is a known fixed RawCell descriptor. Both allocation
             // paths bypass collection, keeping env and prior cells stationary.
-            let word = unsafe { word_for(&mut self.raw, RawValue::Thunk { env, node })? };
+            let word = unsafe { word_for_thunk(&mut self.raw, node, env)? };
             let pointer = unsafe {
                 match self
                     .raw
@@ -1617,16 +1613,12 @@ impl<'h> Heap<'h> {
             uninit.raw.read(),
             &mut attrs,
         )?;
-        let pending = (thunks.count_ones() as usize)
-            .checked_mul(size_of::<RawCell>())
-            .ok_or(Error::AllocationTooLarge)?
-            .checked_add(plan.boxes_bytes)
-            .ok_or(Error::AllocationTooLarge)?
-            .checked_add(
-                self.raw
-                    .allocation_extent(FLAT_BINDINGS, plan.binding_bytes)?,
-            )
-            .ok_or(Error::AllocationTooLarge)?;
+        let block = self
+            .raw
+            .allocation_extent(FLAT_BINDINGS, plan.binding_bytes)?;
+        let mut pending = Batch::one(block);
+        pending.add(size_of::<RawCell>(), thunks.count_ones() as usize)?;
+        pending.add(plan.boxes_bytes, 1)?;
         if self.make_room(pending)? {
             // Scratch is not a root, so its pointers are stale. Rebuild it from
             // the rooted environment and persistent leases.
@@ -1655,8 +1647,7 @@ impl<'h> Heap<'h> {
             };
             #[cfg(test)]
             flat_thunk_allocation_checkpoint()?;
-            let env = environment;
-            let word = unsafe { word_for(&mut self.raw, RawValue::Thunk { env, node })? };
+            let word = unsafe { word_for_thunk(&mut self.raw, node, environment)? };
             let pointer = unsafe {
                 match self
                     .raw
@@ -1735,14 +1726,9 @@ impl<'h> Heap<'h> {
         let header_len = u32::try_from(len).map_err(|_| Error::AllocationTooLarge)?;
         let flat = len <= crate::bindings::FLAT_MAX;
         let leaf_count = len.div_ceil(LEAF_MAX);
-        let mut pending = 0usize;
-        let mut account = |kind, bytes, count: usize| -> Result<()> {
-            let extent = self.raw.allocation_extent(kind, bytes)?;
-            pending = pending
-                .checked_add(extent.checked_mul(count).ok_or(Error::AllocationTooLarge)?)
-                .ok_or(Error::AllocationTooLarge)?;
-            Ok(())
-        };
+        let mut pending = Batch::default();
+        let mut account =
+            |kind, bytes, count| pending.add(self.raw.allocation_extent(kind, bytes)?, count);
         let applications = len.checked_mul(2).ok_or(Error::AllocationTooLarge)?;
         account(APP, size_of::<RawApp>(), applications)?;
         account(CELL, size_of::<RawCell>(), applications)?;
@@ -1940,29 +1926,27 @@ impl<'h> Heap<'h> {
             .min(len);
         // No leaf is larger than this, and its attributes are not if each has a
         // source of its own.
-        let mut pending = len
+        let leaf_bytes = len
             .checked_mul(size_of::<RawAttr>() + size_of::<Source>())
             .and_then(|bytes| {
                 let empty = self.raw.allocation_extent(ATTRS, block_bytes(0, 1).ok()?);
                 bytes.checked_add(copied_leaves.checked_mul(empty.ok()?)?)
             })
             .ok_or(Error::AllocationTooLarge)?;
+        let mut pending = Batch {
+            bytes: leaf_bytes,
+            largest: LEAF_BYTES,
+        };
         let mut count = leaf_count;
         while count > 1 {
             for range in even_chunks(count, INNER_MAX) {
-                let extent = self.raw.allocation_extent(NODE, inner_bytes(range.len()))?;
-                pending = pending
-                    .checked_add(extent)
-                    .ok_or(Error::AllocationTooLarge)?;
+                let node = inner_bytes(range.len());
+                pending.add(self.raw.allocation_extent(NODE, node)?, 1)?;
             }
             count = count.div_ceil(INNER_MAX);
         }
-        pending = pending
-            .checked_add(
-                self.raw
-                    .allocation_extent(TREE_BINDINGS, size_of::<RawTreeBindings>())?,
-            )
-            .ok_or(Error::AllocationTooLarge)?;
+        let tree = size_of::<RawTreeBindings>();
+        pending.add(self.raw.allocation_extent(TREE_BINDINGS, tree)?, 1)?;
         // Reserve both work vectors before entering the batch. Their capacities
         // suffice for all levels, so construction never grows a Vec or calls
         // arbitrary code. They contain only private unrooted node pointers.
@@ -2177,12 +2161,10 @@ impl<'h> Heap<'h> {
                 i += 1;
             }
         }
-        for attr in &a[i..] {
-            block.push(attr, left.sources, &mut a_numbers);
-        }
-        for attr in &b[j..] {
-            block.push(attr, right.sources, &mut b_numbers);
-        }
+        let (a, b) = (&a[i..], &b[j..]);
+        let copied = block.copy(a, left.sources, &mut a_numbers)
+            + block.copy(b, right.sources, &mut b_numbers);
+        assert!(copied == a.len() + b.len(), "room for all attributes");
         let bytes = block.finish()?;
         // SAFETY: the writer initialized a block of this size. No managed allocation
         // occurred since its values were read.
@@ -2232,10 +2214,17 @@ impl<'h> Heap<'h> {
     ) -> Result<NonNull<RawBindings>> {
         validate_attrs(attrs)?;
         let mut sources = SourceList::default();
-        let numbers: SmallVec<[u8; crate::bindings::FLAT_MAX]> = attrs
-            .iter()
-            .map(|attr| sources.number(attr.pos.source_of(attr.name)))
-            .collect();
+        let mut numbers = [0; crate::bindings::FLAT_MAX];
+        // Mostly they all have the same source, so look at the last one's first.
+        let mut last = None;
+        for (number, attr) in numbers.iter_mut().zip(attrs) {
+            let source = attr.pos.source_of(attr.name);
+            *number = match last {
+                Some((same, number)) if same == source => number,
+                _ => sources.number(source),
+            };
+            last = Some((source, *number));
+        }
         let bytes = block_bytes(attrs.len(), sources.header(own).entries_after())?;
         let block = self.reserve(kind, bytes)?.cast::<RawBindings>();
         // SAFETY: a fresh allocation of the size that these attributes need. The
@@ -2551,14 +2540,8 @@ impl<'v> MergeLeafCursor<'v> {
 
     /// Moves up to `count` attributes of the current leaf, as many as fit.
     fn copy(&mut self, count: usize, to: &mut BlockWriter) {
-        let mut taken = 0;
-        for attr in &self.inner.leaf[..count] {
-            if to.is_full() {
-                break;
-            }
-            to.push(attr, self.inner.sources, &mut self.numbers);
-            taken += 1;
-        }
+        let attrs = &self.inner.leaf[..count];
+        let taken = to.copy(attrs, self.inner.sources, &mut self.numbers);
         self.consume(taken);
     }
 }

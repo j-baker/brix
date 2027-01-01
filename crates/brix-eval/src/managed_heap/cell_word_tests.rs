@@ -21,13 +21,21 @@ pub fn shown(value: RawValue) -> String {
 
 pub fn decoded(word: Word) -> String {
     // SAFETY: nothing collects in these tests, and boxes are in live heaps.
-    let (value, copy) = unsafe { (word.decode(), word.snapshot()) };
+    let (value, copy) = unsafe { (word.decode(), RootedWord::from(word).decode()) };
     assert_eq!(shown(value), shown(copy));
     shown(value)
 }
 
+/// The word for a cell, as the heap gets it for a value in a root.
+fn encode(value: RawValue) -> Result<Word, NeedsBox> {
+    let rooted = RootedWord::new(value);
+    // SAFETY: nothing collects.
+    assert_eq!(shown(unsafe { rooted.decode() }), shown(value));
+    rooted.for_cell()
+}
+
 pub fn inline(value: RawValue) -> Word {
-    Word::encode(value).unwrap_or_else(|_| panic!("{value:?} needs a box"))
+    encode(value).unwrap_or_else(|_| panic!("{value:?} needs a box"))
 }
 
 /// Values of every variant that fit in a word, with the extremes of each field.
@@ -209,7 +217,7 @@ pub fn env(heap: &mut RawHeap, up: Option<NonNull<RawEnv>>) -> NonNull<RawEnv> {
 
 /// What the heap does to store a value, with boxes for nodes from `limit` on.
 pub fn store(heap: &mut RawHeap, value: RawValue, limit: u32) -> Word {
-    match Word::encode_below(value, limit) {
+    match RootedWord::new_below(value, limit).for_cell() {
         Ok(word) => word,
         Err(NeedsBox::Number(number)) => number.word(put(heap, NUMBER_BOX, number.contents)),
         Err(NeedsBox::Closure(closure)) => closure.word(put(heap, CLOSURE, closure.contents)),
@@ -221,7 +229,7 @@ fn numbers_that_do_not_fit_are_boxed_bit_by_bit() {
     let mut heap = heap(1);
     for int in [1 << 59, -(1 << 59) - 1, 1 << 62, i64::MIN, i64::MAX] {
         assert!(matches!(
-            Word::encode(RawValue::Int(int)),
+            encode(RawValue::Int(int)),
             Err(NeedsBox::Number(_))
         ));
         let word = store(&mut heap, RawValue::Int(int), BOXED_CODE);
@@ -289,7 +297,7 @@ fn nodes_that_do_not_fit_are_boxed_with_their_environment() {
 #[test]
 fn what_does_not_fit_is_refused() {
     let refused = |value: RawValue| {
-        let message = std::panic::catch_unwind(AssertUnwindSafe(|| Word::encode(value).is_ok()))
+        let message = std::panic::catch_unwind(AssertUnwindSafe(|| encode(value).is_ok()))
             .expect_err("a cell was made that reads as another value");
         message
             .downcast_ref::<String>()

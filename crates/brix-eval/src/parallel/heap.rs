@@ -317,7 +317,7 @@ impl<'h> Heap<'h> {
     }
 
     /// The last resort before the heap counts as full.
-    pub(super) fn compact_for(&mut self, pending: usize) -> Result<()> {
+    pub(super) fn compact_for(&mut self, pending: Batch) -> Result<()> {
         let shared = self.shared.clone();
         let storage = self.storage.clone();
         let previous = shared.compactions.load(Ordering::Relaxed);

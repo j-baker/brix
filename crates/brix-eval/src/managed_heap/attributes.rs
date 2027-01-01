@@ -293,15 +293,22 @@ impl Sources<'_> {
         }
     }
 
+    /// Whether the attributes of this block have different sources.
+    #[inline(always)]
+    fn differ(self) -> bool {
+        self.pos.is_list()
+    }
+
     /// At most this many attributes' sources.
     pub fn len(self) -> usize {
         self.pos.listed().map_or(1, |(sources, _)| sources)
     }
 }
 
-/// The sources of a block that is being made, each once.
+/// The sources of a block that is being made, each once. There is room for as many
+/// as a block has attributes.
 #[derive(Default)]
-pub(crate) struct SourceList(SmallVec<[Source; 16]>);
+pub(crate) struct SourceList(SmallVec<[Source; FLAT_MAX]>);
 
 impl SourceList {
     /// The number of `source` in the block.
@@ -378,8 +385,9 @@ impl Renumbering {
 pub(crate) struct BlockWriter {
     block: NonNull<RawBindings>,
     len: usize,
-    /// No more attributes than this fit, if the next has a new source.
-    limit: usize,
+    /// The bytes that are left for attributes if the next has a new source. Below
+    /// zero if there is not even room for that source.
+    room: isize,
     bytes: usize,
     sources: SourceList,
 }
@@ -389,20 +397,13 @@ impl BlockWriter {
     /// `block` has room for `bytes`, a multiple of 8, and is the writer's alone until
     /// it finishes.
     pub unsafe fn new(block: NonNull<u8>, bytes: usize) -> Self {
-        let mut writer = Self {
+        Self {
             block: block.cast(),
             len: 0,
-            limit: 0,
+            room: bytes as isize - (FLAT_ATTRS_OFFSET + size_of::<Source>()) as isize,
             bytes,
             sources: SourceList::default(),
-        };
-        writer.set_limit();
-        writer
-    }
-
-    fn set_limit(&mut self) {
-        let sources = (self.sources.0.len() + 1) * size_of::<Source>();
-        self.limit = self.bytes.saturating_sub(FLAT_ATTRS_OFFSET + sources) / size_of::<RawAttr>();
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -412,27 +413,72 @@ impl BlockWriter {
     /// Whether another attribute may not fit.
     #[inline(always)]
     pub fn is_full(&self) -> bool {
-        self.len >= self.limit
+        self.room < size_of::<RawAttr>() as isize
+    }
+
+    /// The number here of the source that is number `old` in the block that
+    /// `sources` and `numbers` are for.
+    #[inline(always)]
+    fn renumber(&mut self, old: usize, sources: Sources<'_>, numbers: &mut Renumbering) -> u8 {
+        let new = numbers.0[old];
+        if new != Renumbering::UNKNOWN {
+            return new;
+        }
+        let before = self.sources.0.len();
+        let new = self.sources.number(sources.get(old));
+        numbers.0[old] = new;
+        self.room -= ((self.sources.0.len() - before) * size_of::<Source>()) as isize;
+        new
     }
 
     /// Copies an attribute of the block that `sources` and `numbers` are for.
     #[inline(always)]
     pub fn push(&mut self, attr: &RawAttr, sources: Sources<'_>, numbers: &mut Renumbering) {
         assert!(!self.is_full(), "no room for another attribute");
-        let old = attr.source();
-        let mut new = numbers.0[old];
-        if new == Renumbering::UNKNOWN {
-            new = self.sources.number(sources.get(old));
-            numbers.0[old] = new;
-            self.set_limit();
-        }
-        // SAFETY: below the limit, so in the room this writer was given.
+        let number = self.renumber(attr.source(), sources, numbers);
+        // SAFETY: not full, so in the room this writer was given.
         unsafe {
             attrs_start(self.block)
                 .add(self.len)
-                .write(attr.with_source(new));
+                .write(attr.with_source(number));
         }
         self.len += 1;
+        self.room -= size_of::<RawAttr>() as isize;
+    }
+
+    /// Copies the first of `attrs`, as many as fit, and returns how many. They are
+    /// attributes of the block that `sources` and `numbers` are for.
+    pub fn copy(
+        &mut self,
+        attrs: &[RawAttr],
+        sources: Sources<'_>,
+        numbers: &mut Renumbering,
+    ) -> usize {
+        if attrs.is_empty() || self.is_full() {
+            return 0;
+        }
+        if sources.differ() {
+            let mut copied = 0;
+            while copied < attrs.len() && !self.is_full() {
+                self.push(&attrs[copied], sources, numbers);
+                copied += 1;
+            }
+            return copied;
+        }
+        // All have the same source, and there is room for the first one in any case.
+        let number = self.renumber(0, sources, numbers);
+        let room = (self.room / size_of::<RawAttr>() as isize).max(1) as usize;
+        let attrs = &attrs[..attrs.len().min(room)];
+        // SAFETY: in the room this writer was given, as just computed.
+        let to = unsafe { attrs_start(self.block).add(self.len) };
+        for (index, attr) in attrs.iter().enumerate() {
+            debug_assert!(attr.source() == 0, "the only source of its block");
+            // SAFETY: as above.
+            unsafe { to.add(index).write(attr.with_source(number)) };
+        }
+        self.len += attrs.len();
+        self.room -= size_of_val(attrs) as isize;
+        attrs.len()
     }
 
     /// Completes the block, of a set or leaf that has no position, and returns its

@@ -203,7 +203,9 @@ was printed from (Nix prints the platform and output names without
 escapes), so one with a `"` or `\` there is kept whole beside its text.
 Compressing happens after the evaluator has released the store
 (`add_hashed_derivation` returns the full block), and reading needs no
-lock on it either. zstd is C, so it is behind the `compress` feature, on
+lock on it either. The store has a thread for it, which starts with the
+first full block and ends with the store. At most eight blocks wait for
+that thread; whoever fills another one compresses it. zstd is C, so it is behind the `compress` feature, on
 in `brix` and off for wasm, where full blocks stay as they are.
 `BRIX_TIMINGS` reports the sizes.
 
@@ -278,8 +280,8 @@ Two stages:
    rounded up to 8.
    So do all edges between its objects (`heap_layout.rs`): an application is two
    of them, a list is its length followed by its elements, and a node of a large
-   set is its length followed by its attributes or children. Only roots hold
-   whole addresses. Every object starts on a multiple of 8, which is what makes that
+   set is its length followed by its attributes or children. Only roots for
+   these objects hold whole addresses. Every object starts on a multiple of 8, which is what makes that
    possible.
    A cell, which holds a value or the thunk for it, is a single 8-byte word: 4 bits
    for the kind, a spare one, 27 for the node of a thunk or function, and 32 for the
@@ -288,6 +290,8 @@ Two stages:
    than 2^27 nodes refer to a second object of 8 bytes. The kinds are numbered so that
    one comparison tells values from suspensions. Everything that reads or writes a
    cell is in `managed_heap/cell.rs`.
+   A root for a value holds the same word, so a value goes from a cell to a root and
+   back as it is. What would be in a second object is next to the word there.
    Attribute sets are kept in symbol-id order, as Nix's `Bindings` are
    (`bindings.rs` and `managed_bindings.rs`): up to 64 attributes as one heap block, an 8-byte
    header (source, length) followed by the attributes inline as in

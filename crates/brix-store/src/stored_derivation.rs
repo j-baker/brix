@@ -6,7 +6,7 @@
 //! environment variable and input, they would be a large part of its
 //! memory. Their texts resemble each other, and those made one after the
 //! other most of all, so the store appends each text to an open block and
-//! compresses the block once it is full.
+//! has the block compressed once it is full, by a thread of its own.
 //!
 //! What closure walks ask for (the inputs, and the names of the outputs)
 //! stays beside the text, so that only a reader of the derivation itself
@@ -15,8 +15,10 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 use crate::derivation::Derivation;
 use crate::experimental::XpSettings;
@@ -36,6 +38,10 @@ const BLOCK_SIZE: usize = 256 * 1024;
 /// 2 MiB, as only a block ending in an unusually long text is larger than
 /// [`BLOCK_SIZE`].
 const UNPACKED_KEPT: usize = 8;
+
+/// How many full blocks can wait for the thread that compresses them, about
+/// 2 MiB. At 1.6 GB/s it seldom falls behind by more than one.
+const MAX_WAITING: usize = 8;
 
 /// A derivation in the virtual store. It is a handle: a clone shares the
 /// stored text, and can be read after the store is released.
@@ -190,8 +196,15 @@ pub(crate) struct DerivationBlocks {
     /// The block new texts go to. Never compressed, so an evaluation that
     /// does not fill one compresses nothing.
     open: Arc<Block>,
+    compressor: Arc<Compressor>,
     derivations: u64,
     text_bytes: u64,
+}
+
+impl Drop for DerivationBlocks {
+    fn drop(&mut self) {
+        self.stop_compressing();
+    }
 }
 
 impl DerivationBlocks {
@@ -200,9 +213,12 @@ impl DerivationBlocks {
             store_dir,
             unpacked: Mutex::default(),
             counters: Counters::default(),
+            #[cfg(test)]
+            before_packing: Mutex::default(),
         });
         DerivationBlocks {
             open: Arc::new(Block::new(0, shared)),
+            compressor: Arc::default(),
             derivations: 0,
             text_bytes: 0,
         }
@@ -226,18 +242,29 @@ impl DerivationBlocks {
         };
         let full = is_full.then(|| {
             let next = Block::new(self.open.number + 1, Arc::clone(&self.open.shared));
-            FullBlock(std::mem::replace(&mut self.open, Arc::new(next)))
+            FullBlock {
+                block: std::mem::replace(&mut self.open, Arc::new(next)),
+                compressor: Arc::clone(&self.compressor),
+            }
         });
         (stored, full)
+    }
+
+    /// See [`VirtualStore::stop_compressing`](crate::VirtualStore::stop_compressing).
+    pub(crate) fn stop_compressing(&self) {
+        self.compressor.stop();
     }
 
     pub(crate) fn stats(&self) -> DerivationStats {
         let counters = &self.open.shared.counters;
         let count = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        // First: see `Block::compress`.
+        let compressed_blocks = counters.compressed_blocks.load(Ordering::Acquire);
         DerivationStats {
             derivations: self.derivations,
             text_bytes: self.text_bytes,
-            compressed_blocks: count(&counters.compressed_blocks),
+            full_blocks: self.open.number,
+            compressed_blocks,
             compressed_text_bytes: count(&counters.compressed_text_bytes),
             compressed_bytes: count(&counters.compressed_bytes),
             blocks_unpacked: count(&counters.blocks_unpacked),
@@ -249,35 +276,117 @@ impl DerivationBlocks {
 /// unlocked. Until then, and if it is dropped instead, its derivations are
 /// read from the text as it is.
 #[must_use = "compress it once the store is unlocked"]
-pub struct FullBlock(Arc<Block>);
+pub struct FullBlock {
+    block: Arc<Block>,
+    compressor: Arc<Compressor>,
+}
 
 impl FullBlock {
-    /// Compress the block. Readers are not kept waiting: they use the text
-    /// until the compressed form replaces it. Does nothing without the
-    /// `compress` feature.
+    /// Have the block compressed by the store's thread for that, or do it here
+    /// if too many are waiting for that thread already. Readers are not kept
+    /// waiting: they use the text until the compressed form replaces it. Does
+    /// nothing without the `compress` feature.
     pub fn compress(self) {
-        let FullBlock(block) = self;
-        let text = block.text();
-        let Some(packed) = codec::pack(&text) else {
-            return;
-        };
-        let counters = &block.shared.counters;
-        counters.compressed_blocks.fetch_add(1, Ordering::Relaxed);
-        counters
-            .compressed_text_bytes
-            .fetch_add(text.len() as u64, Ordering::Relaxed);
-        counters
-            .compressed_bytes
-            .fetch_add(packed.len() as u64, Ordering::Relaxed);
-        // Copied to its exact size: the compressor's buffer has room for
-        // text that does not compress at all.
-        let packed = Contents::Packed {
-            packed: packed.into(),
-            text_len: text.len(),
-        };
-        *block.contents.lock().expect(POISONED) = packed;
+        if cfg!(feature = "compress") {
+            if let Some(block) = self.compressor.hand_over(self.block) {
+                block.compress();
+            }
+        }
     }
 }
+
+/// Compresses the full blocks of one store on a thread that starts with the
+/// first of them.
+#[derive(Default)]
+struct Compressor {
+    helper: Mutex<Helper>,
+    /// Tells the thread to leave the blocks that are still waiting.
+    stop: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+enum Helper {
+    #[default]
+    NotStarted,
+    Running {
+        waiting: SyncSender<Arc<Block>>,
+        thread: JoinHandle<()>,
+    },
+    /// It could not be started, was stopped or has panicked. Whoever fills a
+    /// block compresses it.
+    Gone,
+}
+
+impl Compressor {
+    /// Gives the block back if the caller has to compress it.
+    fn hand_over(&self, block: Arc<Block>) -> Option<Arc<Block>> {
+        let mut helper = self.helper.lock().expect(HELPER_POISONED);
+        if matches!(*helper, Helper::NotStarted) {
+            *helper = self.start();
+        }
+        let Helper::Running { waiting, .. } = &*helper else {
+            return Some(block);
+        };
+        match waiting.try_send(block) {
+            Ok(()) => None,
+            Err(TrySendError::Full(block)) => Some(block),
+            // It only hangs up before it is told to if it panics.
+            Err(TrySendError::Disconnected(block)) => {
+                let panicked = std::mem::replace(&mut *helper, Helper::Gone);
+                drop(helper);
+                panicked.join();
+                Some(block)
+            }
+        }
+    }
+
+    // Not reached on a target without threads: those have no `compress` feature.
+    #[allow(clippy::disallowed_methods)]
+    fn start(&self) -> Helper {
+        let (waiting, blocks) = sync_channel::<Arc<Block>>(MAX_WAITING);
+        let stop = Arc::clone(&self.stop);
+        let thread = thread::Builder::new()
+            .name("brix-compress".into())
+            .spawn(move || {
+                for block in blocks {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    block.compress();
+                }
+            });
+        match thread {
+            Ok(thread) => Helper::Running { waiting, thread },
+            Err(_) => Helper::Gone,
+        }
+    }
+
+    /// Returns once the thread has ended, after the block it is working on.
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let mut helper = self.helper.lock().expect(HELPER_POISONED);
+        let running = std::mem::replace(&mut *helper, Helper::Gone);
+        drop(helper);
+        running.join();
+    }
+}
+
+impl Helper {
+    /// Waits for the thread to end. If it panicked, so does this, unless the
+    /// current thread is panicking already.
+    fn join(self) {
+        if let Helper::Running { waiting, thread } = self {
+            drop(waiting);
+            if let Err(panic) = thread.join() {
+                if !thread::panicking() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+        }
+    }
+}
+
+const HELPER_POISONED: &str = "a thread panicked while it handed over a block of derivations";
 
 /// The texts of derivations added one after the other.
 struct Block {
@@ -319,6 +428,33 @@ impl Block {
         }
     }
 
+    /// Replaces the text with its compressed form, if there is a compressor.
+    fn compress(&self) {
+        let text = self.text();
+        #[cfg(test)]
+        self.shared.before_packing(self.number);
+        let Some(packed) = codec::pack(&text) else {
+            return;
+        };
+        // Copied to its exact size: the compressor's buffer has room for
+        // text that does not compress at all.
+        let packed: Arc<[u8]> = packed.into();
+        let packed_len = packed.len() as u64;
+        *self.contents.lock().expect(POISONED) = Contents::Packed {
+            packed,
+            text_len: text.len(),
+        };
+        let counters = &self.shared.counters;
+        counters
+            .compressed_text_bytes
+            .fetch_add(text.len() as u64, Ordering::Relaxed);
+        counters
+            .compressed_bytes
+            .fetch_add(packed_len, Ordering::Relaxed);
+        // Last: whoever sees this block counted sees its bytes counted too.
+        counters.compressed_blocks.fetch_add(1, Ordering::Release);
+    }
+
     /// The whole block's text, unpacked if need be.
     fn text(&self) -> Arc<Vec<u8>> {
         let (packed, text_len) = match &*self.contents.lock().expect(POISONED) {
@@ -353,6 +489,9 @@ struct Shared {
     /// The blocks unpacked last, by number, the latest used at the back.
     unpacked: Mutex<VecDeque<(u64, Arc<Vec<u8>>)>>,
     counters: Counters,
+    /// Called with the number of each block that is about to be compressed.
+    #[cfg(test)]
+    before_packing: Mutex<Option<tests::Hook>>,
 }
 
 #[derive(Default)]
@@ -364,6 +503,14 @@ struct Counters {
 }
 
 impl Shared {
+    #[cfg(test)]
+    fn before_packing(&self, number: u64) {
+        let hook = self.before_packing.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(number);
+        }
+    }
+
     fn recently_unpacked(&self, number: u64) -> Option<Arc<Vec<u8>>> {
         let mut unpacked = self.unpacked.lock().expect(POISONED);
         let at = unpacked.iter().position(|(n, _)| *n == number)?;
@@ -395,6 +542,9 @@ pub struct DerivationStats {
     pub derivations: u64,
     /// The length of all their ATerm texts.
     pub text_bytes: u64,
+    /// Blocks that take no more text. Those that are not compressed are waiting
+    /// for it, unless the store was built without compression.
+    pub full_blocks: u64,
     pub compressed_blocks: u64,
     /// The part of `text_bytes` that is in compressed blocks.
     pub compressed_text_bytes: u64,
@@ -408,12 +558,14 @@ impl fmt::Display for DerivationStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "derivations: {} stored, {} bytes of text, of which {} bytes compressed to {} bytes in {} blocks; {} blocks unpacked",
+            "derivations: {} stored, {} bytes of text, of which {} bytes compressed to {} bytes in {} blocks and {} bytes uncompressed in {} full blocks and the open one; {} blocks unpacked",
             self.derivations,
             self.text_bytes,
             self.compressed_text_bytes,
             self.compressed_bytes,
             self.compressed_blocks,
+            self.text_bytes.saturating_sub(self.compressed_text_bytes),
+            self.full_blocks.saturating_sub(self.compressed_blocks),
             self.blocks_unpacked,
         )
     }
@@ -463,8 +615,20 @@ mod tests {
     use crate::virtual_store::{HashedDerivation, StoreObject, VirtualStore};
     use bstr::BString;
     use std::sync::RwLock;
+    use std::time::{Duration, Instant};
 
     const COMPRESSES: bool = cfg!(feature = "compress");
+
+    pub(super) type Hook = Arc<dyn Fn(u64) + Send + Sync>;
+
+    /// Waits until the full blocks are compressed.
+    fn finish_compressing(stats: impl Fn() -> DerivationStats) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while COMPRESSES && stats().compressed_blocks < stats().full_blocks {
+            assert!(Instant::now() < deadline, "{}", stats());
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     fn path(digit: char, name: &str) -> StorePath {
         StorePath::new(format!("{}-{name}", digit.to_string().repeat(32))).unwrap()
@@ -647,6 +811,7 @@ mod tests {
             .insert("filler".into(), vec![b'x'; BLOCK_SIZE].into());
         let (_, full) = add(blocks, store_dir, &filler);
         full.expect("the block is full").compress();
+        finish_compressing(|| blocks.stats());
     }
 
     fn assert_stored(stored: &StoredDerivation, drv: &Derivation, store_dir: &StoreDir) {
@@ -727,6 +892,7 @@ mod tests {
             let drv = sizeable(i, &paths[i.saturating_sub(1)..i]);
             paths.push(store.fill_in_and_add_derivation(drv).unwrap());
         }
+        finish_compressing(|| store.derivation_stats());
         (store, paths)
     }
 
@@ -817,9 +983,224 @@ mod tests {
         assert!(none.is_none());
         assert_eq!((stored.block.number, next.block.number), (0, 1));
         full.compress();
+        finish_compressing(|| blocks.stats());
         assert_eq!(blocks.stats().compressed_blocks, u64::from(COMPRESSES));
         assert_stored(&stored, &big, &store_dir);
         assert_stored(&next, &plain("next"), &store_dir);
+    }
+
+    /// Blocks of one derivation each, and a helper that stops before it
+    /// compresses one until it is allowed to.
+    #[cfg(feature = "compress")]
+    struct Paused {
+        /// Dropped before `blocks`, which waits for the helper: a test that fails
+        /// must not leave it paused.
+        go_on: std::sync::mpsc::Sender<()>,
+        blocks: DerivationBlocks,
+        store_dir: StoreDir,
+        stored: Vec<(StoredDerivation, Derivation)>,
+        /// The numbers of the blocks that the helper has reached.
+        reached: std::sync::mpsc::Receiver<u64>,
+    }
+
+    #[cfg(feature = "compress")]
+    impl Paused {
+        fn new() -> Paused {
+            let store_dir = StoreDir::default();
+            let blocks = DerivationBlocks::new(store_dir.clone());
+            let (reaches, reached) = std::sync::mpsc::channel();
+            let (go_on, goes_on) = std::sync::mpsc::channel();
+            let goes_on = Mutex::new(goes_on);
+            let filler = thread::current().id();
+            let hook: Hook = Arc::new(move |number| {
+                if thread::current().id() != filler {
+                    reaches.send(number).unwrap();
+                    // An error says that nobody will stop it any more.
+                    let _ = goes_on.lock().unwrap().recv();
+                }
+            });
+            *blocks.open.shared.before_packing.lock().unwrap() = Some(hook);
+            Paused {
+                blocks,
+                store_dir,
+                stored: Vec::new(),
+                reached,
+                go_on,
+            }
+        }
+
+        fn fill_block(&mut self) {
+            let mut drv = plain(&format!("full-{}", self.stored.len()));
+            drv.env
+                .insert("filler".into(), vec![b'x'; BLOCK_SIZE].into());
+            let (stored, full) = add(&mut self.blocks, &self.store_dir, &drv);
+            self.stored.push((stored, drv));
+            full.expect("one text fills the block").compress();
+        }
+
+        fn is_compressed(&self, index: usize) -> bool {
+            let contents = self.stored[index].0.block.contents.lock().unwrap();
+            matches!(*contents, Contents::Packed { .. })
+        }
+
+        fn assert_readable(&self) {
+            for (stored, drv) in &self.stored {
+                assert_stored(stored, drv, &self.store_dir);
+            }
+        }
+    }
+
+    #[cfg(feature = "compress")]
+    #[test]
+    fn blocks_are_readable_while_they_wait_and_while_they_are_compressed() {
+        let mut paused = Paused::new();
+        add(&mut paused.blocks, &paused.store_dir, &plain("small"));
+        let started = |blocks: &DerivationBlocks| {
+            !matches!(
+                *blocks.compressor.helper.lock().unwrap(),
+                Helper::NotStarted
+            )
+        };
+        assert!(!started(&paused.blocks), "no block is full yet");
+        paused.fill_block();
+        assert!(started(&paused.blocks));
+        paused.fill_block();
+        assert_eq!(paused.reached.recv(), Ok(0));
+        // It is at work on the first, and the second is waiting.
+        paused.assert_readable();
+        let stats = paused.blocks.stats();
+        assert_eq!((stats.full_blocks, stats.compressed_blocks), (2, 0));
+        assert_eq!(stats.blocks_unpacked, 0);
+        let line = stats.to_string();
+        let uncompressed = format!("{} bytes uncompressed in 2 full blocks", stats.text_bytes);
+        assert!(line.contains(&uncompressed), "{line}");
+
+        paused.go_on.send(()).unwrap();
+        assert_eq!(paused.reached.recv(), Ok(1));
+        assert!(paused.is_compressed(0) && !paused.is_compressed(1));
+        paused.assert_readable();
+        paused.go_on.send(()).unwrap();
+        finish_compressing(|| paused.blocks.stats());
+        assert!(paused.is_compressed(1));
+        paused.assert_readable();
+    }
+
+    #[cfg(feature = "compress")]
+    #[test]
+    fn whoever_fills_a_block_compresses_it_when_too_many_are_waiting() {
+        let mut paused = Paused::new();
+        paused.fill_block();
+        assert_eq!(paused.reached.recv(), Ok(0));
+        for _ in 0..MAX_WAITING {
+            paused.fill_block();
+        }
+        assert_eq!(paused.blocks.stats().compressed_blocks, 0);
+        for more in 1..=3 {
+            paused.fill_block();
+            assert_eq!(paused.blocks.stats().compressed_blocks, more);
+            assert!(paused.is_compressed(paused.stored.len() - 1));
+        }
+        paused.assert_readable();
+        for _ in 0..=MAX_WAITING {
+            paused.go_on.send(()).unwrap();
+        }
+        finish_compressing(|| paused.blocks.stats());
+        paused.assert_readable();
+    }
+
+    #[cfg(feature = "compress")]
+    #[test]
+    fn a_dropped_store_leaves_the_blocks_that_are_waiting() {
+        let mut paused = Paused::new();
+        for _ in 0..4 {
+            paused.fill_block();
+        }
+        assert_eq!(paused.reached.recv(), Ok(0));
+        let stop = Arc::clone(&paused.blocks.compressor.stop);
+        let other = DerivationBlocks::new(paused.store_dir.clone());
+        let blocks = std::mem::replace(&mut paused.blocks, other);
+        thread::scope(|scope| {
+            scope.spawn(move || drop(blocks));
+            while !stop.load(Ordering::Relaxed) {
+                thread::yield_now();
+            }
+            paused.go_on.send(()).unwrap();
+        });
+        // The thread is gone, and so is its share of this.
+        assert_eq!(Arc::strong_count(&stop), 1);
+        assert!(paused.reached.try_recv().is_err(), "it went on");
+        assert!(paused.is_compressed(0));
+        assert!((1..4).all(|index| !paused.is_compressed(index)));
+        paused.assert_readable();
+    }
+
+    /// Also when the store is dropped between filling a block and compressing it.
+    #[cfg(feature = "compress")]
+    #[test]
+    fn no_thread_outlives_its_store() {
+        let store_dir = StoreDir::default();
+        let mut drv = plain("full");
+        drv.env
+            .insert("filler".into(), vec![b'x'; BLOCK_SIZE].into());
+        for round in 0..300 {
+            let mut blocks = DerivationBlocks::new(store_dir.clone());
+            let mut last = None;
+            for _ in 0..round % 4 {
+                let (stored, full) = add(&mut blocks, &store_dir, &drv);
+                full.expect("one text fills the block").compress();
+                last = Some(stored);
+            }
+            let (late, full) = add(&mut blocks, &store_dir, &drv);
+            let stop = Arc::clone(&blocks.compressor.stop);
+            drop(blocks);
+            assert_eq!(Arc::strong_count(&stop), 2, "`full` has the other");
+            full.expect("one text fills the block").compress();
+            assert_eq!(Arc::strong_count(&stop), 1);
+            assert!(matches!(
+                *late.block.contents.lock().unwrap(),
+                Contents::Packed { .. }
+            ));
+            for stored in last.iter().chain([&late]) {
+                assert_stored(stored, &drv, &store_dir);
+            }
+        }
+    }
+
+    #[cfg(feature = "compress")]
+    #[test]
+    fn a_panic_while_compressing_reaches_the_store_but_not_its_readers() {
+        let broken = || {
+            let mut paused = Paused::new();
+            let hook: Hook = Arc::new(|number| assert_ne!(number, 0, "block {number} is bad"));
+            *paused.blocks.open.shared.before_packing.lock().unwrap() = Some(hook);
+            paused.fill_block();
+            let helper = paused.blocks.compressor.helper.lock().unwrap();
+            let Helper::Running { thread, .. } = &*helper else {
+                panic!("it was started");
+            };
+            while !thread.is_finished() {
+                thread::yield_now();
+            }
+            drop(helper);
+            paused
+        };
+        // The next to fill a block hears of it.
+        let mut paused = broken();
+        let message = panic_message(std::panic::AssertUnwindSafe(|| paused.fill_block()));
+        assert!(message.contains("block 0 is bad"), "{message}");
+        paused.assert_readable();
+        // From then on there is no helper.
+        paused.fill_block();
+        assert!(paused.is_compressed(2));
+        paused.assert_readable();
+
+        // If there is no next one, whoever drops the store.
+        let mut paused = broken();
+        let other = DerivationBlocks::new(paused.store_dir.clone());
+        let blocks = std::mem::replace(&mut paused.blocks, other);
+        let message = panic_message(std::panic::AssertUnwindSafe(|| drop(blocks)));
+        assert!(message.contains("block 0 is bad"), "{message}");
+        paused.assert_readable();
     }
 
     #[test]
@@ -920,6 +1301,7 @@ mod tests {
             }
         });
         let store = store.into_inner().unwrap();
+        finish_compressing(|| store.derivation_stats());
         assert_eq!(store.len(), COUNT);
         for path in &paths {
             let (ours, theirs) = (store.derivation(path), serial.derivation(path));
@@ -1002,6 +1384,7 @@ mod tests {
         let stats = DerivationStats {
             derivations: 3,
             text_bytes: 700,
+            full_blocks: 3,
             compressed_blocks: 1,
             compressed_text_bytes: 600,
             compressed_bytes: 50,
@@ -1009,7 +1392,7 @@ mod tests {
         };
         assert_eq!(
             stats.to_string(),
-            "derivations: 3 stored, 700 bytes of text, of which 600 bytes compressed to 50 bytes in 1 blocks; 2 blocks unpacked"
+            "derivations: 3 stored, 700 bytes of text, of which 600 bytes compressed to 50 bytes in 1 blocks and 100 bytes uncompressed in 2 full blocks and the open one; 2 blocks unpacked"
         );
     }
 }

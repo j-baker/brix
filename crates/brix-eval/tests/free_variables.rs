@@ -99,7 +99,11 @@ fn config(environments: Environments) -> Config {
             _ => PruneEnvironments::Always,
         },
         check_free_variables: matches!(environments, Environments::Checked(_)),
-        first_node: if environments == LARGE_PROGRAM { 1 << 27 } else { 0 },
+        first_node: if environments == LARGE_PROGRAM {
+            1 << 27
+        } else {
+            0
+        },
         ..Config::default()
     }
 }

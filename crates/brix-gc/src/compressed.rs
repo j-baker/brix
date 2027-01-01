@@ -86,6 +86,12 @@ impl<T> Compressed<T> {
         unsafe { NonNull::new_unchecked(ptr::with_exposed_provenance_mut(address)) }
     }
 
+    /// The same object by another type, like `NonNull::cast`.
+    #[inline(always)]
+    pub fn cast<U>(self) -> Compressed<U> {
+        Compressed::from_bits(self.shifted)
+    }
+
     /// The four bytes, for a field that is updated atomically.
     #[inline(always)]
     pub fn bits(self) -> NonZeroU32 {

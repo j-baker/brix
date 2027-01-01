@@ -25,6 +25,7 @@ mod claims;
 mod old;
 mod pruning;
 mod scratch;
+pub use claims::Batch;
 use claims::Claims;
 use old::{Compaction, OldHeap};
 pub use pruning::{Context, Pruning, Relink};

@@ -19,14 +19,16 @@ use std::ptr::NonNull;
 #[cfg(brix_parallel)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use brix_gc::compressed::Compressed;
 use brix_gc::raw::{RawHeap, Tracer};
 
 use super::cell_word::{Boxed, Edge, NeedsBox};
-pub(super) use super::cell_word::{RawClosure, RawNumber, Word};
+pub(super) use super::cell_word::{RawClosure, RawNumber, RootedWord, Word};
 use super::environments;
-use super::heap_layout::{RawApp, RawValue, APP, CLOSURE, NUMBER};
+use super::heap_layout::{RawApp, RawEnv, RawValue, APP, CLOSURE, NUMBER};
 #[cfg(brix_parallel)]
 use crate::parallel::{Claim, WorkerId};
+use crate::value::GlobalNode;
 
 #[repr(transparent)]
 pub(crate) struct RawCell {
@@ -56,17 +58,6 @@ impl RawCell {
     pub unsafe fn load(&self) -> RawValue {
         // SAFETY: just read, and the heap keeps what it refers to alive.
         unsafe { self.word().decode() }
-    }
-
-    /// `load`, for callers that copy the value without looking at it: see
-    /// [`Word::snapshot`].
-    ///
-    /// # Safety
-    /// As for `load`.
-    #[inline(always)]
-    pub unsafe fn snapshot(&self) -> RawValue {
-        // SAFETY: as in `load`.
-        unsafe { self.word().snapshot() }
     }
 
     /// Whether this is a value in weak head normal form: no suspension, no
@@ -243,11 +234,28 @@ impl RawCell {
 /// Pointers in `value` must be to live objects of this heap, and the word has to be
 /// in a cell before the next collection.
 #[inline(always)]
-pub(super) unsafe fn word_for(heap: &mut RawHeap, value: RawValue) -> brix_gc::Result<Word> {
-    match Word::encode(value) {
+pub(super) unsafe fn word_for(heap: &mut RawHeap, value: RootedWord) -> brix_gc::Result<Word> {
+    match value.for_cell() {
         Ok(word) => Ok(word),
         // SAFETY: forwarded caller contract.
         Err(needs) => unsafe { boxed(heap, needs) },
+    }
+}
+
+/// `word_for`, for a thunk. Nearly all take a few shifts.
+///
+/// # Safety
+/// As for `word_for`.
+#[inline(always)]
+pub(super) unsafe fn word_for_thunk(
+    heap: &mut RawHeap,
+    node: GlobalNode,
+    env: NonNull<RawEnv>,
+) -> brix_gc::Result<Word> {
+    match Word::thunk(node, env) {
+        Some(word) => Ok(word),
+        // SAFETY: forwarded caller contract.
+        None => unsafe { word_for(heap, RootedWord::new(RawValue::Thunk { node, env })) },
     }
 }
 
@@ -286,23 +294,48 @@ pub(super) unsafe fn trace_cell(object: NonNull<u8>, _: usize, tracer: &mut Trac
     unsafe {
         let cell = object.cast::<RawCell>();
         let word = cell.as_ref().word();
-        let Some(edge) = word.edge() else { return };
-        let word = match edge {
-            Edge::Number(number) => {
-                word.moved(tracer.relocate_compressed::<RawNumber, NUMBER>(number))
-            }
-            Edge::App(app) => word.moved(tracer.relocate_compressed::<RawApp, APP>(app)),
-            Edge::Closure(closure) => {
-                word.moved(tracer.relocate_compressed::<RawClosure, CLOSURE>(closure))
-            }
+        if let Some(edge) = word.edge() {
+            RawCell::set(cell, word.moved(relocate(edge, tracer)));
+        }
+    }
+}
+
+/// `trace_cell`, for a value in a root.
+pub(super) unsafe fn trace_rooted(root: NonNull<u8>, tracer: &mut Tracer<'_>) {
+    // SAFETY: an initialized root, whose edges are to the kinds they say, and which
+    // this callback has to itself.
+    unsafe {
+        let root = root.cast::<RootedWord>();
+        let value = root.read();
+        if let Some(edge) = value.edge() {
+            root.write(value.moved(relocate(edge, tracer)));
+        }
+    }
+}
+
+/// The new place of what a word refers to.
+///
+/// # Safety
+/// The edge is to a live object of the kind it says.
+#[inline(always)]
+unsafe fn relocate(edge: Edge, tracer: &mut Tracer<'_>) -> Compressed<u8> {
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        match edge {
+            Edge::Number(number) => tracer
+                .relocate_compressed::<RawNumber, NUMBER>(number)
+                .cast(),
+            Edge::App(app) => tracer.relocate_compressed::<RawApp, APP>(app).cast(),
+            Edge::Closure(closure) => tracer
+                .relocate_compressed::<RawClosure, CLOSURE>(closure)
+                .cast(),
             Edge::Env { env, node } => {
                 let moved = tracer.relocate_compressed_any(env);
                 environments::trace_captured(env.get(), moved.get(), node, tracer);
-                word.moved(moved)
+                moved.cast()
             }
-            Edge::Other(target) => word.moved(tracer.relocate_compressed_any(target)),
-        };
-        RawCell::set(cell, word);
+            Edge::Other(target) => tracer.relocate_compressed_any(target),
+        }
     }
 }
 

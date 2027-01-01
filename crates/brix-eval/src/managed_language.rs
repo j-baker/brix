@@ -229,7 +229,8 @@ impl<'a> Language<'a> {
         // closures share it; each nested call/force and builtin loop maintains
         // its own bounded frame. No temporary roots survive this evaluation.
         roots.with_roots(|temporary| {
-            eval.run(self, machine, temporary, env).map(|value| roots.copy(value))
+            eval.run(self, machine, temporary, env)
+                .map(|value| roots.copy(value))
         })
     }
 
@@ -802,7 +803,8 @@ impl<'a> Language<'a> {
                 let then_ = strict(then_);
                 let else_ = strict(else_);
                 self.mk(move |l, m, r, env| {
-                    let result = cond.run(l, m, r, env)
+                    let result = cond
+                        .run(l, m, r, env)
                         .map_err(|e| l.traced(e, pos, "while evaluating a branch condition"))?;
                     if l.boolean(m, result, pos, "while evaluating a branch condition")? {
                         then_.run(l, m, r, env)
@@ -815,7 +817,8 @@ impl<'a> Language<'a> {
                 let pos = sp(code.pos_of(node));
                 let operand = strict(node);
                 self.mk(move |l, m, r, env| {
-                    let value = operand.run(l, m, r, env)
+                    let value = operand
+                        .run(l, m, r, env)
                         .map_err(|e| l.traced(e, pos, "in the argument of the not operator"))?;
                     Ok(r.bool(!l.boolean(m, value, pos, "in the argument of the not operator")?))
                 })
@@ -1630,7 +1633,9 @@ impl<'a> Language<'a> {
                     ),
                 };
                 self.mk(move |l, m, r, env| {
-                    let value = left.run(l, m, r, env).map_err(|e| l.traced(e, pos, left_ctx))?;
+                    let value = left
+                        .run(l, m, r, env)
+                        .map_err(|e| l.traced(e, pos, left_ctx))?;
                     let lhs = l.boolean(m, value, pos, left_ctx)?;
                     if match op {
                         BinOp::Or => lhs,
@@ -1638,7 +1643,9 @@ impl<'a> Language<'a> {
                     } {
                         return Ok(r.bool(op != BinOp::And));
                     }
-                    let value = right.run(l, m, r, env).map_err(|e| l.traced(e, pos, right_ctx))?;
+                    let value = right
+                        .run(l, m, r, env)
+                        .map_err(|e| l.traced(e, pos, right_ctx))?;
                     Ok(r.bool(l.boolean(m, value, pos, right_ctx)?))
                 })
             }
@@ -2828,7 +2835,10 @@ mod tests {
         let nested: Vec<_> = depths
             .map(|depth| {
                 let conditions = "if true then (".repeat(depth);
-                format!("(({conditions}x: x + {depth}{}) 1)", ") else null".repeat(depth))
+                format!(
+                    "(({conditions}x: x + {depth}{}) 1)",
+                    ") else null".repeat(depth)
+                )
             })
             .collect();
         let expected: i64 = (1..=17).map(|depth| depth + 1).sum();

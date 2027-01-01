@@ -794,7 +794,10 @@ fn read_flake_error(ev: &Evaluator<'_>, e: &brix_flake::Error) -> brix_eval::Err
     let err = ev.error(ErrorKind::Eval, e.message());
     // The evaluator keeps traces innermost first.
     for (pos, trace) in e.traces_at().into_iter().rev() {
-        err.add_trace(pos.and_then(|p| ev.position(SrcPos::from_bits(p.handle))), trace);
+        err.add_trace(
+            pos.and_then(|p| ev.position(SrcPos::from_bits(p.handle))),
+            trace,
+        );
     }
     err
 }

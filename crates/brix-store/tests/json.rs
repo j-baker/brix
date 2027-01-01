@@ -210,7 +210,7 @@ fn damaged_documents_match_nix() {
     let base: &[u8] = br#"{"a": [1, -2.5e3, "x\u00e9\"", true, null], "b": {"c": 0}}"#;
     let mut documents: Vec<Vec<u8>> = (0..=base.len()).map(|n| base[..n].to_vec()).collect();
     for (i, &byte) in base.iter().enumerate() {
-        for c in [b'x', b',', b']', b'"', b'\n'] {
+        for &c in b"x,]\"\n" {
             if byte != c {
                 let mut damaged = base.to_vec();
                 damaged[i] = c;

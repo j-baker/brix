@@ -344,6 +344,11 @@ fetching them, where Nix has the store substitute them. Unlike Nix's daemon it r
 without it whatever `fallback` says, and keeps no cache of narinfos on
 disk.
 
+When it reads those caches, brix checks Ed25519 and ECDSA P-384
+signatures, the latter without Nix's experimental feature `cnsa`. It
+ignores a key of any other type in `trusted-public-keys` (ML-DSA), with a
+warning, where Nix checks it with `cnsa` and fails without.
+
 For `s3://` caches brix takes AWS credentials from the environment, or from
 a profile with keys or a `credential_process`. It has none of the AWS
 library's other sources (SSO, assumed roles, web identity, container and

@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use brix::{Config, Format, Session, StoreDir, StorePath, SubstituterConfig};
 use brix_store::hash::base64;
 use brix_store::{Hash, HashAlgo, NarInfo};
-use brix_testutil::{require_env, REAL_DAEMON};
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
+use brix_testutil::{require_env, Oracle, REAL_DAEMON};
+use ring::signature::{EcdsaKeyPair, Ed25519KeyPair, KeyPair as _, ECDSA_P384_SHA384_ASN1_SIGNING};
 
 const UNREACHABLE: &str = "unix:///nonexistent/brix-substitute-test";
 
@@ -74,16 +74,19 @@ fn write_cache(dir: &Path, files: impl IntoIterator<Item = (String, Vec<u8>)>) -
 }
 
 fn session(store: &str, cache: &str) -> Session {
+    session_trusting(store, cache, vec![public_key()]).unwrap()
+}
+
+fn session_trusting(store: &str, cache: &str, keys: Vec<String>) -> brix::Result<Session> {
     Session::new(Config {
         daemon: Some(store.into()),
         substituters: Some(SubstituterConfig {
             urls: vec![cache.into()],
-            trusted_public_keys: vec![public_key()],
+            trusted_public_keys: keys,
             require_sigs: true,
         }),
         ..Config::default()
     })
-    .unwrap()
 }
 
 /// A derivation that writes `{ answer = 42; }`.
@@ -107,6 +110,94 @@ fn import(session: &Session, drv: &str) -> Result<String, String> {
     session
         .eval_expr_to_string(format!("(import {drv}).answer"), "/", Format::Nix)
         .map_err(|e| e.to_string())
+}
+
+/// A secret key of `key_type` that Nix made, without its name, and its
+/// public key as `trusted-public-keys` has it.
+fn nix_key(name: &str, key_type: &str) -> (Vec<u8>, String) {
+    let nix = |args: &[&str], input: &str| {
+        let out = Oracle::new()
+            .config("extra-experimental-features = cnsa")
+            .args(args)
+            .stdin(input)
+            .output();
+        assert!(out.success(), "{args:?}: {}", out.stderr_lossy());
+        out.stdout_lossy()
+    };
+    let generate = [
+        "key",
+        "generate-secret",
+        "--key-name",
+        name,
+        "--key-type",
+        key_type,
+    ];
+    let secret = nix(&generate, "");
+    let public = nix(&["key", "convert-secret-to-public"], &secret);
+    let (_, key) = secret.trim().split_once(':').unwrap();
+    (base64::decode(key).unwrap(), public.trim().to_owned())
+}
+
+/// FlakeHub's caches sign with several keys. One of a type brix cannot
+/// check (ML-DSA) is left out: what another key signed is still read, and
+/// what only that one signed is not trusted. P-384 signatures are checked.
+#[test]
+fn keys_of_other_types() {
+    let (p384, p384_public) = nix_key("p384-1", "ecdsa-p384");
+    let (_, ml_dsa_public) = nix_key("mldsa-1", "ml-dsa-65");
+    let random = ring::rand::SystemRandom::new();
+    // Nix writes an `ECPrivateKey` (RFC 5915): a header, then the 48 bytes of
+    // the secret. The point ends the public key.
+    let secret = p384
+        .strip_prefix(b"\x30\x81\xa4\x02\x01\x01\x04\x30")
+        .unwrap();
+    let public = base64::decode(p384_public.split_once(':').unwrap().1).unwrap();
+    let p384 = EcdsaKeyPair::from_private_key_and_public_key(
+        &ECDSA_P384_SHA384_ASN1_SIGNING,
+        &secret[..48],
+        &public[public.len() - 97..],
+        &random,
+    )
+    .unwrap();
+
+    let drv = drv("brix-substitute-key-types");
+    let out = out_path(&drv);
+    let [(info_name, info), nar] = files(&out, "{ answer = 42; }", &[]);
+    let info = String::from_utf8(info).unwrap();
+    let parsed = NarInfo::parse(&StoreDir::default(), &info, "test", Default::default()).unwrap();
+    let fingerprint = parsed.fingerprint(&StoreDir::default());
+    let sign = |text: &str| {
+        let signature = p384.sign(&random, text.as_bytes()).unwrap();
+        format!("Sig: p384-1:{}\n", base64::encode(signature.as_ref()))
+    };
+    let unsigned = &info[..info.find("Sig: ").unwrap()];
+    let ml_dsa = format!("Sig: mldsa-1:{}\n", base64::encode(&[1; 3309]));
+    let ed25519 = &info[unsigned.len()..];
+    let keys = || vec![ml_dsa_public.clone(), p384_public.clone(), public_key()];
+    for (what, sigs, trusted) in [
+        ("Ed25519 too", format!("{ml_dsa}{ed25519}"), true),
+        ("P-384 too", format!("{ml_dsa}{}", sign(&fingerprint)), true),
+        ("P-384, of something else", sign("something else"), false),
+        ("ML-DSA only", ml_dsa.clone(), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let info = format!("{unsigned}{sigs}").into_bytes();
+        let url = write_cache(dir.path(), [(info_name.clone(), info), nar.clone()]);
+        let session = session_trusting(UNREACHABLE, &url, keys()).unwrap();
+        let result = import(&session, &drv);
+        assert_eq!(result.is_ok(), trusted, "{what}: {result:?}");
+    }
+
+    // What is no key at all is still a mistake in the configuration.
+    for bad in ["no-colon", "name:not base64!", "name:"] {
+        let error = session_trusting(UNREACHABLE, "file:///none", vec![bad.into()])
+            .err()
+            .expect(bad);
+        assert!(
+            error.to_string().contains("not a valid public key"),
+            "{error}"
+        );
+    }
 }
 
 /// An output a cache has is read from there, with its dependencies, and

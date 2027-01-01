@@ -96,26 +96,54 @@ impl SourceAccessor for LazyNar {
 /// A key of `trusted-public-keys`.
 struct PublicKey {
     name: String,
+    algorithm: &'static dyn ring::signature::VerificationAlgorithm,
     key: Vec<u8>,
 }
 
+/// What a DER `SubjectPublicKeyInfo` of a P-384 key starts with: all of it
+/// but the uncompressed point (`04`, x, y), which is its last 97 bytes.
+const P384_SPKI_PREFIX: &[u8] = &[
+    0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b,
+    0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00,
+];
+const P384_POINT_LEN: usize = 97;
+
 impl PublicKey {
-    /// `<name>:<base64 of 32 bytes>`.
-    fn parse(text: &str) -> Result<PublicKey> {
-        text.split_once(':')
+    /// `<name>:<base64>`: of the 32 bytes of an Ed25519 key, or of the
+    /// `SubjectPublicKeyInfo` of another type. `None`, with a warning, for
+    /// a type brix cannot check signatures of (ML-DSA): what only that key
+    /// signed is not trusted, and the other keys are as good as before.
+    fn parse(text: &str) -> Result<Option<PublicKey>> {
+        let (name, key) = text
+            .split_once(':')
             .filter(|(name, _)| !name.is_empty())
-            .and_then(|(name, key)| {
-                let key = brix_store::hash::base64::decode(key).filter(|key| key.len() == 32)?;
-                Some(PublicKey {
-                    name: name.to_owned(),
-                    key,
-                })
-            })
+            .and_then(|(name, key)| Some((name, brix_store::hash::base64::decode(key)?)))
+            .filter(|(_, key)| !key.is_empty())
             .ok_or_else(|| {
                 Error::Config(format!(
                     "'{text}' in 'trusted-public-keys' is not a valid public key"
                 ))
-            })
+            })?;
+        let (algorithm, key): (&'static dyn ring::signature::VerificationAlgorithm, _) =
+            if key.len() == 32 {
+                (&ring::signature::ED25519, key)
+            } else if let Some(point) = key
+                .strip_prefix(P384_SPKI_PREFIX)
+                .filter(|point| point.len() == P384_POINT_LEN)
+            {
+                (&ring::signature::ECDSA_P384_SHA384_ASN1, point.to_vec())
+            } else {
+                warn(&format!(
+                    "ignoring the key '{name}' in 'trusted-public-keys': \
+                     brix can only check Ed25519 and ECDSA P-384 signatures"
+                ));
+                return Ok(None);
+            };
+        Ok(Some(PublicKey {
+            name: name.to_owned(),
+            algorithm,
+            key,
+        }))
     }
 }
 
@@ -192,7 +220,7 @@ impl Substituters {
                 keys: config
                     .trusted_public_keys
                     .iter()
-                    .map(|key| PublicKey::parse(key))
+                    .filter_map(|key| PublicKey::parse(key).transpose())
                     .collect::<Result<_>>()?,
                 require_sigs: config.require_sigs,
                 caches: OnceLock::new(),
@@ -518,7 +546,7 @@ impl Shared {
                 return false;
             };
             self.keys.iter().filter(|key| key.name == name).any(|key| {
-                ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &key.key)
+                ring::signature::UnparsedPublicKey::new(key.algorithm, &key.key)
                     .verify(fingerprint.as_bytes(), &sig)
                     .is_ok()
             })

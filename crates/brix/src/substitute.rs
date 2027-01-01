@@ -243,9 +243,7 @@ impl Substituters {
 
     /// Opens the caches, if they are not open yet.
     fn open(&self) {
-        self.shared
-            .caches
-            .get_or_init(|| self.pool().install(|| self.shared.open_caches()));
+        self.shared.caches.get_or_init(|| self.shared.open_caches());
     }
 
     /// The tree at `path`, a flake input's, which its lock says has the NAR
@@ -350,19 +348,37 @@ impl<'a> Walk<'a> {
 }
 
 impl Shared {
+    /// Opens every cache at once, on threads of their own rather than a
+    /// pool's. The caller may be a thread of another rayon pool (an input is
+    /// fetched on one), and rayon has such a thread run its own pool's jobs
+    /// while it waits: the next fetch, which waits for `caches`, which this
+    /// thread is to set.
     fn open_caches(&self) -> Vec<Arc<BinaryCache>> {
-        use rayon::prelude::*;
-        let mut caches: Vec<Arc<BinaryCache>> = self
-            .urls
-            .par_iter()
-            .filter_map(|url| match self.open_cache(url) {
-                Ok(cache) => Some(Arc::new(cache)),
-                Err(e) => {
-                    warn(&format!("not using the substituter '{url}': {e}"));
-                    None
-                }
-            })
-            .collect();
+        let open = |url: &str| match self.open_cache(url) {
+            Ok(cache) => Some(Arc::new(cache)),
+            // Said here, not by the caller, who may be holding back what it
+            // says for an input that is never asked for.
+            Err(e) => {
+                warn(&format!("not using the substituter '{url}': {e}"));
+                None
+            }
+        };
+        let open = &open;
+        let mut caches: Vec<Arc<BinaryCache>> = std::thread::scope(|scope| {
+            let opening: Vec<_> = self
+                .urls
+                .iter()
+                .map(|url| scope.spawn(move || open(url)))
+                .collect();
+            opening
+                .into_iter()
+                .filter_map(|cache| {
+                    cache
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        });
         // Stable: caches of one priority are asked in the order given.
         caches.sort_by_key(|cache| cache.priority);
         caches

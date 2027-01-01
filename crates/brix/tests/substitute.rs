@@ -286,6 +286,10 @@ fn serve(files: HashMap<String, Vec<u8>>, late: &[String]) -> String {
                 let Some(name) = request.split(' ').nth(1).map(|p| p[1..].to_owned()) else {
                     return;
                 };
+                if name == "nix-cache-info" {
+                    // As long as getting credentials for a cache may take.
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
                 let mut late = late.lock().unwrap();
                 let withheld = late.iter().position(|l| *l == name).map(|i| late.remove(i));
                 let (status, body) = match files.get(&name) {
@@ -463,4 +467,86 @@ fn a_locked_input_is_substituted_by_the_daemon() {
         .map_err(|e| e.to_string());
     assert_eq!(answer.as_deref(), Ok("42"));
     assert!(Path::new(&StoreDir::default().display(&path)).exists());
+}
+
+/// A flake's locked inputs are looked for in the caches by several threads
+/// at once, and the first of them opens the caches. That takes a while (an
+/// `s3://` cache runs a `credential_process`), and meanwhile more inputs are
+/// queued: the thread that waits must not start one of those, which would
+/// wait for that very thread.
+#[test]
+fn many_locked_inputs_are_read_from_a_slow_cache() {
+    const INPUTS: usize = 40;
+    let dir = tempfile::tempdir().unwrap();
+    let mut served = HashMap::new();
+    served.insert("nix-cache-info".into(), b"StoreDir: /nix/store\n".to_vec());
+    let (mut inputs, mut nodes, mut root, mut sum) =
+        (String::new(), String::new(), vec![], String::new());
+    for i in 0..INPUTS {
+        let contents = format!("{{ answer = {i}; }}");
+        let nar_hash = Hash::of(HashAlgo::Sha256, &nar(&contents));
+        let path = StoreDir::default()
+            .make_fixed_output_path(
+                "source",
+                &brix_store::FixedOutputInfo {
+                    method: brix_store::FileIngestionMethod::NixArchive,
+                    hash: nar_hash,
+                    references: brix_store::StoreReferences::default(),
+                },
+            )
+            .unwrap();
+        served.extend(files(&path, &contents, &[]));
+        let hash = nar_hash.to_string(brix_store::HashFormat::Sri, true);
+        // No source: only the cache has them.
+        let url = format!("http://127.0.0.1:1/i{i}");
+        inputs += &format!("inputs.i{i} = {{ url = \"file+{url}\"; flake = false; }};\n");
+        nodes += &format!(
+            r#""i{i}": {{ "flake": false,
+                "locked": {{ "type": "file", "url": "{url}", "narHash": "{hash}" }},
+                "original": {{ "type": "file", "url": "{url}" }} }},"#
+        );
+        root.push(format!(r#""i{i}": "i{i}""#));
+        sum += &format!(" + (import inputs.i{i}).answer");
+    }
+    let flake = dir.path().join("flake");
+    std::fs::create_dir(&flake).unwrap();
+    std::fs::write(
+        flake.join("flake.nix"),
+        format!("{{ {inputs} outputs = inputs: {{ sum = 0{sum}; }}; }}"),
+    )
+    .unwrap();
+    std::fs::write(
+        flake.join("flake.lock"),
+        format!(
+            r#"{{ "nodes": {{ {nodes} "root": {{ "inputs": {{ {} }} }} }}, "root": "root", "version": 7 }}"#,
+            root.join(",")
+        ),
+    )
+    .unwrap();
+
+    let mut config = Config {
+        daemon: Some(UNREACHABLE.into()),
+        substituters: Some(SubstituterConfig {
+            urls: vec![serve(served, &[])],
+            trusted_public_keys: vec![public_key()],
+            require_sigs: true,
+        }),
+        ..Config::default()
+    };
+    config.eval.pure_eval = false;
+    config.fetch.cache_dir = Some(dir.path().join("fetched"));
+    config.fetch.download_attempts = 1;
+    let (done, result) = std::sync::mpsc::channel();
+    let expr = format!("(builtins.getFlake \"path:{}\").sum", flake.display());
+    std::thread::spawn(move || {
+        let sum = Session::new(config)
+            .unwrap()
+            .eval_expr_to_string(expr, "/", Format::Nix)
+            .map_err(|e| e.to_string());
+        let _ = done.send(sum);
+    });
+    let sum = result
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the inputs are fetched without a deadlock");
+    assert_eq!(sum.unwrap(), (0..INPUTS).sum::<usize>().to_string());
 }

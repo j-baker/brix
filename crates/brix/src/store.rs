@@ -146,6 +146,19 @@ impl DaemonState {
         }
     }
 
+    /// Whether the store is a daemon on this machine, whose store directory
+    /// is the one brix reads, and seems to be running. Does not connect: a
+    /// connection that fails is not tried again.
+    pub(crate) fn is_on_this_machine(&self) -> bool {
+        match self {
+            DaemonState::Lazy { uri, .. } => match &uri.transport {
+                brix_daemon::Transport::UnixSocket(path) => path.exists(),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     pub(crate) fn is_configured(&self) -> bool {
         !matches!(self, DaemonState::None)
     }

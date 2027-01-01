@@ -172,8 +172,8 @@ pub struct Config {
     pub daemon: Option<String>,
     /// Read what import-from-derivation needs from these binary caches,
     /// asking them before building and again after, rather than from the
-    /// store. For a store on another machine; `None` reads everything
-    /// from the store.
+    /// store, and locked flake inputs before fetching them. For a store on
+    /// another machine; `None` reads everything from the store.
     pub substituters: Option<SubstituterConfig>,
     /// What to print while the daemon builds.
     pub build_log: BuildLogMode,

@@ -39,6 +39,7 @@ pub mod stderr;
 pub mod tarball;
 #[cfg(test)]
 pub(crate) mod test_https;
+pub mod throttle;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -81,6 +82,11 @@ pub fn source_path(input: &Input) -> Result<Option<PathBuf>> {
     }
 }
 
+/// Finds the tree of a locked input by the NAR hash its lock gives, in a
+/// store or binary cache; `None` when there is none to be had, for
+/// whatever reason. The tree must have that hash.
+pub type Substitute = dyn Fn(&Input) -> Option<Arc<dyn brix_store::SourceAccessor>> + Send + Sync;
+
 /// The fetcher brix's CLI uses.
 pub struct NativeFetcher {
     pub http: http::HttpClient,
@@ -95,6 +101,8 @@ pub struct NativeFetcher {
     /// since the next run finds it through the store (brix's host sets
     /// this to the store directory it reads from).
     pub store_with_trees: Option<StoreDir>,
+    /// Asked for a locked input's tree before its own source is.
+    pub substitute: Option<Box<Substitute>>,
     /// Where warnings go (Nix's `warn`), such as the one about a Git
     /// working tree with uncommitted changes.
     pub warn: Box<dyn Fn(&str) + Send + Sync>,
@@ -147,6 +155,7 @@ impl NativeFetcher {
             cache: Some(FetchCache::open(cache_dir.join("fetch"))),
             cache_dir: Some(cache_dir),
             store_with_trees: None,
+            substitute: None,
             warn: Box::new(warn_to_stderr),
             progress: Arc::new(NoProgress),
             source: Box::new(Schemes),
@@ -298,12 +307,7 @@ impl NativeFetcher {
                 h
             }
         };
-        let in_store = self.store_with_trees.as_ref().is_some_and(|store| {
-            compute_store_path(store, &fetched.input)
-                .map(|p| Path::new(&store.display(&p)).exists())
-                .unwrap_or(false)
-        });
-        if !in_store {
+        if !self.store_has_tree(&fetched.input) {
             cache.store_tree(&nar_hash, fetched.accessor.as_ref())?;
         }
         // A Git commit whose tree is not told by its attributes is never
@@ -385,6 +389,41 @@ impl NativeFetcher {
         Ok(cache.tree_dir(&hash)?.map(|root| FetchedTree {
             accessor: Arc::new(FsAccessor::new(root)),
             input: candidate.clone(),
+            verified: true,
+        }))
+    }
+
+    /// Whether [`NativeFetcher::store_with_trees`] has the tree `input`'s
+    /// `narHash` names.
+    fn store_has_tree(&self, input: &Input) -> bool {
+        self.store_with_trees.as_ref().is_some_and(|store| {
+            compute_store_path(store, input)
+                .map(|p| Path::new(&store.display(&p)).exists())
+                .unwrap_or(false)
+        })
+    }
+
+    /// `Input::getAccessorUnchecked`'s substitution: only of a final input,
+    /// whose attributes say all that fetching it would. A tree that did
+    /// not land in the store is kept in the cache, for the next run.
+    fn substituted_tree(&self, input: &Input) -> Result<Option<FetchedTree>> {
+        let (Some(substitute), Some(hash), true) =
+            (&self.substitute, input.nar_hash()?, input.is_final())
+        else {
+            return Ok(None);
+        };
+        let Some(accessor) = throttle::patiently(|| substitute(input)) else {
+            return Ok(None);
+        };
+        if let (Some(cache), false) = (&self.cache, self.store_has_tree(input)) {
+            cache.store_tree(&hash, accessor.as_ref())?;
+            if let Some(tree) = self.cached_tree(input)? {
+                return Ok(Some(tree));
+            }
+        }
+        Ok(Some(FetchedTree {
+            accessor,
+            input: input.clone(),
             verified: true,
         }))
     }
@@ -499,6 +538,9 @@ impl Fetcher for NativeFetcher {
             // than downloading (and unpacking) again. `fetch_input` then
             // finds the hash that was asked for wrong.
             if let Some(tree) = self.downloaded_tree(settings, input)? {
+                return Ok(tree);
+            }
+            if let Some(tree) = self.substituted_tree(input)? {
                 return Ok(tree);
             }
         }
@@ -683,7 +725,7 @@ mod tests {
     use super::*;
     use crate::attrs::{attrs, Attrs};
     use crate::fetch::fetch_input;
-    use brix_store::{CanonPath, MemoryAccessor};
+    use brix_store::{CanonPath, MemoryAccessor, SourceAccessor};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     fn tree(text: &str) -> MemoryAccessor {
@@ -752,6 +794,44 @@ mod tests {
 
     fn calls(counter: &AtomicU32) -> u32 {
         counter.load(Ordering::SeqCst)
+    }
+
+    /// A final input's tree is substituted rather than fetched, and then
+    /// comes from the cache. An input that is not final is fetched, as is
+    /// one there is no substitute for.
+    #[test]
+    fn a_final_input_is_substituted() {
+        let settings = FetchSettings::default();
+        let hash = crate::fetch::tree_nar_hash(&tree("hi\n")).unwrap();
+        for (is_final, available, fetched) in [(true, true, 0), (false, true, 1), (true, false, 1)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut fetcher, count) = counting(dir.path(), "hi\n");
+            let asked = Arc::new(AtomicU32::new(0));
+            let counter = asked.clone();
+            fetcher.substitute = Some(Box::new(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                available.then(|| Arc::new(tree("hi\n")) as Arc<dyn SourceAccessor>)
+            }));
+            let mut input = Input::from_attrs(&settings, github_attrs()).unwrap();
+            input
+                .attrs
+                .insert("rev".into(), Attr::String("a".repeat(40)));
+            input.attrs.remove("ref");
+            input
+                .attrs
+                .insert("narHash".into(), Attr::String(hash.to_sri()));
+            input.attrs.insert("lastModified".into(), Attr::Int(7));
+            if is_final {
+                input.attrs.insert("__final".into(), Attr::Bool(true));
+            }
+            for _ in 0..2 {
+                let got = fetcher.fetch(&settings, &input).unwrap();
+                assert_eq!(crate::fetch::tree_nar_hash(&*got.accessor).unwrap(), hash);
+            }
+            assert_eq!(calls(&count), fetched);
+            assert_eq!(calls(&asked), u32::from(is_final));
+        }
     }
 
     #[test]

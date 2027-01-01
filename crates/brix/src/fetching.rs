@@ -25,10 +25,18 @@
 //! say, where it would say it. A background fetch that was never asked for
 //! is simply dropped, messages and all (its tree stays in the fetch cache
 //! for the next run); only the server sees that it was made.
+//!
+//! A server sees more requests than Nix would send it, and at once, so
+//! background fetches are considerate of Git forges, which limit them: at
+//! most [`FORGE_FETCHES`] run at once for each, and none is made of a host
+//! that has answered 429 until it may be asked again
+//! ([`brix_flake::native::throttle`]). One that is refused is given up, and
+//! made in the foreground if evaluation needs it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 
+use brix_flake::native::throttle;
 use brix_flake::{Attrs, FetchSettings, Fetcher, Input};
 use brix_store::{StoreDir, StorePath};
 
@@ -183,6 +191,9 @@ impl Fetcher for Ready {
     }
 }
 
+/// How many background fetches one Git forge serves at once.
+const FORGE_FETCHES: usize = 4;
+
 /// One background fetch.
 struct Slot {
     state: Mutex<SlotState>,
@@ -201,7 +212,9 @@ enum SlotState {
     /// messages the fetch logged.
     Panicked(Box<dyn std::any::Any + Send>, Vec<crate::log::Held>),
     /// The foreground took the fetch over before a thread started it, or
-    /// the session ended: the thread that picks it up does nothing.
+    /// the session ended: the thread that picks it up does nothing. Or the
+    /// thread gave it up, as its host is limiting requests: the
+    /// foreground makes it.
     Cancelled,
 }
 
@@ -218,10 +231,16 @@ struct PermitState {
     free: Option<usize>,
     /// The foreground is waiting for a transfer: background ones wait.
     foreground_waiting: bool,
+    /// The background transfers running from each forge.
+    forges: HashMap<String, usize>,
 }
 
 /// One transfer's share of [`Permits`], given back when dropped.
-struct Permit<'a>(&'a Permits);
+struct Permit<'a> {
+    permits: &'a Permits,
+    /// The forge a background transfer counts against.
+    forge: Option<String>,
+}
 
 impl Permits {
     fn new(limit: Option<usize>) -> Permits {
@@ -229,39 +248,72 @@ impl Permits {
             state: Mutex::new(PermitState {
                 free: limit,
                 foreground_waiting: false,
+                forges: HashMap::new(),
             }),
             freed: Condvar::new(),
         }
     }
 
-    /// Waits until a transfer may start.
-    fn acquire(&self, foreground: bool) -> Permit<'_> {
+    /// Waits until a transfer evaluation is waiting for may start.
+    fn foreground(&self) -> Permit<'_> {
         let mut state = self.state.lock().expect("transfer permits poisoned");
-        if foreground {
-            state.foreground_waiting = true;
-        }
-        while state.free == Some(0) || (!foreground && state.foreground_waiting) {
+        state.foreground_waiting = true;
+        while state.free == Some(0) {
             state = self.freed.wait(state).expect("transfer permits poisoned");
         }
         if let Some(n) = state.free.as_mut() {
             *n -= 1;
         }
-        if foreground {
-            state.foreground_waiting = false;
-            // Background transfers held back for it may go now.
-            self.freed.notify_all();
+        state.foreground_waiting = false;
+        // Background transfers held back for it may go now.
+        self.freed.notify_all();
+        Permit {
+            permits: self,
+            forge: None,
         }
-        Permit(self)
+    }
+
+    /// Waits until a background transfer, from `forge` if it is from one,
+    /// may start.
+    fn background(&self, forge: Option<String>) -> Permit<'_> {
+        let mut state = self.state.lock().expect("transfer permits poisoned");
+        let busy = |state: &PermitState| {
+            let from_forge = forge.as_ref().and_then(|forge| state.forges.get(forge));
+            from_forge.is_some_and(|&n| n >= FORGE_FETCHES)
+        };
+        while state.free == Some(0) || state.foreground_waiting || busy(&state) {
+            state = self.freed.wait(state).expect("transfer permits poisoned");
+        }
+        if let Some(n) = state.free.as_mut() {
+            *n -= 1;
+        }
+        if let Some(forge) = &forge {
+            *state.forges.entry(forge.clone()).or_default() += 1;
+        }
+        Permit {
+            permits: self,
+            forge,
+        }
     }
 }
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().expect("transfer permits poisoned");
+        let mut state = self
+            .permits
+            .state
+            .lock()
+            .expect("transfer permits poisoned");
         if let Some(n) = state.free.as_mut() {
             *n += 1;
         }
-        self.0.freed.notify_all();
+        if let Some(forge) = &self.forge {
+            *state
+                .forges
+                .get_mut(forge)
+                .expect("invariant: counted when the permit was given") -= 1;
+        }
+        self.permits.freed.notify_all();
     }
 }
 
@@ -327,10 +379,20 @@ impl Prefetcher {
             }
             // The job stays queued, so that the foreground can take it
             // over, until it may transfer.
-            let _permit = permits.acquire(false);
+            let host = throttle::input_host(&input);
+            let forge = host.clone().filter(|_| throttle::is_from_forge(&input));
+            let _permit = permits.background(forge);
+            let paused = || {
+                host.as_deref()
+                    .is_some_and(|host| throttle::paused_for(host).is_some())
+            };
             {
                 let mut state = slot.state.lock().expect("prefetch slot poisoned");
                 if !matches!(*state, SlotState::Queued) {
+                    return;
+                }
+                if paused() {
+                    *state = SlotState::Cancelled;
                     return;
                 }
                 *state = SlotState::Running;
@@ -341,10 +403,17 @@ impl Prefetcher {
             // fetch says waits for the foreground too: Nix, fetching the
             // input only when evaluation needs it, says it then, and not
             // at all for an input evaluation never needs.
-            let (outcome, said) = crate::log::hold(|| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetching.fetch(&input)))
+            let ((outcome, gave_up), said) = crate::log::hold(|| {
+                throttle::speculatively(|| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        fetching.fetch(&input)
+                    }))
+                })
             });
             *slot.state.lock().expect("prefetch slot poisoned") = match outcome {
+                // Git's requests run on threads of their own, which cannot
+                // say that they gave up.
+                Ok(Err(_)) if gave_up || paused() => SlotState::Cancelled,
                 Ok(result) => SlotState::Finished(result, said),
                 Err(payload) => SlotState::Panicked(payload, said),
             };
@@ -379,7 +448,7 @@ impl Prefetcher {
         if let Some(result) = self.take(&input.attrs) {
             return result;
         }
-        let _permit = self.transfers(input).then(|| self.permits.acquire(true));
+        let _permit = self.transfers(input).then(|| self.permits.foreground());
         self.fetching.fetch(input)
     }
 
@@ -498,7 +567,10 @@ mod tests {
 
     fn name_of(input: &Input) -> String {
         match input.attrs.get("url") {
-            Some(Attr::String(url)) => url["https://example.org/".len()..]
+            Some(Attr::String(url)) => url
+                .rsplit('/')
+                .next()
+                .unwrap()
                 .trim_end_matches(".tar.gz")
                 .to_owned(),
             other => panic!("a test input has a URL: {other:?}"),
@@ -720,6 +792,65 @@ mod tests {
             "'b' was fetched twice"
         );
         assert_eq!(gate.max_in_flight(), 1);
+    }
+
+    fn forge_input(name: &str) -> Input {
+        let url = format!("https://github.com/{name}.tar.gz");
+        let mut input = input(name);
+        input.attrs.insert("url".into(), Attr::String(url));
+        input
+    }
+
+    /// One forge serves [`FORGE_FETCHES`] background fetches at once, while
+    /// others go on, and the foreground does not wait for them.
+    #[test]
+    fn forges_are_asked_for_little_at_once() {
+        let (gate, rx) = Gate::new(&[]);
+        let (p, _) = prefetcher(&gate, 25);
+        for i in 0..FORGE_FETCHES + 2 {
+            p.start(forge_input(&format!("forge{i}")));
+        }
+        for _ in 0..FORGE_FETCHES {
+            assert!(started(&rx).starts_with("forge"));
+        }
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "one more was asked for"
+        );
+        p.start(input("other"));
+        assert_eq!(started(&rx), "other");
+        std::thread::scope(|s| {
+            let foreground = s.spawn(|| p.fetch(&forge_input("wanted")).is_err());
+            assert_eq!(started(&rx), "wanted");
+            gate.open("*");
+            assert!(foreground.join().unwrap());
+        });
+        for _ in 0..2 {
+            assert!(started(&rx).starts_with("forge"));
+        }
+    }
+
+    /// Nothing is fetched ahead from a host that is limiting requests, and
+    /// a background fetch it fails is left for the foreground to make.
+    #[test]
+    fn a_paused_host_is_not_asked_ahead_of_time() {
+        let at = |name: &str| {
+            let mut input = input(name);
+            let url = format!("https://paused.example/{name}.tar.gz");
+            input.attrs.insert("url".into(), Attr::String(url));
+            input
+        };
+        let (gate, rx) = Gate::new(&[]);
+        let (p, _) = prefetcher(&gate, 1);
+        p.start(at("a"));
+        assert_eq!(started(&rx), "a");
+        p.start(at("b"));
+        throttle::pause("paused.example", PATIENCE);
+        gate.open("*");
+        assert!(p.take(&at("a").attrs).is_none(), "the failure is not kept");
+        p.start(input("c"));
+        assert_eq!(started(&rx), "c", "'b' was skipped");
+        assert!(p.take(&at("b").attrs).is_none());
     }
 
     /// Dropping the prefetcher (with its session) abandons queued fetches;

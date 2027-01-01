@@ -290,6 +290,13 @@ and `From …` lines, git's errors) is held back and shown only if
 evaluation needs their input, where Nix's own fetch would show it, so
 the output is Nix's.
 
+To make up for it, at most four background fetches run at once from one
+Git forge, and HTTP 429 from any host stops brix asking that host anything
+until the delay before a retry is over, where Nix delays only the request
+that was refused. A background fetch gives up then. When evaluation needs
+something from the host meanwhile, brix warns ("'…' is limiting requests
+(HTTP error 429); asking it again in … ms") and waits.
+
 ## Store and daemon
 
 ### Which store
@@ -334,7 +341,8 @@ build needs them. `--eval-store` only decides where brix reads what an
 import-from-derivation built. When it and the store are both `ssh-ng://`
 (it defaults to the store), brix reads the binary caches in
 `substituters` itself, before building and again after, where Nix reads
-the remote store. Unlike Nix's daemon it reads only `http://`, `https://`,
+the remote store. It looks for locked flake inputs there too before
+fetching them, where Nix has the store substitute them. Unlike Nix's daemon it reads only `http://`, `https://`,
 `s3://` and `file://` caches, warns about one that fails and goes on
 without it whatever `fallback` says, and keeps no cache of narinfos on
 disk.
@@ -355,6 +363,10 @@ flake that lives in the store, `flake metadata`'s question about the
 flake's store path), so `nix eval path:<dir>#x` fails in Nix when the
 store cannot be reached ("cannot connect to socket at '…': …") and can
 succeed in brix. When brix does fail, the messages are Nix's.
+
+Before it fetches a locked input brix asks a daemon on this machine to
+substitute it, as Nix does, but only if the daemon's socket exists. A
+remote store is not asked: what it substitutes is not on this machine.
 
 ### Store directories without a store
 

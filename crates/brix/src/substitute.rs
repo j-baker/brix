@@ -16,6 +16,9 @@
 //! evaluation rarely reads more than the output it imports, whose closure
 //! can be hundreds of megabytes.
 //!
+//! A locked flake input is found here too ([`Substituters::source`]),
+//! before it is fetched from where it comes from.
+//!
 //! No daemon checks what is read here, so brix does: a path must be
 //! signed by a key of `trusted-public-keys` or be content-addressed
 //! (`ValidPathInfo::checkSignatures`), and its NAR must have the hash and
@@ -210,12 +213,39 @@ impl Substituters {
         })
     }
 
-    /// The closure of `outputs`, with the outputs' own NARs downloaded, or
-    /// `None` when the caches do not have all of it.
-    pub(crate) fn closure(&self, outputs: &[StorePath]) -> Option<BTreeMap<StorePath, Substitute>> {
+    /// Opens the caches, if they are not open yet.
+    fn open(&self) {
         self.shared
             .caches
             .get_or_init(|| self.pool().install(|| self.shared.open_caches()));
+    }
+
+    /// The tree at `path`, a flake input's, which its lock says has the NAR
+    /// hash `nar_hash`; `None` when no cache has it. Downloaded on this
+    /// thread: inputs are fetched on a pool of their own.
+    pub(crate) fn source(&self, path: &StorePath, nar_hash: &Hash) -> Option<Arc<LazyNar>> {
+        self.open();
+        let found = Shared::find(&self.shared, path)?;
+        // `download` holds the NAR to the hash of the `.narinfo`.
+        if found.info.nar_hash != *nar_hash {
+            warn(&format!(
+                "ignoring substitute for '{}', whose NAR hash is {} rather than {nar_hash}",
+                self.shared.store_dir.display(path),
+                found.info.nar_hash
+            ));
+            return None;
+        }
+        if let Err(e) = found.nar.tree() {
+            warn(e);
+            return None;
+        }
+        Some(found.nar)
+    }
+
+    /// The closure of `outputs`, with the outputs' own NARs downloaded, or
+    /// `None` when the caches do not have all of it.
+    pub(crate) fn closure(&self, outputs: &[StorePath]) -> Option<BTreeMap<StorePath, Substitute>> {
+        self.open();
         let walk = Walk {
             subs: self,
             seen: Mutex::new(outputs.iter().cloned().collect()),
@@ -404,7 +434,7 @@ impl Shared {
     /// `path` in the first cache that has it, acceptably signed.
     fn find(shared: &Arc<Shared>, path: &StorePath) -> Option<Substitute> {
         let shown = shared.store_dir.display(path);
-        for cache in shared.caches.get().expect("invariant: opened by `closure`") {
+        for cache in shared.caches.get().expect("invariant: opened first") {
             if cache.disabled.load(Ordering::Relaxed) {
                 continue;
             }

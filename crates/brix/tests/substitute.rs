@@ -245,3 +245,131 @@ fn a_built_output_no_cache_has_is_read_from_the_store() {
     let url = write_cache(dir.path(), []);
     assert_eq!(import(&session(&remote_store(), &url), &drv).unwrap(), "42");
 }
+
+/// A locked input a cache has is read from there, not from its source
+/// (here a server that does not exist), and stays in the fetch cache. One
+/// whose tree is not the locked one, or that nobody vouches for, is not.
+#[test]
+fn a_locked_input_is_read_from_the_cache() {
+    let contents = "{ answer = 42; }";
+    let nar_hash = Hash::of(HashAlgo::Sha256, &nar(contents));
+    let path = StoreDir::default()
+        .make_fixed_output_path(
+            "source",
+            &brix_store::FixedOutputInfo {
+                method: brix_store::FileIngestionMethod::NixArchive,
+                hash: nar_hash,
+                references: brix_store::StoreReferences::default(),
+            },
+        )
+        .unwrap();
+    let good = files(&path, contents, &[]);
+    let other = files(&path, "{ answer = 1; }", &[]);
+    let unsigned = {
+        let [(name, text), nar] = good.clone();
+        let text = String::from_utf8(text).unwrap().replace("Sig: ", "X: ");
+        [(name, text.into_bytes()), nar]
+    };
+    for (what, files, found) in [
+        ("good", good, true),
+        ("another tree", other, false),
+        ("unsigned", unsigned, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let url = write_cache(&cache, files);
+        let eval = || {
+            let mut config = Config {
+                daemon: Some(UNREACHABLE.into()),
+                substituters: Some(SubstituterConfig {
+                    urls: vec![url.clone()],
+                    trusted_public_keys: vec![public_key()],
+                    require_sigs: true,
+                }),
+                ..Config::default()
+            };
+            config.fetch.cache_dir = Some(dir.path().join("fetched"));
+            config.fetch.download_attempts = 1;
+            Session::new(config)
+                .unwrap()
+                .eval_expr_to_string(
+                    format!(
+                        r#"(import (builtins.fetchTree {{
+                            type = "file";
+                            url = "http://127.0.0.1:1/source";
+                            narHash = "{}";
+                        }})).answer"#,
+                        nar_hash.to_string(brix_store::HashFormat::Sri, true)
+                    ),
+                    "/",
+                    Format::Nix,
+                )
+                .map_err(|e| e.to_string())
+        };
+        if found {
+            assert_eq!(eval().unwrap(), "42");
+            std::fs::remove_dir_all(&cache).unwrap();
+            assert_eq!(eval().unwrap(), "42", "from the fetch cache");
+        } else {
+            let error = eval().expect_err(what);
+            assert!(error.contains("unable to download"), "{what}: {error}");
+        }
+    }
+}
+
+/// With a daemon on this machine it is the daemon that substitutes a
+/// locked input, into the store.
+#[test]
+#[ignore = "substitutes through the real Nix daemon; set BRIX_TEST_REAL_DAEMON=1"]
+fn a_locked_input_is_substituted_by_the_daemon() {
+    require_env(REAL_DAEMON);
+    // New to the store each time, or it would be read from there.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let contents = format!("{{ answer = 42; }} # {now}");
+    let nar_hash = Hash::of(HashAlgo::Sha256, &nar(&contents));
+    let path = StoreDir::default()
+        .make_fixed_output_path(
+            "source",
+            &brix_store::FixedOutputInfo {
+                method: brix_store::FileIngestionMethod::NixArchive,
+                hash: nar_hash,
+                references: brix_store::StoreReferences::default(),
+            },
+        )
+        .unwrap();
+    let mut served: HashMap<_, _> = files(&path, &contents, &[]).into();
+    served.insert("nix-cache-info".into(), b"StoreDir: /nix/store\n".to_vec());
+    let url = serve(served, &[]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config {
+        daemon: Some("daemon".into()),
+        ..Config::default()
+    };
+    config.daemon_settings = [
+        ("substituters".to_owned(), url),
+        ("trusted-public-keys".to_owned(), public_key()),
+    ]
+    .into();
+    config.fetch.cache_dir = Some(dir.path().to_path_buf());
+    config.fetch.download_attempts = 1;
+    let answer = Session::new(config)
+        .unwrap()
+        .eval_expr_to_string(
+            format!(
+                r#"(import (builtins.fetchTree {{
+                    type = "file";
+                    url = "http://127.0.0.1:1/source";
+                    narHash = "{}";
+                }})).answer"#,
+                nar_hash.to_string(brix_store::HashFormat::Sri, true)
+            ),
+            "/",
+            Format::Nix,
+        )
+        .map_err(|e| e.to_string());
+    assert_eq!(answer.as_deref(), Ok("42"));
+    assert!(Path::new(&StoreDir::default().display(&path)).exists());
+}

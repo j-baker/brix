@@ -117,7 +117,7 @@ pub struct NativeHost {
     pub(crate) daemon: Arc<Mutex<crate::store::DaemonState>>,
     /// Binary caches to read built outputs from, when the store is on
     /// another machine ([`Config::substituters`]).
-    substituters: Option<crate::substitute::Substituters>,
+    substituters: Option<Arc<crate::substitute::Substituters>>,
     overrides: RefCell<HashMap<u64, HashMap<String, Override>>>,
     next_call: Cell<u64>,
     /// `flake-registry`.
@@ -180,11 +180,6 @@ impl NativeHost {
             // `logError`, shown at every verbosity.
             error: brix_flake::Warn::new(|msg| crate::log::stderr(&format!("error: {msg}"))),
         };
-        let fetcher: Option<SharedFetcher> = if config.fetch.enabled {
-            Some(Arc::new(native_fetcher(config)?))
-        } else {
-            None
-        };
         let persistent_cache = if config.fetch.enabled {
             Some(
                 brix_flake::FetchCache::open(fetch_cache_dir(config)?.join("fetch"))
@@ -204,11 +199,19 @@ impl NativeHost {
                     settings.clone(),
                     config.fetch.http_connections,
                 )
+                .map(Arc::new)
             })
             .transpose()?;
         let daemon = Arc::new(Mutex::new(crate::store::DaemonState::new(
             config, &store_dir,
         )?));
+        let fetcher: Option<SharedFetcher> = if config.fetch.enabled {
+            let mut fetcher = native_fetcher(config)?;
+            fetcher.substitute = input_substitute(&store_dir, &substituters, &daemon);
+            Some(Arc::new(fetcher))
+        } else {
+            None
+        };
         let fetching = Arc::new(Fetching {
             store_dir: store_dir.clone(),
             settings: settings.clone(),
@@ -823,6 +826,44 @@ fn native_fetcher(config: &Config) -> Result<brix_flake::NativeFetcher> {
         .cache
         .map(|cache| cache.verifying(config.fetch.verify_cache));
     Ok(fetcher)
+}
+
+/// Where a locked input is looked for before it is fetched
+/// (`Input::getAccessorUnchecked`): the binary caches brix reads itself, or
+/// else those of the daemon on this machine, which puts it in the store.
+/// Failing to find it, for whatever reason, is no error, as in Nix.
+fn input_substitute(
+    store_dir: &StoreDir,
+    substituters: &Option<Arc<crate::substitute::Substituters>>,
+    daemon: &Arc<Mutex<crate::store::DaemonState>>,
+) -> Option<Box<brix_flake::native::Substitute>> {
+    let store_dir = store_dir.clone();
+    if let Some(substituters) = substituters.clone() {
+        return Some(Box::new(move |input| {
+            let path = brix_flake::fetch::compute_store_path(&store_dir, input).ok()?;
+            let hash = input.nar_hash().ok()??;
+            let hash = brix_store::Hash::from_bytes(brix_store::HashAlgo::Sha256, hash.as_bytes());
+            let tree = substituters.source(&path, &hash)?;
+            Some(tree as Arc<dyn SourceAccessor>)
+        }));
+    }
+    if !daemon
+        .lock()
+        .expect("daemon state poisoned")
+        .is_on_this_machine()
+    {
+        return None;
+    }
+    let daemon = daemon.clone();
+    Some(Box::new(move |input| {
+        let path = brix_flake::fetch::compute_store_path(&store_dir, input).ok()?;
+        {
+            let mut daemon = daemon.lock().expect("daemon state poisoned");
+            daemon.try_client().ok()??.ensure_path(&path).ok()?;
+        }
+        let tree = brix_flake::reuse_from_store(&store_dir, input).ok()??;
+        Some(tree.accessor)
+    }))
 }
 
 /// Nix's builtin copy of the global flake registry

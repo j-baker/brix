@@ -402,6 +402,11 @@ what needs no fetching (`fastOnly`) and drops its error, so what that
 try prints is printed again (git's messages about a remote's `HEAD`
 among it).
 
+A final input with a `narHash` that no cache has is substituted before it
+is fetched, as in Nix (`NativeFetcher::substitute`, which the host sets):
+by the daemon on this machine (`EnsurePath`), or from the binary caches
+brix reads itself when the store is remote.
+
 Fetchers report what they do through the `Progress` trait
 (`progress.rs`): one activity per input fetched from its source and one
 per HTTP transfer, with its bytes. Cache and store hits report nothing.
@@ -429,7 +434,10 @@ stderr is what Nix's fetch, made only then, would write; a fetch nobody
 takes says nothing, and only the server sees it. A request for a fetch still queued takes
 it over rather than waiting behind others; fetches in the foreground
 count against `http-connections` too, which in Nix limits all transfers
-at once. Git fetches into one bare clone are serialised, within a
+at once. At most four background fetches run at once from one Git forge.
+A 429 pauses its host for the whole process
+(`brix-flake/src/native/throttle.rs`): the foreground waits, a background
+fetch is given up and made again only if evaluation needs it. Git fetches into one bare clone are serialised, within a
 process and across the brix processes sharing a cache, by a lock on
 `<clone>.lock` (`flock`, as Nix's `PathLocks` takes it); a writer of the
 fetch cache holds one on its temporary directory, so that others can

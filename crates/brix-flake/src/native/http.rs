@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::input::FetchSettings;
 use crate::native::netrc::{Credentials, Netrc};
+use crate::native::throttle;
 use crate::progress::{Activity, ActivityKind, NoProgress, Progress};
 use crate::{err, Error, Result};
 use brix_store::url::{parse_url, url_path_to_path};
@@ -34,7 +35,7 @@ pub struct Download {
 
 /// `filetransfer-retry-delay-rate-limited`: the first delay after a 429 or
 /// 503, which say the server is overloaded.
-const RATE_LIMITED_DELAY_MS: u32 = 5000;
+pub(super) const RATE_LIMITED_DELAY_MS: u32 = 5000;
 /// `filetransfer-retry-max-delay`: the ceiling of the exponential backoff.
 const MAX_DELAY_MS: u32 = 60_000;
 
@@ -200,6 +201,11 @@ impl HttpClient {
         self
     }
 
+    /// Where warnings go.
+    pub(super) fn warn_sink(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
+        self.warn.clone()
+    }
+
     /// GET `url` with extra `headers`, following redirects. A `file://`
     /// URL is read from the file system. Credentials from
     /// `settings.netrc_file` are sent as basic authentication when the
@@ -307,6 +313,8 @@ impl HttpClient {
 
     /// Transfers `url` (a POST of `body`, if given, else a GET), trying a
     /// transient failure again as Nix's `TransferItem::maybeRetry` does.
+    /// Unlike in Nix, HTTP 429 holds back every request to the host, not
+    /// only this one (see [`throttle`]).
     fn with_retries(
         &self,
         url: &str,
@@ -315,21 +323,37 @@ impl HttpClient {
         settings: &FetchSettings,
         mut consume: Option<&mut Consume<'_>>,
     ) -> std::result::Result<Download, Failure> {
+        let host = throttle::url_host(url);
         let mut attempt = 0;
         loop {
+            if let Some(host) = &host {
+                if !throttle::wait(host, &*self.warn) {
+                    return Err(Failure::fatal(err!(
+                        "not asking '{}' for '{}' while it is limiting requests",
+                        host,
+                        url
+                    )));
+                }
+            }
             let failure = match self.attempt(url, headers, body, settings, consume.as_deref_mut()) {
                 Ok(download) => return Ok(download),
                 Err(failure) => failure,
             };
             attempt += 1;
-            if !failure.transient || attempt >= settings.download_attempts {
-                return Err(failure);
-            }
             let base_ms = match failure.status {
                 Some(429 | 503) => RATE_LIMITED_DELAY_MS,
                 _ => settings.download_retry_delay_ms,
             };
             let delay_ms = retry_delay_ms(attempt, base_ms, failure.retry_after_ms);
+            if let (Some(429), Some(host)) = (failure.status, &host) {
+                throttle::pause(host, Duration::from_millis(delay_ms.into()));
+                if throttle::give_up() {
+                    return Err(failure);
+                }
+            }
+            if !failure.transient || attempt >= settings.download_attempts {
+                return Err(failure);
+            }
             (self.warn)(&format!(
                 "{}; retrying in {delay_ms} ms (attempt {attempt}/{})",
                 failure.error, settings.download_attempts
@@ -932,7 +956,7 @@ fn is_transient(e: &ureq::Error) -> bool {
 /// (`curl_getdate`), whose distance from `now` is the delay (none for a
 /// date in the past). In milliseconds, saturating; `None` for a value
 /// that is neither, which Nix ignores.
-fn parse_retry_after(value: &str, now: jiff::Timestamp) -> Option<u32> {
+pub(super) fn parse_retry_after(value: &str, now: jiff::Timestamp) -> Option<u32> {
     let value = value.trim();
     let seconds = if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
         u64::from(value.parse::<u32>().ok()?)
@@ -1421,6 +1445,31 @@ mod tests {
         assert_eq!(download.data, b"hello world");
         assert_eq!(consumed, [b"hello".to_vec()]);
         assert_eq!(*seen.lock().unwrap(), 2);
+    }
+
+    /// After a 429 nobody asks the host again until the delay is over. A
+    /// fetch made ahead of time gives up, at the answer or before asking.
+    #[test]
+    fn a_rate_limited_host_is_left_alone() {
+        let (url, seen) = serve(vec![
+            (429, "Retry-After: 1\r\n", "slow down"),
+            (200, "", "ok"),
+        ]);
+        let (client, warnings) = client();
+        let settings = quick_retries(5);
+        let started = Instant::now();
+        for _ in 0..2 {
+            let (result, gave_up) =
+                throttle::speculatively(|| client.download(&url, &[], &settings));
+            assert!(result.is_err() && gave_up);
+            assert_eq!(*seen.lock().unwrap(), 1, "asked while paused");
+        }
+        assert!(warnings.lock().unwrap().is_empty());
+        let download = client.download(&url, &[], &settings).unwrap();
+        assert_eq!(download.data, b"ok");
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        let warnings = warnings.lock().unwrap();
+        assert!(warnings[0].contains("is limiting requests"), "{warnings:?}");
     }
 
     #[test]

@@ -17,6 +17,7 @@ use std::any::Any;
 use std::io::{Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gix::features::io::pipe;
 use gix::protocol::transport::client::http::{
@@ -24,13 +25,15 @@ use gix::protocol::transport::client::http::{
 };
 use ureq::ResponseExt;
 
-use super::http::HttpClient;
+use super::http::{parse_retry_after, HttpClient, RATE_LIMITED_DELAY_MS};
+use super::throttle;
 
 /// The [`Http`] backend: one per connection, as gix makes them.
 pub struct UreqHttp {
     agent: ureq::Agent,
     /// curl's error for an HTTPS transfer the CA file makes impossible.
     ca_error: Option<String>,
+    warn: Arc<dyn Fn(&str) + Send + Sync>,
     follow_redirects: FollowRedirects,
     /// The base URL the first request was redirected to, if it was.
     redirected_base: Arc<Mutex<Option<String>>>,
@@ -41,6 +44,7 @@ impl UreqHttp {
         UreqHttp {
             agent: client.agent().clone(),
             ca_error: client.ca_error(url).map(str::to_owned),
+            warn: client.warn_sink(),
             follow_redirects: FollowRedirects::Initial,
             redirected_base: Arc::new(Mutex::new(None)),
         }
@@ -66,6 +70,13 @@ impl UreqHttp {
             Some(base) => format!("{base}{tail}"),
             None => url.to_owned(),
         };
+        if let Some(host) = throttle::url_host(&effective) {
+            if !throttle::wait(&host, &*self.warn) {
+                return Err(gix_http::Error::Detail {
+                    description: format!("'{host}' is limiting requests"),
+                });
+            }
+        }
         let follow = match self.follow_redirects {
             FollowRedirects::All => true,
             FollowRedirects::Initial => {
@@ -252,6 +263,14 @@ impl Request {
         let status = response.status();
         if status.is_success() {
             return Ok(response);
+        }
+        if let (429, Some(host)) = (status.as_u16(), throttle::url_host(&self.url)) {
+            let delay_ms = response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| parse_retry_after(value.to_str().ok()?, jiff::Timestamp::now()))
+                .unwrap_or(RATE_LIMITED_DELAY_MS);
+            throttle::pause(&host, Duration::from_millis(delay_ms.into()));
         }
         let kind = if status.as_u16() == 401 {
             std::io::ErrorKind::PermissionDenied

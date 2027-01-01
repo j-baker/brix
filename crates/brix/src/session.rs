@@ -392,6 +392,39 @@ impl Session {
         Ok(Cursor::new(self, slot, Vec::new()))
     }
 
+    /// Evaluates what `--file` names other than a path (`lookupFileArg`): a
+    /// URL or `channel:` name, `flake:REF`, or `<name>` from the search
+    /// path. `None` for a path. Impure evaluation only.
+    pub fn eval_lookup_file_cursor(&self, file: impl AsRef<[u8]>) -> Result<Option<Cursor<'_>>> {
+        let file = file.as_ref();
+        let slot = self.with(|ctx| {
+            let ev = ctx.ev.services();
+            let in_root = |path| (ctx.ev.root_accessor(), path);
+            let found = if brix_eval::is_pseudo_url(file) {
+                let url = std::str::from_utf8(file)
+                    .map_err(|_| Error::Usage("the URL given to '--file' is not UTF-8".into()))?;
+                ev.fetch_lookup_url(url).map(in_root)
+            } else if let Some(reference) = file.strip_prefix(b"flake:") {
+                ev.fetch_lookup_flake(reference).map(in_root)
+            } else if let Some(name) = file
+                .strip_prefix(b"<")
+                .and_then(|f| f.strip_suffix(b">"))
+                .filter(|name| !name.is_empty())
+            {
+                ev.find_in_nix_path(name)
+            } else {
+                return Ok(None);
+            };
+            let (accessor, path) = found.map_err(|e| self.eval_error(e))?;
+            let res = ctx
+                .ev
+                .eval_main_file(&brix_store::SourcePath::new(accessor, path))
+                .map_err(|e| self.eval_error(e))?;
+            Ok::<_, Error>(Some(ctx.keep_value(res)))
+        })?;
+        Ok(slot.map(|slot| Cursor::new(self, slot, Vec::new())))
+    }
+
     /// `autoCallFunction`: if the value is a function, calls it with the
     /// matching `args`; otherwise returns it unchanged. `--arg`
     /// expressions are evaluated relative to `base_dir`.
@@ -527,6 +560,27 @@ impl Session {
             slot,
             locked,
             schema_slot: RefCell::new(None),
+        })
+    }
+
+    /// Fetches a flake as [`Session::lock_flake`] does, without locking it
+    /// (`getFlake`), and returns the store path of its tree.
+    pub fn fetch_flake(&self, flake_ref: &FlakeRef, use_registries: bool) -> Result<StorePath> {
+        self.with(|ctx| {
+            let use_registries = if use_registries {
+                brix_flake::UseRegistries::All
+            } else {
+                brix_flake::UseRegistries::No
+            };
+            let flake = ctx.ev.with_context(|runtime| {
+                flake::Deps::new(runtime, ctx.host).get_flake_full(
+                    flake_ref,
+                    use_registries,
+                    &[],
+                    true,
+                )
+            })?;
+            Ok(flake.dir.tree.root.lockable_store_path().clone())
         })
     }
 

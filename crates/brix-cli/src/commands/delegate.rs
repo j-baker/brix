@@ -1,6 +1,7 @@
 //! The `nix` commands brix does not implement are run by Nix itself:
 //! those that need a store of their own, profiles or the registry, and
 //! the features brix leaves to Nix (`log`, `repl`, `why-depends`, …).
+//! Each hand-over is logged, unless `--quiet` is given.
 //! brix parses the command line first, so usage errors and `--help`
 //! are its own, then replaces itself with the `nix` binary that
 //! `BRIX_DELEGATE_NIX` names, passing the original arguments unchanged.
@@ -28,7 +29,12 @@ const EXEC_MARKER: &str = "BRIX_DELEGATED_BY";
 
 /// Replaces this process with Nix running `argv` (the command line after
 /// the program name). Returns only if Nix could not be started.
-pub fn exec(inv: &Invocation, settings: &Settings, argv: &[std::ffi::OsString]) -> CliError {
+pub fn exec(
+    inv: &Invocation,
+    settings: &Settings,
+    reason: &str,
+    argv: &[std::ffi::OsString],
+) -> CliError {
     let command = inv.path.join(" ");
     if let Some(flag) = BRIX_ONLY_FLAGS.iter().find(|f| inv.has(f)) {
         return CliError::usage(format!(
@@ -56,9 +62,9 @@ pub fn exec(inv: &Invocation, settings: &Settings, argv: &[std::ffi::OsString]) 
             nix.display()
         ));
     }
-    if settings.verbosity > 0 {
+    if settings.verbosity >= 0 {
         brix::log::stderr(&format!(
-            "running 'brix {command}' with '{}'",
+            "running 'brix {command}' with Nix ('{}'): {reason}",
             nix.display()
         ));
     }

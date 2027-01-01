@@ -61,13 +61,25 @@ fn prim_to_path<'a>(ev: &Evaluator<'a>, pos: SrcPos, args: &[ValueRef<'a>]) -> R
 fn prim_store_path<'a>(
     ev: &Evaluator<'a>,
     pos: SrcPos,
-    _args: &[ValueRef<'a>],
+    args: &[ValueRef<'a>],
 ) -> Result<Value<'a>> {
-    Err(ev.error_at(
-        ErrorKind::Eval,
-        "'builtins.storePath' is not allowed in pure evaluation mode",
+    if ev.config.pure_eval {
+        return Err(ev.error_at(
+            ErrorKind::Eval,
+            "'builtins.storePath' is not allowed in pure evaluation mode",
+            pos,
+        ));
+    }
+    let mut ctx = StringContext::new();
+    let p = ev.coerce_to_path(
         pos,
-    ))
+        args[0],
+        &mut ctx,
+        "while evaluating the first argument passed to 'builtins.storePath'",
+    )?;
+    let (path, store_path) = ev.existing_store_path(&p, pos)?;
+    ctx.insert(ContextElem::Opaque(ev.arena_str(store_path.as_str())));
+    Ok(ev.mk_string_ctx(path.as_bytes(), &ctx))
 }
 
 fn prim_path_exists<'a>(
@@ -269,71 +281,14 @@ fn prim_find_file<'a>(ev: &Evaluator<'a>, pos: SrcPos, args: &[ValueRef<'a>]) ->
         pos,
         "while evaluating the second argument passed to builtins.findFile",
     )?;
-    for &(prefix, path) in &lookup {
-        let Some(suffix) = suffix_if_potential_match(prefix, name) else {
-            continue;
-        };
-        // This host resolves absolute entries only. Nix also resolves
-        // relative entries against process cwd and handles pseudo-URLs;
-        // see KNOWN_DEVIATIONS.md.
-        if !path.starts_with(b"/") {
-            continue;
-        }
-        // `rootPath(value)`.
-        let base = ev.canon_path(path)?;
-        // `resolveLookupPathPath`: the entry itself must exist (access
-        // errors propagate); a missing one is skipped with a warning.
-        let entry = PathVal {
-            accessor: ev.root_accessor,
-            path: ev.bump.alloc_slice_copy(base.as_bytes()),
-        };
-        if ev.lstat(&entry, true)?.is_none() {
-            // `logWarning`, laid out like an error.
-            ev.host.log(&crate::terminal::indent_message(
-                "warning",
-                msg!(
-                    "Nix search path entry '",
-                    path,
-                    "' does not exist, ignoring"
-                ),
-            ));
-            continue;
-        }
-        // `r.path / CanonPath(suffix)`: the suffix is canonicalised on its
-        // own, so `..` in it never leaves the entry.
-        let full = base.join(&ev.canon_path(suffix)?);
-        let p = PathVal {
-            accessor: ev.root_accessor,
-            path: ev.bump.alloc_slice_copy(full.as_bytes()),
-        };
-        // `pathExists` here propagates access errors, as in Nix.
-        if ev.lstat(&p, true)?.is_some() {
-            return Ok(Value::Path(ev.bump.alloc(p)));
-        }
-    }
-    if name.starts_with(b"nix/") {
-        // `CanonPath(path.substr(3))`: `/…`, canonicalised.
-        let corepkgs = ev.corepkgs_accessor();
-        let path = ev.canon_path(&name[3..])?;
-        return Ok(ev.mk_path(corepkgs, path.as_bytes()));
-    }
-    // Pure evaluation: `EvalState::findFile` reports the lookup itself as
-    // impossible rather than the file as missing.
-    Err(ev.error_at(
-        ErrorKind::Thrown,
-        msg!(
-            "cannot look up '<",
-            name,
-            ">' in pure evaluation mode (use '--impure' to override)"
-        ),
-        pos,
-    ))
+    let (accessor, path) = ev.find_file(&lookup, name, pos)?;
+    Ok(ev.mk_path(accessor, path.as_bytes()))
 }
 
 /// `LookupPath::Prefix::suffixIfPotentialMatch`: what follows `prefix` in
 /// `path`, after the `/` that must separate a non-empty prefix from the
 /// rest, if `prefix` starts `path` that way.
-fn suffix_if_potential_match<'s>(prefix: &[u8], path: &'s [u8]) -> Option<&'s [u8]> {
+pub(crate) fn suffix_if_potential_match<'s>(prefix: &[u8], path: &'s [u8]) -> Option<&'s [u8]> {
     let n = prefix.len();
     let need_separator = n > 0 && n < path.len();
     if need_separator && path[n] != b'/' {

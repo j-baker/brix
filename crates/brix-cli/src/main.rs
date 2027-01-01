@@ -14,6 +14,7 @@ mod args;
 mod commands;
 mod descriptions;
 mod flakehub;
+mod impure;
 mod installable;
 mod internet;
 mod output;
@@ -160,6 +161,12 @@ pub fn run(program: &[u8], raw_argv: &[OsString]) -> std::result::Result<(), i32
     // apply them while it parses: a setting flag's bad value is reported
     // before an error further along the command line.
     let mut settings = Settings::from_invocation(&root, &inv);
+    // A command brix does not implement is Nix's: Nix gets the original
+    // command line and prints its own warnings about it.
+    let delegation = match parse_error {
+        None => commands::delegation(&root, &inv),
+        Some(_) => None,
+    };
     #[cfg(not(brix_parallel))]
     if parse_error.is_none()
         && settings.error.is_none()
@@ -170,10 +177,7 @@ pub fn run(program: &[u8], raw_argv: &[OsString]) -> std::result::Result<(), i32
     {
         return brix_cli_parallel::run(program, raw_argv);
     }
-    // A command brix does not implement is Nix's: Nix gets the original
-    // command line and prints its own warnings about it.
-    let delegated = parse_error.is_none() && commands::delegated(&root, &inv.path);
-    if !delegated {
+    if delegation.is_none() {
         // What brix reads as text must be UTF-8: refused before anything
         // (a setting's warning or error) shows it altered. A usage error
         // is Nix's to report first, and help or the version reads no
@@ -233,11 +237,11 @@ pub fn run(program: &[u8], raw_argv: &[OsString]) -> std::result::Result<(), i32
             &CliError::usage("no subcommand specified"),
         ));
     }
-    if delegated {
+    if let Some(reason) = delegation {
         return Err(report(
             program,
             false,
-            &commands::delegate::exec(&inv, &settings, raw_argv),
+            &commands::delegate::exec(&inv, &settings, reason, raw_argv),
         ));
     }
     // Once the command is known, and before it runs, `main.cc` looks for

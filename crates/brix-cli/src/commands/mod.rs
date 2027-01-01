@@ -12,7 +12,7 @@ use crate::installable::{Installable, Resolver};
 use brix::nixconf::NixConf;
 use brix::{AutoArg, Config, LockFlags, Session};
 use brix_syntax::path::{canon_path, canon_path_bytes};
-use bstr::{BStr, BString, ByteSlice};
+use bstr::{BStr, BString};
 
 use crate::args::{Command, Invocation};
 use crate::settings::Settings;
@@ -138,11 +138,19 @@ impl<'r> Ctx<'r> {
     /// The library configuration the settings describe.
     pub fn config(&self) -> Result<Config> {
         let s = &self.settings;
-        if !s.pure_eval()? {
-            return Err(CliError::msg(
-                "brix only evaluates in pure mode; '--impure' is not supported",
+        // `SourceExprCommand::parseInstallables`: `--file` implies
+        // `--impure`.
+        let file = self.inv.flag_value_bytes("file").is_some();
+        if file
+            && self.inv.flag_value_bytes("expr").is_none()
+            && s.get("pure-eval").is_some()
+            && s.pure_eval()?
+        {
+            return Err(CliError::usage(
+                "'--file' is not compatible with '--pure-eval'",
             ));
         }
+        let pure_eval = s.pure_eval()? && !file;
         let mut config = Config {
             // brix exits as soon as the command is done, so its session
             // leaves the evaluator's memory for the operating system to take
@@ -171,6 +179,10 @@ impl<'r> Ctx<'r> {
         // commands brix hands over (`delegate`). Evaluation settings
         // deliberately stay command-line only.
         let conf = self.nix_conf()?;
+        if !pure_eval {
+            crate::impure::configure(&mut config.eval, &conf, self)?;
+        }
+        config.fetch.use_registries = s.get_bool("use-registries", true)?;
         // This build of brix runs the commands that evaluate on several
         // threads (`eval_workers`), with as many as that says.
         #[cfg(brix_parallel)]
@@ -352,30 +364,6 @@ impl<'r> Ctx<'r> {
         if s.refresh {
             config.fetch.tarball_ttl = 0;
         }
-        // `--file` reads an expression outside the store: its directory
-        // must be readable (Nix's `--file` implies `--impure`). Its name
-        // is bytes.
-        if let Some(file) = self.inv.flag_value_bytes("file") {
-            if file != "-" {
-                let abs = os_path(self.abs_path(file));
-                let dir = abs
-                    .parent()
-                    .map_or_else(|| PathBuf::from("/"), |p| p.to_path_buf());
-                config.allowed_paths.push(dir);
-            }
-        }
-        for path in self.inv.flag_uses_bytes("include") {
-            // `-I path` entries are lookup paths, which pure evaluation has
-            // none of; the directory is made readable so that `--file`
-            // expressions can still use it. Bytes, as `--file`'s.
-            if let Some(p) = path.first() {
-                let p = match p.find_byte(b'=') {
-                    Some(i) => &p[i + 1..],
-                    None => &p[..],
-                };
-                config.allowed_paths.push(os_path(self.abs_path(p)));
-            }
-        }
         Ok(config)
     }
 
@@ -387,6 +375,13 @@ impl<'r> Ctx<'r> {
             brix::Error::Usage(message) => CliError::UsageWithHint(message),
             other => other.into(),
         })?;
+        // `initGC`: over the files, under the command line.
+        if let Some(path) = std::env::var_os("NIX_PATH") {
+            let path = path.to_str().ok_or_else(|| {
+                CliError::Brix(brix::Error::Config("NIX_PATH is not valid UTF-8".into()))
+            })?;
+            conf.set("nix-path", &crate::impure::parse_nix_path(path).join(" "))?;
+        }
         self.settings.apply_to(&mut conf);
         Ok(conf)
     }
@@ -595,7 +590,10 @@ impl<'r> Ctx<'r> {
                 std::io::Read::read_to_end(&mut std::io::stdin(), &mut source)?;
                 resolver = resolver.with_expr(&source)?;
             } else {
-                resolver = resolver.with_file(self.abs_path(file))?;
+                resolver = match session.eval_lookup_file_cursor(file)? {
+                    Some(root) => resolver.with_root(root),
+                    None => resolver.with_file(self.abs_path(file))?,
+                };
             }
         } else if flake_with_args {
             return Err(CliError::usage(
@@ -662,13 +660,16 @@ const DAEMON_FIELDS: [&str; 7] = [
 /// The other settings a `nix` client forwards to its daemon that brix
 /// forwards too: only when overridden (set after the system file, which
 /// the daemon reads itself).
-const DAEMON_OVERRIDES: [&str; 6] = [
+const DAEMON_OVERRIDES: [&str; 9] = [
     "sandbox",
     "timeout",
     "builders",
     "substituters",
     "trusted-public-keys",
     "require-sigs",
+    "narinfo-cache-meta-ttl",
+    "narinfo-cache-negative-ttl",
+    "narinfo-cache-positive-ttl",
 ];
 
 /// The store directory the environment sets, as `StoreDirSetting`'s
@@ -910,6 +911,7 @@ fn handler(path: &str) -> Option<Handler> {
         "flake check" => flake::check,
         "flake prefetch" => flake::prefetch,
         "flake prefetch-inputs" => flake::prefetch_inputs,
+        "flake archive" => flake::archive,
         "flake compile" => flake::compile,
         "flakehub login" => flakehub::login,
         "flakehub logout" => flakehub::logout,
@@ -943,6 +945,20 @@ pub fn delegated(root: &Command, path: &[String]) -> bool {
     !path.is_empty()
         && handler(&path.join(" ")).is_none()
         && root.descend(path).is_some_and(|c| c.commands.is_empty())
+}
+
+/// Why Nix runs the command `inv` instead of brix, if it does: brix does
+/// not implement it ([`delegated`]), or not for these arguments.
+pub fn delegation(root: &Command, inv: &Invocation) -> Option<&'static str> {
+    if delegated(root, &inv.path) {
+        return Some("brix does not implement it");
+    }
+    let writes_elsewhere = inv.path == ["flake", "archive"]
+        && !inv.has("dry-run")
+        && inv
+            .flag_value("to")
+            .is_some_and(|uri| !flake::can_archive_to(uri));
+    writes_elsewhere.then_some("brix can only copy to a Nix daemon ('unix://' or 'ssh-ng://')")
 }
 
 /// Runs the selected command, one brix implements or a group without its
@@ -1100,6 +1116,34 @@ mod tests {
                 "--store dummy:// --max-jobs 2 --extra-substituters b eval --expr 1"
             ),
             (None, map(&[("max-jobs", "2"), ("substituters", "a b")]))
+        );
+    }
+
+    /// However the command line spells them, the binary-cache TTLs reach
+    /// the daemon, which keeps the cache they are about.
+    #[test]
+    fn narinfo_ttls_reach_the_daemon() {
+        for argv in [
+            "--option narinfo-cache-negative-ttl 0 build",
+            "build --option narinfo-cache-negative-ttl 0",
+            "build --narinfo-cache-negative-ttl 0",
+        ] {
+            assert_eq!(
+                daemon("", argv).1,
+                map(&[("narinfo-cache-negative-ttl", "0")]),
+                "{argv}"
+            );
+        }
+        assert_eq!(
+            daemon(
+                "narinfo-cache-positive-ttl = 5\nnarinfo-cache-meta-ttl = 6\n",
+                "build"
+            )
+            .1,
+            map(&[
+                ("narinfo-cache-meta-ttl", "6"),
+                ("narinfo-cache-positive-ttl", "5")
+            ])
         );
     }
 

@@ -112,20 +112,20 @@ impl Fetching {
     /// is valid, the tree is read from there instead of being fetched,
     /// with the lock checks `fetch_input` applies to a fetched tree.
     ///
-    /// A `path:` input is read in place unless it has a `narHash` (a lock
-    /// file's, or `fetchTree`'s, which Nix marks final for having one):
-    /// Nix too takes that from the store when the store has it, even once
-    /// its source is gone.
+    /// A `path:` input is read in place unless it is final and has a
+    /// `narHash` (a lock file's, or `fetchTree`'s, which Nix marks final
+    /// for having one): Nix too takes that from the store when the store
+    /// has it, even once its source is gone. A `narHash` written in a flake
+    /// reference is only checked against what is there.
     pub fn local_store_tree(&self, input: &Input) -> Result<Option<Tree>> {
-        if input.type_name().ok() == Some("path") && input.nar_hash()?.is_none() {
+        let is_locked = input.is_final() && input.nar_hash()?.is_some();
+        if input.type_name().ok() == Some("path") && !is_locked {
             return Ok(None);
         }
         // A Git commit to verify is verified by the fetcher, which Nix
         // skips only for a final input (a lock file's, or `fetchTree`'s
         // with a `narHash`) found in the store by its own `narHash`.
-        if brix_flake::native::git_verify::wants_verification(input)?
-            && !(input.is_final() && input.nar_hash()?.is_some())
-        {
+        if brix_flake::native::git_verify::wants_verification(input)? && !is_locked {
             return Ok(None);
         }
         // Without a fetcher only a `narHash` finds the tree.

@@ -13,6 +13,9 @@ pub struct FetchConfig {
     /// Fetch inputs over the network and from the file system. With
     /// `false`, every fetch is an error (hermetic evaluation).
     pub enabled: bool,
+    /// `use-registries`: whether `builtins.getFlake` resolves indirect
+    /// references in impure evaluation (pure evaluation never does).
+    pub use_registries: bool,
     /// `access-tokens`: `host` or `host/owner/repo` → token, for the
     /// GitHub/GitLab/SourceHut APIs.
     pub access_tokens: BTreeMap<String, String>,
@@ -92,6 +95,7 @@ impl Default for FetchConfig {
             access_tokens: BTreeMap::new(),
             cache_dir: None,
             tarball_ttl: 3600,
+            use_registries: true,
             ssl_cert_file: brix_flake::native::http::default_ssl_cert_file(),
             netrc_file: None,
             host_credentials: BTreeMap::new(),

@@ -120,16 +120,13 @@ parsing TOML: …"), not toml11.
 "wrote" (its store is read-only: "path … is not valid"). brix serves the
 file from the virtual store, as `nix eval` does.
 
-### Relative and URL search-path entries
+### Relative and URL search-path entries in pure mode
 
-`builtins.findFile` in brix only resolves search-path entries beginning
-with `/`; other entries are skipped. Nix resolves relative strings
-against the process's current directory and can fetch URL entries
-(including `channel:` pseudo-URLs), with download warnings and lookup
-hooks. brix's evaluator host does not expose those lookup operations or
-a process working directory. Consequently, a relative entry in pure
-evaluation can produce a forbidden-path error in Nix but a missing
-lookup error in brix, and URL entries omit Nix's download warnings.
+In pure evaluation `builtins.findFile` only resolves search-path entries
+beginning with `/`; others are skipped. Nix resolves relative strings
+against the process's current directory, which ends in a forbidden-path
+error, and fetches URL and `flake:` entries. In impure evaluation brix
+does both too.
 
 ### fetchClosure
 
@@ -395,18 +392,12 @@ half-written, is then read as if it were the input's tree.
 
 ## Command line
 
-### Pure evaluation only
+### Settings of impure evaluation
 
-brix evaluates in pure mode only: `--impure`, `--no-pure-eval` and
-`pure-eval = false` fail with "brix only evaluates in pure mode;
-'--impure' is not supported". Nix's `--file` implies `--impure`; brix
-evaluates the file in pure mode too, with the file's directory (and each
-`-I` directory) readable. So `nix eval --file f.nix` with
-`builtins.getEnv "HOME"` in it prints the home directory, and brix
-prints `""`; `builtins.currentTime`, `builtins.currentSystem` and lookup
-paths behave as in pure mode. Nix also rejects `--file` together with an
-explicit `--pure-eval` ("'--file' is not compatible with '--pure-eval'");
-brix accepts it.
+`--impure` and `--file` evaluate impurely, as in Nix. `pure-eval`,
+`system` and `eval-system` are read from the command line only, as other
+evaluation settings are: in `nix.conf` they are ignored. `restrict-eval`
+is not implemented.
 
 ### Flags brix does not implement
 
@@ -414,7 +405,20 @@ brix accepts it.
   not supported by brix yet".
 
 The commands brix does not implement at all are run by Nix (see
-`docs/ARCHITECTURE.md`).
+`docs/ARCHITECTURE.md`), which brix logs on stderr unless `--quiet`.
+
+### `flake archive`
+
+- `brix flake archive` copies to a Nix daemon's store (`--to` with
+  `unix://` or `ssh-ng://`); for any other store it runs Nix.
+- `nix flake archive --dry-run` fails ("cannot compute store path for
+  unlocked input") for a local flake whose lock file is up to date. brix
+  shows the paths the command would archive without `--dry-run`.
+
+### `flake prefetch-inputs` without a store
+
+With `--store dummy://`, `brix flake prefetch-inputs` fetches the inputs
+into brix's cache only. Nix has no store to copy them to.
 
 ### FlakeHub commands and credentials
 

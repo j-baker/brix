@@ -64,6 +64,32 @@ pub fn constant<'a>(ev: &Evaluator<'a>, name: &'static str, v: Value<'a>) {
     ev.add_global(name, cell);
 }
 
+/// `builtins.nixPath`; pure evaluation has no search path.
+fn nix_path<'a>(ev: &Evaluator<'a>) -> Value<'a> {
+    if ev.config.pure_eval || ev.config.nix_path.is_empty() {
+        return ev.consts.empty_list.get();
+    }
+    let elems: Vec<_> = ev
+        .config
+        .nix_path
+        .iter()
+        .map(|e| {
+            let attrs = vec![
+                ev.attr_cell(
+                    crate::symbol::sym::PATH,
+                    ev.alloc_cell(ev.alloc_string_value(&e.path, &[])),
+                ),
+                ev.attr_cell(
+                    crate::symbol::sym::PREFIX,
+                    ev.alloc_cell(ev.alloc_string_value(&e.prefix, &[])),
+                ),
+            ];
+            ev.alloc_cell(ev.mk_attrs(attrs, crate::value::SrcPos::NONE))
+        })
+        .collect();
+    ev.mk_list(&elems)
+}
+
 /// `createBaseEnv`: everything in the order Nix adds it. `builtins` must
 /// be first (it is `baseEnv.values[0]`).
 pub fn register_all(ev: &Evaluator<'_>) {
@@ -71,6 +97,14 @@ pub fn register_all(ev: &Evaluator<'_>) {
     ev.add_global("true", ev.consts.true_);
     ev.add_global("false", ev.consts.false_);
     ev.add_global("null", ev.consts.null);
+    if !ev.config.pure_eval {
+        constant(ev, "__currentTime", Value::Int(ev.config.current_time));
+        constant(
+            ev,
+            "__currentSystem",
+            ev.mk_string(&ev.config.current_system),
+        );
+    }
     constant(
         ev,
         "__nixVersion",
@@ -78,8 +112,7 @@ pub fn register_all(ev: &Evaluator<'_>) {
     );
     constant(ev, "__storeDir", ev.mk_string(ev.config.store_dir.as_str()));
     constant(ev, "__langVersion", Value::Int(6));
-    // Pure evaluation: no search path.
-    constant(ev, "__nixPath", ev.consts.empty_list.get());
+    constant(ev, "__nixPath", nix_path(ev));
     core::register(ev);
     math::register(ev);
     strings::register(ev);

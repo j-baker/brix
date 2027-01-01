@@ -568,7 +568,8 @@ pub fn prefetch(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
-/// `nix flake prefetch-inputs`: fetch every locked input.
+/// `nix flake prefetch-inputs`: fetch every locked input, into the store
+/// too unless trees are lazy or there is no store (`dummy://`).
 pub fn prefetch_inputs(ctx: &Ctx<'_>) -> Result<()> {
     let session = ctx.session()?;
     let flake_ref = ctx.flake_ref(&session)?;
@@ -601,6 +602,7 @@ pub fn prefetch_inputs(ctx: &Ctx<'_>) -> Result<()> {
     // All at once, as Nix's thread pool does; then each in turn.
     let to_fetch: Vec<brix_flake::Input> = inputs.iter().map(|r| r.input.clone()).collect();
     session.prefetch_inputs(&to_fetch);
+    let mut fetched = Vec::new();
     let mut failed = 0;
     for locked_ref in inputs {
         // The activity Nix starts for each fetch, which its logger shows
@@ -608,15 +610,117 @@ pub fn prefetch_inputs(ctx: &Ctx<'_>) -> Result<()> {
         if ctx.verbosity() >= LVL_INFO {
             brix::log::stderr(&format!("fetching '{locked_ref}'..."));
         }
-        if let Err(e) = session.fetch_input(&locked_ref.input) {
-            brix::log::stderr(&e.render(session.config().eval.show_trace));
-            failed += 1;
+        match session.fetch_input(&locked_ref.input) {
+            Ok(path) => fetched.push(path),
+            Err(e) => {
+                brix::log::stderr(&e.render(session.config().eval.show_trace));
+                failed += 1;
+            }
         }
+    }
+    // Those that were fetched, whether or not others failed. The setting
+    // is read from nix.conf too: the Determinate installer puts it there.
+    let lazy_trees = ctx.nix_conf()?.get_bool("lazy-trees")?.unwrap_or(false);
+    if !lazy_trees && session.store_is_configured() {
+        session.store_upload(&fetched)?;
     }
     if failed > 0 {
         return Err(CliError::Exit(1));
     }
     Ok(())
+}
+
+/// Whether `brix flake archive` can write to the store `--to` names: a
+/// daemon's. Binary caches, `ssh://` and local stores are Nix's to write.
+pub fn can_archive_to(uri: &str) -> bool {
+    matches!(uri, "auto" | "daemon") || uri.starts_with("unix://") || uri.starts_with("ssh-ng://")
+}
+
+/// `nix flake archive`: put a flake and all its inputs in the store, and
+/// copy them to the one `--to` names.
+pub fn archive(ctx: &Ctx<'_>) -> Result<()> {
+    let session = ctx.session()?;
+    let flake_ref = ctx.flake_ref(&session)?;
+    let flags = ctx.lock_flags(&session)?;
+    let dry_run = ctx.inv.has("dry-run");
+    let destination = ctx.inv.flag_value("to").filter(|_| !dry_run);
+    if !dry_run {
+        // Nix archives the flake as it was before locking wrote its lock
+        // file, having copied it by then. brix reads the tree in place, so
+        // it too has to be done with it before it changes.
+        let root = [session.fetch_flake(&flake_ref, flags.use_registries)?];
+        session.store_upload(&root)?;
+        if let Some(destination) = destination {
+            session.store_copy_sources(&root, destination)?;
+        }
+    }
+    let locked = &session.lock_flake(&flake_ref, &flags, true)?;
+    let lock_file = &locked.lock_file;
+    if !dry_run {
+        // All at once; they are collected one by one below.
+        let inputs: Vec<_> = lock_file
+            .nodes
+            .iter()
+            .filter_map(|node| node.locked.as_ref())
+            .map(|l| &l.locked_ref.input)
+            .filter(|input| input.is_relative().is_none())
+            .cloned()
+            .collect();
+        session.prefetch_inputs(&inputs);
+    }
+    let store_dir = session.config().store_dir();
+    let computed = |input: &brix_flake::Input| {
+        brix_flake::fetch::compute_store_path(store_dir, input).map_err(brix::Error::Flake)
+    };
+    let root = computed(&locked.flake.locked_ref.input)?;
+    let mut sources = BTreeSet::new();
+    let inputs = archive_inputs(lock_file, lock_file.root, &mut |input| {
+        let path = if dry_run {
+            computed(input)?
+        } else {
+            session.fetch_input(input)?
+        };
+        let shown = store_dir.display(&path);
+        sources.insert(path);
+        Ok(shown)
+    })?;
+    let sources: Vec<_> = sources.into_iter().collect();
+    if !dry_run {
+        session.store_upload(&sources)?;
+    }
+    if ctx.inv.has("json") {
+        ctx.print_json(&json!({ "path": store_dir.display(&root), "inputs": inputs }))?;
+    }
+    if let Some(destination) = destination {
+        // The sources are content-addressed, so no store asks for their
+        // signatures, with `--no-check-sigs` or without.
+        session.store_copy_sources(&sources, destination)?;
+    }
+    Ok(())
+}
+
+/// The inputs of the lock file node `id` as `flake archive --json` shows
+/// them. An input that follows another is left out, and one inside its
+/// parent's tree has no path of its own.
+fn archive_inputs(
+    lock_file: &brix_flake::LockFile,
+    id: NodeId,
+    store_path: &mut dyn FnMut(&brix_flake::Input) -> Result<String>,
+) -> Result<Value> {
+    let mut shown = serde_json::Map::new();
+    for (name, edge) in &lock_file.node(id).inputs {
+        let Edge::Node(child) = edge else { continue };
+        let mut input = serde_json::Map::new();
+        if let Some(l) = &lock_file.node(*child).locked {
+            if l.locked_ref.input.is_relative().is_none() {
+                input.insert("path".into(), store_path(&l.locked_ref.input)?.into());
+            }
+        }
+        let inputs = archive_inputs(lock_file, *child, store_path)?;
+        input.insert("inputs".into(), inputs);
+        shown.insert(name.to_string(), input.into());
+    }
+    Ok(shown.into())
 }
 
 /// `nix flake init` / `nix flake new`.

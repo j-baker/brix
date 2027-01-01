@@ -342,7 +342,10 @@ fn fetch<'r, 'h>(
         url =
             Some(fetch_text(ev, &bytes, || msg!("the URL passed to '", who, "'"), pos)?.to_owned());
     }
-    let url = url.unwrap();
+    let mut url = url.unwrap();
+    if who == "fetchTarball" {
+        url = ev.resolve_pseudo_url(&url);
+    }
     if name.is_empty() {
         name = url.rsplit('/').next().unwrap_or("").to_owned();
     }
@@ -365,15 +368,15 @@ fn fetch<'r, 'h>(
             pos,
         ));
     }
-    let Some(h) = expected_hash else {
+    if ev.config.pure_eval && expected_hash.is_none() {
         return Err(ev.error_at(
             ErrorKind::Eval,
             format!("in pure evaluation mode, '{who}' requires a 'sha256' argument"),
             pos,
         ));
-    };
-    let expected_path = if h.algo() == HashAlgo::Sha256 {
-        Some(
+    }
+    let expected_path = match expected_hash {
+        Some(h) if h.algo() == HashAlgo::Sha256 => Some(
             ev.config
                 .store_dir
                 .make_fixed_output_path(
@@ -389,9 +392,8 @@ fn fetch<'r, 'h>(
                     },
                 )
                 .map_err(|e| ev.error(ErrorKind::Eval, e.to_string()))?,
-        )
-    } else {
-        None
+        ),
+        _ => None,
     };
     // Pinned and already there (`ensurePath`: valid in the store or
     // substitutable): brix's own store, then the host's.
@@ -412,10 +414,12 @@ fn fetch<'r, 'h>(
         attrs.insert("type".into(), FetchAttr::String("tarball".into()));
         attrs.insert("url".into(), FetchAttr::String(url.clone()));
         attrs.insert("name".into(), FetchAttr::String(name.clone()));
-        attrs.insert(
-            "narHash".into(),
-            FetchAttr::String(h.to_string(HashFormat::Sri, true)),
-        );
+        if let Some(h) = expected_hash {
+            attrs.insert(
+                "narHash".into(),
+                FetchAttr::String(h.to_string(HashFormat::Sri, true)),
+            );
+        }
         let tree = m
             .heap
             .blocking(|| {
@@ -436,7 +440,7 @@ fn fetch<'r, 'h>(
             .blocking(|| ev.host.fetch_file(&url, &name))
             .map_err(fetch_error)?;
         let actual = Hash::of(HashAlgo::Sha256, &file.contents);
-        if actual != h {
+        if let Some(h) = expected_hash.filter(|h| *h != actual) {
             let e = ev.error(
                 ErrorKind::Eval,
                 format!(
@@ -493,6 +497,7 @@ fn mercurial<'r, 'h>(
 ) -> Result<ValueRoot<'r, 'h>> {
     let ev = l.legacy();
     let mut url = String::new();
+    let mut reference: Option<String> = None;
     let mut revision = None;
     let mut name = "source".to_owned();
     let value = l.force(m, r, arg, pos)?;
@@ -526,8 +531,13 @@ fn mercurial<'r, 'h>(
                         attr.pos,
                         "while evaluating the `rev` attribute passed to builtins.fetchMercurial",
                     )?;
-                    revision = (bytes.len() == 40 && bytes.iter().all(u8::is_ascii_hexdigit))
-                        .then(|| String::from_utf8_lossy(&bytes).to_ascii_lowercase());
+                    // Anything but a full revision is a `ref`.
+                    if bytes.len() == 40 && bytes.iter().all(u8::is_ascii_hexdigit) {
+                        revision = Some(String::from_utf8_lossy(&bytes).to_ascii_lowercase());
+                    } else if !ev.config.pure_eval {
+                        let what = || msg!("argument 'rev' to 'fetchMercurial'");
+                        reference = Some(fetch_text(ev, &bytes, what, attr.pos)?.to_owned());
+                    }
                 }
                 b"name" => {
                     let bytes = force_string_no_ctx(
@@ -575,25 +585,27 @@ fn mercurial<'r, 'h>(
         )?
         .to_owned();
     }
-    let Some(revision) = revision else {
+    if ev.config.pure_eval && revision.is_none() {
         return Err(ev.error(
             ErrorKind::Eval,
             "in pure evaluation mode, 'fetchMercurial' requires a Mercurial revision",
         ));
-    };
+    }
     if !url.contains("://") {
         url = format!("file://{url}");
     }
+    let mut hg = BTreeMap::from([
+        ("type".into(), FetchAttr::String("hg".into())),
+        ("url".into(), FetchAttr::String(url)),
+        ("name".into(), FetchAttr::String(name)),
+    ]);
+    hg.extend(reference.map(|r| ("ref".into(), FetchAttr::String(r))));
+    hg.extend(revision.map(|r| ("rev".into(), FetchAttr::String(r))));
     let tree = m
         .heap
         .blocking(|| {
             ev.host.fetch_tree(&FetchRequest {
-                attrs: BTreeMap::from([
-                    ("type".into(), FetchAttr::String("hg".into())),
-                    ("url".into(), FetchAttr::String(url)),
-                    ("name".into(), FetchAttr::String(name)),
-                    ("rev".into(), FetchAttr::String(revision)),
-                ]),
+                attrs: hg,
                 who: "fetchMercurial",
                 empty_rev_fallback: false,
                 nar_hash_is_final: false,

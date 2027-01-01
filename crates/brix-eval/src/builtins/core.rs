@@ -438,13 +438,16 @@ fn prim_try_eval<'a>(ev: &Evaluator<'a>, pos: SrcPos, args: &[ValueRef<'a>]) -> 
 }
 
 fn prim_get_env<'a>(ev: &Evaluator<'a>, pos: SrcPos, args: &[ValueRef<'a>]) -> Result<Value<'a>> {
-    ev.force_string_no_ctx(
+    let name = ev.force_string_no_ctx(
         args[0],
         pos,
         "while evaluating the first argument passed to builtins.getEnv",
     )?;
     // Pure evaluation: the environment is empty.
-    Ok(ev.consts.empty_string.get())
+    if ev.config.pure_eval {
+        return Ok(ev.consts.empty_string.get());
+    }
+    Ok(ev.alloc_string_value(&ev.host.get_env(name).unwrap_or_default(), &[]))
 }
 
 fn prim_seq<'a>(ev: &Evaluator<'a>, pos: SrcPos, args: &[ValueRef<'a>]) -> Result<Value<'a>> {

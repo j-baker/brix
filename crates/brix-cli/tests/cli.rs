@@ -415,9 +415,8 @@ fn script(dir: &Path, body: &str) -> PathBuf {
 fn commands_brix_does_not_implement_run_nix() {
     let (_dir, fake) = fake_nix();
     for argv in [
-        // `--impure`, which brix refuses, is Nix's business here.
         vec!["log", ".#shell", "--impure"],
-        // Nix warns about an unknown setting itself; brix stays quiet.
+        // Nix warns about an unknown setting itself; brix does not.
         vec!["--option", "bogus", "1", "copy", "--to", "x"],
         vec!["profile", "list"],
         vec!["store", "gc", "--dry-run"],
@@ -430,7 +429,105 @@ fn commands_brix_does_not_implement_run_nix() {
         assert_eq!(out.status, 3, "{argv:?}: {}", out.stderr);
         let expected: String = argv.iter().map(|a| format!("{a}\n")).collect();
         assert_eq!(out.stdout, expected, "{argv:?}");
-        assert_eq!(out.stderr, "", "{argv:?}");
+        let lines: Vec<&str> = out.stderr.lines().collect();
+        assert_eq!(lines.len(), 1, "{argv:?}: {}", out.stderr);
+        assert!(
+            lines[0].starts_with("running 'brix "),
+            "{argv:?}: {}",
+            lines[0]
+        );
+        assert!(
+            lines[0].ends_with(&format!(
+                "' with Nix ('{}'): brix does not implement it",
+                fake.display()
+            )),
+            "{argv:?}: {}",
+            lines[0]
+        );
+    }
+}
+
+/// `--quiet` hides the line about running Nix.
+#[test]
+fn quiet_delegation() {
+    let (_dir, fake) = fake_nix();
+    let out = run(brix_with_store()
+        .env(DELEGATE_NIX, &fake)
+        .args(["--quiet", "profile", "list"]));
+    assert_eq!((out.status, out.stderr.as_str()), (3, ""));
+}
+
+/// Impure evaluation sees the environment, the system, the search path and
+/// the file system as Nix does, and runs no Nix to do it.
+#[test]
+fn impure_evaluation_matches_nix() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("lib")).unwrap();
+    std::fs::write(root.join("lib/default.nix"), "{ v = 7; here = ./.; }").unwrap();
+    std::fs::write(root.join("data"), "contents").unwrap();
+    std::fs::write(
+        root.join("env.nix"),
+        "{ v = builtins.getEnv \"BRIX_TEST\"; }",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(root.join("lib"), root.join("link")).unwrap();
+    let data = root.join("data").display().to_string();
+    let read = format!("builtins.readFile {data}");
+    let copy = format!("\"${{{data}}}\"");
+    let nix_path = format!(
+        "lib={}:rel=./lib:{}",
+        root.join("link").display(),
+        root.display()
+    );
+    let mut cases: Vec<Vec<&str>> = Vec::new();
+    for expr in [
+        "builtins.getEnv \"BRIX_TEST\"",
+        "builtins.getEnv \"BRIX_TEST_UNSET\"",
+        "builtins.currentSystem",
+        "builtins.isInt builtins.currentTime",
+        "builtins ? currentTime",
+        "builtins.nixPath",
+        "<lib>",
+        "(import <lib>).v",
+        "(import <lib>).here",
+        "<rel>",
+        "<data>",
+        "<lib/default.nix>",
+        "<missing>",
+        "<nix/fetchurl.nix>",
+        "~/x",
+        "/. + \"/\"",
+        "builtins.pathExists /nope",
+        "builtins.readFile /nope",
+        "builtins.storePath /etc",
+        &read,
+        &copy,
+    ] {
+        cases.push(vec!["eval", "--impure", "--expr", expr]);
+    }
+    cases.push(vec!["eval", "--impure", "-I", "x=./lib", "--expr", "<x>"]);
+    cases.push(vec!["eval", "-I", "x=./lib", "--expr", "builtins.nixPath"]);
+    cases.push(vec!["eval", "--file", "env.nix", "v"]);
+    cases.push(vec!["eval", "--file", "<lib>", "v"]);
+    cases.push(vec!["eval", "--pure-eval", "--file", "env.nix", "v"]);
+    for args in &cases {
+        let env = [
+            ("BRIX_TEST", "seen"),
+            ("NIX_PATH", nix_path.as_str()),
+            ("HOME", root.to_str().unwrap()),
+        ];
+        let ours = run(brix()
+            .env_remove(DELEGATE_NIX)
+            .envs(env)
+            .current_dir(&root)
+            .args(args));
+        let mut oracle = Oracle::new();
+        oracle.dir(&root).args(args);
+        for (name, value) in env {
+            oracle.env(name, value);
+        }
+        assert_same_as_nix(&ours, &oracle.output().into(), &format!("{args:?}"));
     }
 }
 
@@ -1332,6 +1429,283 @@ fn flake_prefetch_inputs_matches_nix() {
         ours.stderr
     );
     assert_same_as_nix(&ours, &nix_in(flake.path(), &args), "prefetch-inputs");
+}
+
+/// A `narHash` written in a `path:` reference is checked, but does not have
+/// the tree taken from the store that has it: its files are shown where
+/// they are, and it is an error once they are gone.
+#[test]
+fn a_path_flake_with_a_nar_hash_is_read_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("flake.nix"), "{ outputs = 1 + ; }\n").unwrap();
+    let plain = format!("path:{}", dir.path().display());
+    // This puts the tree in the store.
+    let fetched = ok(nix(&["flake", "prefetch", "--json", &plain]));
+    let fetched: serde_json::Value = serde_json::from_str(&fetched).unwrap();
+    let hash = fetched["hash"].as_str().unwrap().replace('+', "%2B");
+    let hashed = format!("{plain}?narHash={hash}");
+    let args = ["flake", "metadata", &hashed];
+
+    let ours = run(brix().args(args));
+    let shown_at = format!("at {}/flake.nix:", dir.path().display());
+    assert!(ours.stderr.contains(&shown_at), "{}", ours.stderr);
+    assert_same_as_nix(&ours, &nix(&args), "present");
+    drop(dir);
+    let ours = run(brix().args(args));
+    assert_eq!(ours.status, 1, "{}", ours.stderr);
+    assert_same_as_nix(&ours, &nix(&args), "gone");
+}
+
+/// A flake with a nested input, one that follows it and one inside its own
+/// tree, locked by Nix, and the directory of the nested one's parent.
+fn flake_to_archive(dep: &Path) -> (tempfile::TempDir, tempfile::TempDir) {
+    let mid = tempfile::tempdir().unwrap();
+    std::fs::write(
+        mid.path().join("flake.nix"),
+        format!(
+            "{{ inputs.dep.url = \"path:{}\"; outputs = _: {{ }}; }}\n",
+            dep.display()
+        ),
+    )
+    .unwrap();
+    let flake = tempfile::tempdir().unwrap();
+    std::fs::create_dir(flake.path().join("sub")).unwrap();
+    std::fs::write(
+        flake.path().join("sub/flake.nix"),
+        "{ outputs = _: { }; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        flake.path().join("flake.nix"),
+        format!(
+            "{{ inputs.mid.url = \"path:{}\"; inputs.same.follows = \"mid/dep\"; inputs.sub.url = \"path:./sub\"; outputs = _: {{ }}; }}\n",
+            mid.path().display()
+        ),
+    )
+    .unwrap();
+    ok(nix_in(flake.path(), &["flake", "lock"]));
+    (flake, mid)
+}
+
+/// `--dry-run` needs no store. Nix cannot do it for a local flake whose
+/// lock file is up to date (KNOWN_DEVIATIONS.md), so what it says of a
+/// flake given with its NAR hash is the comparison.
+#[test]
+fn flake_archive_dry_run_matches_nix() {
+    let f = fixture();
+    let (flake, _mid) = flake_to_archive(f.path());
+    let plain = format!("path:{}", flake.path().display());
+    let metadata = ok(nix(&["flake", "prefetch", "--json", &plain]));
+    let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
+    let hash = metadata["hash"].as_str().unwrap();
+    let hashed = format!("{plain}?narHash={}", hash.replace('+', "%2B"));
+    for args in [
+        vec!["flake", "archive", "--dry-run", "--json", &hashed],
+        vec!["flake", "archive", "--dry-run", &hashed],
+        // Nothing is copied, so any destination will do.
+        vec![
+            "flake",
+            "archive",
+            "--dry-run",
+            "--json",
+            "--to",
+            "file:///none",
+            &hashed,
+        ],
+    ] {
+        let ours = run(brix().args(&args));
+        assert_eq!(ours.status, 0, "{args:?}: {}", ours.stderr);
+        assert_same_as_nix(&ours, &nix(&args), &format!("{args:?}"));
+    }
+    assert_eq!(
+        ok(run(brix().args([
+            "flake",
+            "archive",
+            "--dry-run",
+            "--json",
+            &plain
+        ]))),
+        ok(nix(&["flake", "archive", "--dry-run", "--json", &hashed])),
+    );
+}
+
+/// A Nix daemon of its own for a new, empty store; stopped on drop.
+struct ScratchDaemon {
+    dir: tempfile::TempDir,
+    process: std::process::Child,
+}
+
+impl ScratchDaemon {
+    fn start() -> ScratchDaemon {
+        let dir = tempfile::tempdir().unwrap();
+        let process = Command::new(brix_testutil::required_env("BRIX_NIX_BIN"))
+            .args(["daemon", "--store"])
+            .arg(format!("local?root={}", dir.path().join("root").display()))
+            .env("NIX_CONFIG", "experimental-features = nix-command flakes")
+            .env("NIX_DAEMON_SOCKET_PATH", dir.path().join("socket"))
+            .spawn()
+            .expect("start nix daemon");
+        let daemon = ScratchDaemon { dir, process };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !daemon.dir.path().join("socket").exists() {
+            assert!(std::time::Instant::now() < deadline, "no daemon socket");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        daemon
+    }
+
+    fn uri(&self) -> String {
+        format!("unix://{}", self.dir.path().join("socket").display())
+    }
+
+    /// Where the store object at `path` really is.
+    fn real_path(&self, path: &str) -> std::path::PathBuf {
+        self.dir
+            .path()
+            .join("root")
+            .join(path.trim_start_matches('/'))
+    }
+}
+
+impl Drop for ScratchDaemon {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// `flake archive --to` puts the flake, as it was before its lock file was
+/// written, and its inputs in both stores; the next one, with the lock
+/// file there, archives what Nix does.
+#[test]
+#[ignore = "runs Nix daemons on scratch stores; set BRIX_TEST_REAL_DAEMON=1"]
+fn flake_archive_copies_between_daemons() {
+    require_env(REAL_DAEMON);
+    let f = fixture();
+    let (flake, _mid) = flake_to_archive(f.path());
+    std::fs::remove_file(flake.path().join("flake.lock")).unwrap();
+    let flake_ref = format!("path:{}", flake.path().display());
+    let (from, to) = (ScratchDaemon::start(), ScratchDaemon::start());
+    let archive = || {
+        let out = ok(run(brix_with_store()
+            .args(["--store", &from.uri(), "flake", "archive", "--json"])
+            .args(["--to", &to.uri(), &flake_ref])));
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()
+    };
+    let first = archive();
+    assert!(flake.path().join("flake.lock").exists());
+    let second = archive();
+    assert_ne!(first["path"], second["path"]);
+    for store in [&from, &to] {
+        let root = |json: &serde_json::Value| store.real_path(json["path"].as_str().unwrap());
+        assert!(!root(&first).join("flake.lock").exists());
+        assert!(root(&second).join("flake.lock").exists());
+        let mid = &second["inputs"]["mid"];
+        for input in [mid, &mid["inputs"]["dep"]] {
+            let path = input["path"].as_str().unwrap();
+            assert!(store.real_path(path).join("flake.nix").exists());
+        }
+        assert!(second["inputs"]["sub"].get("path").is_none());
+    }
+    let theirs = ok(nix_in(
+        flake.path(),
+        &[
+            "--store",
+            &ScratchDaemon::start().uri(),
+            "flake",
+            "archive",
+            "--json",
+            &flake_ref,
+        ],
+    ));
+    assert_eq!(
+        second,
+        serde_json::from_str::<serde_json::Value>(&theirs).unwrap()
+    );
+}
+
+/// `flake prefetch-inputs` puts every input in the store, not the flake,
+/// even when one of them cannot be fetched; with lazy trees, none.
+#[test]
+#[ignore = "runs Nix daemons on scratch stores; set BRIX_TEST_REAL_DAEMON=1"]
+fn flake_prefetch_inputs_copies_to_the_store() {
+    require_env(REAL_DAEMON);
+    let f = fixture();
+    let (flake, mid) = flake_to_archive(f.path());
+    let flake_ref = format!("path:{}", flake.path().display());
+    let paths = ok(run(brix().args([
+        "flake",
+        "archive",
+        "--dry-run",
+        "--json",
+        &flake_ref,
+    ])));
+    let paths: serde_json::Value = serde_json::from_str(&paths).unwrap();
+    let root = paths["path"].as_str().unwrap();
+    let mid_path = paths["inputs"]["mid"]["path"].as_str().unwrap();
+    let dep_path = paths["inputs"]["mid"]["inputs"]["dep"]["path"]
+        .as_str()
+        .unwrap();
+    let prefetch = |lazy: &str| {
+        let store = ScratchDaemon::start();
+        let out = run(brix_with_store()
+            .args([
+                "--store",
+                &store.uri(),
+                "flake",
+                "prefetch-inputs",
+                &flake_ref,
+            ])
+            .env("NIX_CONFIG", format!("lazy-trees = {lazy}")));
+        let has = [root, mid_path, dep_path].map(|path| store.real_path(path).exists());
+        (out, has)
+    };
+
+    let (out, has) = prefetch("true");
+    assert_eq!((out.status, has), (0, [false; 3]), "{}", out.stderr);
+    let (out, has) = prefetch("false");
+    assert_eq!(
+        (out.status, has),
+        (0, [false, true, true]),
+        "{}",
+        out.stderr
+    );
+    let theirs = ScratchDaemon::start();
+    let args = [
+        "--store",
+        &theirs.uri(),
+        "flake",
+        "prefetch-inputs",
+        &flake_ref,
+    ];
+    ok(nix_eager(&args));
+    assert!([mid_path, dep_path]
+        .iter()
+        .all(|path| theirs.real_path(path).exists()));
+
+    drop(mid);
+    let (out, has) = prefetch("false");
+    assert_eq!(
+        (out.status, has),
+        (1, [false, false, true]),
+        "{}",
+        out.stderr
+    );
+}
+
+/// Only a daemon's store is brix's to write; Nix copies to the others.
+#[test]
+fn flake_archive_to_a_binary_cache_runs_nix() {
+    let (_dir, fake) = fake_nix();
+    let args = ["flake", "archive", "--to", "file:///cache"];
+    let out = run(brix_with_store().env(DELEGATE_NIX, &fake).args(args));
+    assert_eq!(out.status, 3, "{}", out.stderr);
+    assert_eq!(out.stdout, "flake\narchive\n--to\nfile:///cache\n");
+    assert!(
+        out.stderr.contains("brix can only copy to a Nix daemon"),
+        "{}",
+        out.stderr
+    );
 }
 
 #[test]

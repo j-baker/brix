@@ -1212,7 +1212,7 @@ fn dispatch<'r, 'h>(
             }
         }
         "getEnv" => {
-            force_string_no_ctx(
+            let variable = force_string_no_ctx(
                 language,
                 machine,
                 roots,
@@ -1220,7 +1220,12 @@ fn dispatch<'r, 'h>(
                 pos,
                 "while evaluating the first argument passed to builtins.getEnv",
             )?;
-            allocation(machine.heap.string(roots, b""))
+            let ev = language.legacy();
+            let value = match ev.config.pure_eval {
+                true => None,
+                false => ev.host.get_env(&variable),
+            };
+            allocation(machine.heap.string(roots, &value.unwrap_or_default()))
         }
         "abort" | "throw" => {
             let v = coerce_with_context(

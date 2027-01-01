@@ -30,10 +30,10 @@ in [Parallel evaluation](PARALLEL_EVALUATION.md).
    `throw` precedence, laziness). The Nix language test corpus
    (`tests/functional/lang` in `nix-src`) and differential tests against the
    real `nix` binary are the acceptance tests.
-2. **Flakes with pure evaluation only.** No `NIX_PATH`, no `--impure`, no
-   channels, no `nix-env`. `--expr` and `--file` work, but evaluate in
-   pure mode too (`--file` with its directory readable), where Nix's
-   `--file` implies `--impure`.
+2. **Flakes with pure evaluation first.** `--impure`, and `--file` which
+   implies it as in Nix, are evaluated by brix as well (`NIX_PATH`,
+   `getEnv`, unlocked fetches, any file), but the design is for pure
+   evaluation. No `nix-env`.
 3. **A virtual store.** The store directory (`/nix/store`) is a parameter.
    Nothing is ever written to disk; "adding a path to the store" means
    computing its NAR hash and store path and remembering where its content
@@ -422,7 +422,9 @@ on a pool of `http-connections` threads (`brix/src/fetching.rs`):
   flakes that declare it and the node's own inputs start in the
   background (`prefetch_plan`); a flake evaluation never reaches is not
   fetched, as in Nix;
-- `flake prefetch-inputs` starts every input at once, as Nix's does.
+- `flake prefetch-inputs` starts every input at once, as Nix's does, then
+  copies them to the store unless `lazy-trees` is set or the store is
+  `dummy://`.
 
 A background result is handed to the first foreground request with the
 same attributes, so evaluation sees exactly what a foreground fetch would
@@ -579,7 +581,8 @@ the help text, and `args.rs` parses `argv` the way Nix's
 `build`, `bundle`, `path-info`, `search`, `derivation show` and `add`,
 `hash`, `help`, `help-stores` and the `flake` subcommands `metadata`,
 `info`, `show`, `lock`, `update`, `check`, `prefetch`,
-`prefetch-inputs`, `init`, `new` and `compile`.
+`prefetch-inputs`, `archive`, `init`, `new` and `compile`. (`archive --to`
+a store other than a daemon's is run by Nix, see below.)
 
 `develop` and `print-dev-env` work as in Nix: brix writes the
 `<name>-env` variant of the derivation (its builder runs Nix's own
@@ -591,7 +594,8 @@ bash with. `run`, `shell` and `develop` start their program with
 leave it.
 
 The other `nix` commands (`repl`, `log`, `why-depends`, `profile`,
-`store`, `registry`, …) are run by Nix itself: brix parses the
+`store`, `registry`, …) are run by Nix itself, with a line on stderr
+saying so: brix parses the
 command line (so `--help` and usage errors are its own), refuses the brix
 extension flags Nix would not know, and replaces itself with the `nix`
 binary named by `BRIX_DELEGATE_NIX`, given the original arguments. The

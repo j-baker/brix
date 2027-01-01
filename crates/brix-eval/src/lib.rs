@@ -44,6 +44,7 @@ mod grisu;
 mod host;
 pub mod image;
 mod import;
+mod impure;
 pub mod ir;
 pub mod json;
 pub mod lazy_tree;
@@ -98,11 +99,12 @@ pub use error::{
     best_suggestions, best_suggestions_bytes, format_suggestions, format_suggestions_bytes,
     scored_suggestions, scored_suggestions_bytes, Error, ErrorKind, EvalError, Position,
 };
-pub use evaluator::{Config, Evaluator};
+pub use evaluator::{Config, Evaluator, LookupPathElem};
 pub use host::{
     BuildRequest, EvalStoreView, FetchAttr, FetchError, FetchRequest, FetchedFile, FetchedTree,
     Host, NullHost, SourceNar,
 };
+pub use impure::is_pseudo_url;
 pub use ir::Origin;
 pub use lazy_tree::LazyTreeId;
 pub use mount::DisplayPrefixAccessor;

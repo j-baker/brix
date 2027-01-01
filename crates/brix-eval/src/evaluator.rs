@@ -59,6 +59,42 @@ pub struct Config {
     /// file a compiled image cannot serve. Front ends set it from
     /// `BRIX_TIMINGS`; the library reads no environment variable.
     pub timings: bool,
+    /// `pure-eval`: no environment, no clock, no search path, and no files
+    /// but the store's, fetched ones and those the host allows. The
+    /// settings below only matter without it.
+    pub pure_eval: bool,
+    /// `builtins.nixPath`: the search path `<name>` is looked up in.
+    pub nix_path: Vec<LookupPathElem>,
+    /// `builtins.currentTime`, in seconds since 1970.
+    pub current_time: i64,
+    /// `builtins.currentSystem`.
+    pub current_system: String,
+    /// What `~/…` path literals are relative to.
+    pub home: Option<Vec<u8>>,
+    /// The current directory, which relative search path entries are
+    /// resolved against.
+    pub cwd: Option<Vec<u8>>,
+}
+
+/// An entry of the search path (`LookupPath::Elem`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LookupPathElem {
+    pub prefix: Vec<u8>,
+    pub path: Vec<u8>,
+}
+
+impl LookupPathElem {
+    /// `LookupPath::Elem::parse`: `prefix=path`, or a path alone.
+    pub fn parse(elem: &[u8]) -> LookupPathElem {
+        let (prefix, path) = match elem.iter().position(|&b| b == b'=') {
+            Some(at) => (&elem[..at], &elem[at + 1..]),
+            None => (&b""[..], elem),
+        };
+        LookupPathElem {
+            prefix: prefix.to_vec(),
+            path: path.to_vec(),
+        }
+    }
 }
 
 impl Default for Config {
@@ -74,6 +110,12 @@ impl Default for Config {
             eval_cores: 1,
             lints: brix_syntax::Lints::default(),
             timings: false,
+            pure_eval: true,
+            nix_path: Vec::new(),
+            current_time: 0,
+            current_system: String::new(),
+            home: None,
+            cwd: None,
         }
     }
 }
@@ -208,6 +250,9 @@ pub struct Evaluator<'a> {
     pub(crate) regex_cache: RefCell<HashMap<Vec<u8>, Rc<crate::regex::Regex>>>,
     /// Paths readable in pure mode besides the store (`allowPath`).
     allowed_paths: RefCell<AllowList>,
+    /// What each search path entry turned out to be (`lookupPathResolved`);
+    /// `None` is one to ignore.
+    pub(crate) lookup_resolved: RefCell<HashMap<Vec<u8>, Option<CanonPath>>>,
     /// Built-ins reachable by name for the evaluator's own use
     /// (`readFileType` for `readDir`, `derivationStrict` for `derivation`).
     pub(crate) internal: RefCell<HashMap<&'static str, ValueRef<'a>>>,
@@ -340,6 +385,7 @@ impl<'a> Evaluator<'a> {
             imports: RefCell::new(hashbrown::HashMap::new()),
             regex_cache: RefCell::new(HashMap::new()),
             allowed_paths: RefCell::new(allowed_paths),
+            lookup_resolved: RefCell::new(HashMap::new()),
             internal: RefCell::new(HashMap::new()),
             derivation_fn: Cell::new(None),
             store_paths: RefCell::new(Default::default()),
@@ -1145,7 +1191,7 @@ impl<'a> Evaluator<'a> {
     /// Pure-mode access control (`AllowListSourceAccessor`): only the store
     /// directory and explicitly allowed paths are readable.
     pub fn check_path_access(&self, p: &PathVal<'_>) -> Result<()> {
-        if p.accessor != self.root_accessor {
+        if !self.config.pure_eval || p.accessor != self.root_accessor {
             return Ok(());
         }
         // Nix's pure mode starts with an empty allow list: even valid store

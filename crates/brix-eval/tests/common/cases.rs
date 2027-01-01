@@ -12,7 +12,8 @@ pub const DIFFERENTIAL_CASES: &[&str] = &[
     "builtins.elem (x: x) [(x: x)]",
     "let a = { type = \"derivation\"; outPath = \"a\"; }; b = { type = \"derivation\"; outPath = \"b\"; }; c = { type = \"derivation\"; outPath = \"a\"; extra = throw \"unused\"; }; in builtins.seq (a == b) (builtins.seq (a == c) (builtins.elem a [b c]))",
     "let a = { type = \"derivation\"; outPath = abort \"must not force left output\"; }; warm = { type = \"derivation\"; extra = 0; }; b = { type = throw \"right type\"; outPath = \"x\"; }; in builtins.seq (a == warm) (builtins.tryEval (builtins.elem a [b])).success",
-    "let a = { type = \"derivation\"; outPath = \"${{tree}}\"; }; b = { type = \"derivation\"; outPath = builtins.unsafeDiscardStringContext \"${{tree}}\"; }; in builtins.seq (a == b) (builtins.elem a [b])",
+    // One fetch: Nix's lazy trees mount each at a random store path.
+    "let t = {tree}; a = { type = \"derivation\"; outPath = \"${t}\"; }; b = { type = \"derivation\"; outPath = builtins.unsafeDiscardStringContext \"${t}\"; }; in builtins.seq (a == b) (builtins.elem a [b])",
     "let xs = builtins.genList (i: { type = \"derivation\"; outPath = toString i; }) 200; a = { type = \"derivation\"; outPath = \"199\"; }; in builtins.seq (builtins.elem a xs) (builtins.elem a xs)",
 
     "let a = { type = \"derivation\"; outPath = throw \"forced\"; }; b = { type = \"derivation\"; outPath = \"x\"; }; in builtins.seq (builtins.tryEval (a == b)) (builtins.tryEval (a == b)).success",

@@ -115,10 +115,18 @@ impl ImageCompileContext {
                     short_path_literals,
                     absolute_path_literals,
                 },
+            ref home,
         } = parse_options;
         data.push(u8::from(pipe_operators));
         for lint in [url_literals, short_path_literals, absolute_path_literals] {
             data.push(lint as u8);
+        }
+        // `~/…` literals are compiled to paths below it. Pure evaluation,
+        // without one, hashes as it always has.
+        if let Some(home) = home {
+            data.extend_from_slice(b"home");
+            data.extend_from_slice(&(home.len() as u32).to_le_bytes());
+            data.extend_from_slice(home);
         }
         data.extend_from_slice(&(base_symbols.len() as u32).to_le_bytes());
         for name in &base_symbols {

@@ -191,6 +191,35 @@ pub trait Host: crate::runtime::ThreadSafe {
         )))
     }
 
+    /// Fetches the source tree of a flake reference, looked up in every
+    /// registry: a `flake:` entry of the search path. Impure evaluation
+    /// only.
+    fn fetch_flake_ref(&self, reference: &str) -> Result<FetchedTree, FetchError> {
+        Err(FetchError::new(format!(
+            "'flake:{reference}' is not supported by this host (no fetcher configured)"
+        )))
+    }
+
+    /// The environment variable `name`, for `builtins.getEnv`. Impure
+    /// evaluation only.
+    fn get_env(&self, name: &[u8]) -> Option<Vec<u8>> {
+        let _ = name;
+        None
+    }
+
+    /// Makes a store path valid, by substitution if need be
+    /// (`Store::ensurePath`), for `builtins.storePath`. The default only
+    /// has the paths that are valid already.
+    fn ensure_path(&self, path: &StorePath) -> std::result::Result<(), String> {
+        if self.is_valid_path(path)? {
+            Ok(())
+        } else {
+            Err(format!(
+                "path '{path}' does not exist and cannot be created"
+            ))
+        }
+    }
+
     /// Downloads a file for `fetchurl` (no unpacking).
     fn fetch_file(&self, url: &str, name: &str) -> Result<FetchedFile, String> {
         let _ = name;

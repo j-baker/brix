@@ -126,7 +126,7 @@ Each also has a `brix` alias. All four expose the same options:
 
 `fallbackPackage` defaults to `pkgs.nix`. The module installs that package
 with only `bin/nix` replaced by a wrapper running brix. Commands brix
-delegates go straight to the selected package's original `bin/nix` through
+delegates (those it does not implement; it logs each one on stderr) go straight to the selected package's original `bin/nix` through
 an absolute store path. The wrapper pins `BRIX_DELEGATE_NIX` to that path,
 even if the variable was already set in your shell. Other commands,
 including `nix-store`, `nix-build` and `nix-daemon`, remain those of the

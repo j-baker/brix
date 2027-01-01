@@ -36,6 +36,7 @@ impl<'a> Evaluator<'a> {
         brix_syntax::ParseOptions {
             pipe_operators: self.experimental("pipe-operators"),
             lints: self.config.lints,
+            home: self.config.home.clone().filter(|_| !self.config.pure_eval),
         }
     }
 
@@ -172,6 +173,12 @@ impl<'a> Evaluator<'a> {
         accessor
             .resolve_symlinks(path, resolve_final)
             .map_err(|e| self.fs_error(accessor, path, e))
+    }
+
+    /// `SourcePath::resolveSymlinks`, after access checks.
+    pub(crate) fn resolve_path(&self, p: &PathVal<'_>) -> Result<CanonPath> {
+        let (accessor, path) = self.checked_source(p)?;
+        self.resolve(&*accessor, &path, true)
     }
 
     /// `SourcePath::readFile` after resolving symlinks: the file must

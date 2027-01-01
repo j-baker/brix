@@ -33,7 +33,8 @@ fn run_output(command: &str, name: &str, children: &str, extra: &[&str]) -> (boo
     let mut output = tempfile::tempfile().unwrap();
     let status = Command::cargo_bin("brix")
         .unwrap()
-        .args(["--store", "dummy://", "flake", command])
+        // Several workers report checks as they complete, in any order.
+        .args(["--store", "dummy://", "--eval-cores", "1", "flake", command])
         .args(extra)
         .arg(format!("path:{}", dir.path().display()))
         .stdout(Stdio::from(output.try_clone().unwrap()))
@@ -109,7 +110,11 @@ fn show_continues_past_broken_legacy_children() {
     );
     assert!(success, "{text}");
     assert_order(&text, &["a\u{1b}[0m\n", "b\u{1b}[0m\n", ": remaining leaf"]);
-    assert_eq!(text.matches("b\u{1b}[0m\n").count(), 1, "{text}");
+    // Not the first line: the directory's random name may end in "b" too.
+    let b_lines = text
+        .lines()
+        .filter(|line| line.contains("───") && line.ends_with("b\u{1b}[0m"));
+    assert_eq!(b_lines.count(), 1, "{text}");
     assert!(!text.contains("broken"), "{text}");
 }
 

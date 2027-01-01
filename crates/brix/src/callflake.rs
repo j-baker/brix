@@ -338,7 +338,7 @@ fn prim_get_flake<'h>(
         .input
         .is_locked(&host.settings)
         .map_err(|e| cx.services().error_at(ErrorKind::Eval, e.to_string(), pos))?;
-    if path.is_none() && !locked {
+    if host.pure_eval && path.is_none() && !locked {
         let at = cx
             .services()
             .position(pos)
@@ -356,7 +356,12 @@ fn prim_get_flake<'h>(
             pos,
         ));
     }
-    match lock_and_call_raw(cx, host, &flake_ref, &LockFlags::pure(), true) {
+    let flags = LockFlags {
+        use_registries: !host.pure_eval && host.use_registries,
+        allow_unlocked: !host.pure_eval,
+        ..LockFlags::pure()
+    };
+    match lock_and_call_raw(cx, host, &flake_ref, &flags, true) {
         Ok((_, value)) => Ok(value),
         Err(LockAndCallError::Eval(error)) => Err(error),
         Err(LockAndCallError::Other(error)) => {

@@ -120,6 +120,10 @@ pub struct NativeHost {
     substituters: Option<Arc<crate::substitute::Substituters>>,
     overrides: RefCell<HashMap<u64, HashMap<String, Override>>>,
     next_call: Cell<u64>,
+    /// `pure-eval`.
+    pub(crate) pure_eval: bool,
+    /// `use-registries`.
+    pub(crate) use_registries: bool,
     /// `flake-registry`.
     flake_registry: String,
     registries: RefCell<Option<Vec<Registry>>>,
@@ -219,11 +223,17 @@ impl NativeHost {
             daemon: daemon.clone(),
         });
         Ok(NativeHost {
-            root: Arc::new(HostRoot::new(
-                &store_dir,
-                &allowed,
-                StoreFs::new(&store_dir, daemon.clone()),
-            )),
+            root: Arc::new(if config.eval.pure_eval {
+                HostRoot::new(
+                    &store_dir,
+                    &allowed,
+                    StoreFs::new(&store_dir, daemon.clone()),
+                )
+            } else {
+                HostRoot::impure()
+            }),
+            pure_eval: config.eval.pure_eval,
+            use_registries: config.fetch.use_registries,
             store_dir,
             allowed,
             settings,
@@ -1027,19 +1037,28 @@ impl Host for NativeHost {
             _ => Input::from_attrs(&self.settings, fetch_to_attrs(&request.attrs)),
         }
         .map_err(|e| flake_fetch_error(&e))?;
+        // `UseRegistries::Limited`: the flag and global registries.
+        if !self.pure_eval && !input.is_direct() {
+            (input, _) = brix_flake::lookup_in_registries(
+                &self.registries(),
+                &input,
+                brix_flake::UseRegistries::Limited,
+            )
+            .map_err(|e| flake_fetch_error(&e))?;
+        }
         // `input.to_string()`, which Nix prints before anything is fetched
         // (in the pure-mode check's message, and for `checkURI`): where a
         // Git input's `publicKeys` that is not JSON fails.
         let url = input
             .to_url_text(false)
             .map_err(|e| flake_fetch_error(&e))?;
-        // Pure evaluation (brix's only mode) fetches locked inputs, and an
+        // Pure evaluation fetches locked inputs, and an
         // unlocked one with a NAR hash after a warning (`fetchTree`).
         let locked = input
             .is_locked(&self.settings)
             .map_err(|e| flake_fetch_error(&e))?;
         let nar_hash = input.nar_hash().map_err(|e| flake_fetch_error(&e))?;
-        if !locked {
+        if self.pure_eval && !locked {
             if nar_hash.is_none() {
                 return Err(FetchError::new(format!(
                     "in pure evaluation mode, '{}' doesn't fetch unlocked input '{url}'",
@@ -1062,6 +1081,50 @@ impl Host for NativeHost {
             .map_err(|e| fetch_error(&e))?;
         self.to_eval_tree(&tree, request.empty_rev_fallback)
             .map_err(|e| fetch_error(&e))
+    }
+
+    fn fetch_flake_ref(&self, reference: &str) -> std::result::Result<FetchedTree, FetchError> {
+        let options = brix_flake::ParseOptions {
+            allow_missing: true,
+            ..Default::default()
+        };
+        let flake_ref = brix_flake::parse_flake_ref(&self.settings, reference, &options)
+            .map_err(|e| flake_fetch_error(&e))?;
+        // `FlakeRef::resolve`: every registry, if the reference needs one.
+        let input = if flake_ref.input.is_direct() {
+            flake_ref.input
+        } else {
+            brix_flake::lookup_in_registries(
+                &self.registries(),
+                &flake_ref.input,
+                brix_flake::UseRegistries::All,
+            )
+            .map_err(|e| flake_fetch_error(&e))?
+            .0
+        };
+        let tree = self
+            .fetch_locked(&input, true)
+            .map_err(|e| fetch_error(&e))?;
+        self.to_eval_tree(&tree, false).map_err(|e| fetch_error(&e))
+    }
+
+    fn get_env(&self, name: &[u8]) -> Option<Vec<u8>> {
+        let value = std::env::var_os(brix_store::os_path::to_path(name)?)?;
+        brix_store::os_path::path_bytes(std::path::Path::new(&value)).map(|v| v.to_vec())
+    }
+
+    fn ensure_path(&self, path: &StorePath) -> std::result::Result<(), String> {
+        if self.trees.borrow().contains_key(path) {
+            return Ok(());
+        }
+        let mut daemon = self.daemon.lock().expect("daemon state poisoned");
+        match daemon.try_client().map_err(|e| e.to_string())? {
+            Some(client) => client.ensure_path(path).map_err(|e| e.to_string()),
+            None => Err(format!(
+                "path '{}' is required, but there is no substituter that can build it",
+                self.store_dir.display(path)
+            )),
+        }
     }
 
     fn fetch_file(&self, url: &str, name: &str) -> std::result::Result<FetchedFile, String> {

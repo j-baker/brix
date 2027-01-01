@@ -248,11 +248,35 @@ fn dispatch<'r, 'h>(
                 brix_store::derivation::hash_placeholder(&name).as_bytes(),
             ))
         }
-        "storePath" => Err(ev.error_at(
+        "storePath" if ev.config.pure_eval => Err(ev.error_at(
             ErrorKind::Eval,
             "'builtins.storePath' is not allowed in pure evaluation mode",
             pos,
         )),
+        "storePath" => {
+            let (accessor, path, mut context) = coerce_path(
+                l,
+                m,
+                r,
+                a[0],
+                pos,
+                "while evaluating the first argument passed to 'builtins.storePath'",
+            )?;
+            let (path, store_path) = m.heap.blocking(|| {
+                ev.existing_store_path(
+                    &PathVal {
+                        accessor,
+                        path: &path,
+                    },
+                    pos,
+                )
+            })?;
+            let element = OwnedContext::Opaque(store_path.as_str().as_bytes().to_vec());
+            if !context.contains(&element) {
+                context.push(element);
+            }
+            strings::string(m, r, path.as_bytes(), &context)
+        }
         "toPath" => {
             let (accessor, path, context) = coerce_path(
                 l,
@@ -552,71 +576,8 @@ fn find_file<'r, 'h>(
         pos,
         "while evaluating the second argument passed to builtins.findFile",
     )?;
-    for (prefix, path) in &lookup {
-        let Some(rest) = name.strip_prefix(prefix.as_slice()) else {
-            continue;
-        };
-        let suffix = if !prefix.is_empty() && !rest.is_empty() {
-            match rest.strip_prefix(b"/") {
-                Some(rest) => rest,
-                None => continue,
-            }
-        } else {
-            rest
-        };
-        // Preserve the existing host's absolute-only lookup policy.
-        if !path.starts_with(b"/") {
-            continue;
-        }
-        let base = ev.canon_path(path)?;
-        if ev
-            .lstat(
-                &PathVal {
-                    accessor: ev.root_accessor,
-                    path: base.as_bytes(),
-                },
-                true,
-            )?
-            .is_none()
-        {
-            ev.host.log(&crate::terminal::indent_message(
-                "warning",
-                msg!(
-                    "Nix search path entry '",
-                    path,
-                    "' does not exist, ignoring"
-                ),
-            ));
-            continue;
-        }
-        let full = base.join(&ev.canon_path(suffix)?);
-        if ev
-            .lstat(
-                &PathVal {
-                    accessor: ev.root_accessor,
-                    path: full.as_bytes(),
-                },
-                true,
-            )?
-            .is_some()
-        {
-            return allocation(m.heap.path(r, ev.root_accessor, full.as_bytes()));
-        }
-    }
-    if let Some(name) = name.strip_prefix(b"nix/") {
-        let accessor = ev.corepkgs_accessor();
-        let path = ev.canon_path(name)?;
-        return allocation(m.heap.path(r, accessor, path.as_bytes()));
-    }
-    Err(ev.error_at(
-        ErrorKind::Thrown,
-        msg!(
-            "cannot look up '<",
-            name,
-            ">' in pure evaluation mode (use '--impure' to override)"
-        ),
-        pos,
-    ))
+    let (accessor, path) = m.heap.blocking(|| ev.find_file(&lookup, &name, pos))?;
+    allocation(m.heap.path(r, accessor, path.as_bytes()))
 }
 
 fn to_file<'r, 'h>(

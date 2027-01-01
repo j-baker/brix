@@ -385,7 +385,10 @@ fn fetch<'a>(
         let what = || msg!("the URL passed to '", who, "'");
         url = Some(fetch_text(ev, s, what, pos)?.to_owned());
     }
-    let url = url.unwrap();
+    let mut url = url.unwrap();
+    if who == "fetchTarball" {
+        url = ev.resolve_pseudo_url(&url);
+    }
     if name.is_empty() {
         name = url.rsplit('/').next().unwrap_or("").to_owned();
     }
@@ -408,15 +411,15 @@ fn fetch<'a>(
             pos,
         ));
     }
-    let Some(h) = expected_hash else {
+    if ev.config.pure_eval && expected_hash.is_none() {
         return Err(ev.error_at(
             ErrorKind::Eval,
             format!("in pure evaluation mode, '{who}' requires a 'sha256' argument"),
             pos,
         ));
-    };
-    let expected_path = if h.algo() == HashAlgo::Sha256 {
-        Some(
+    }
+    let expected_path = match expected_hash {
+        Some(h) if h.algo() == HashAlgo::Sha256 => Some(
             ev.config
                 .store_dir
                 .make_fixed_output_path(
@@ -432,9 +435,8 @@ fn fetch<'a>(
                     },
                 )
                 .map_err(|e| ev.error(ErrorKind::Eval, e.to_string()))?,
-        )
-    } else {
-        None
+        ),
+        _ => None,
     };
     // Pinned and already there (`ensurePath`: valid in the store or
     // substitutable): brix's own store, then the host's.
@@ -455,10 +457,12 @@ fn fetch<'a>(
         attrs.insert("type".into(), FetchAttr::String("tarball".into()));
         attrs.insert("url".into(), FetchAttr::String(url.clone()));
         attrs.insert("name".into(), FetchAttr::String(name.clone()));
-        attrs.insert(
-            "narHash".into(),
-            FetchAttr::String(h.to_string(HashFormat::Sri, true)),
-        );
+        if let Some(h) = expected_hash {
+            attrs.insert(
+                "narHash".into(),
+                FetchAttr::String(h.to_string(HashFormat::Sri, true)),
+            );
+        }
         let tree = ev
             .host
             .fetch_tree(&FetchRequest {
@@ -474,7 +478,7 @@ fn fetch<'a>(
     } else {
         let file = ev.host.fetch_file(&url, &name).map_err(fetch_error)?;
         let actual = Hash::of(HashAlgo::Sha256, &file.contents);
-        if actual != h {
+        if let Some(h) = expected_hash.filter(|h| *h != actual) {
             let e = ev.error(
                 ErrorKind::Eval,
                 format!(
@@ -546,6 +550,7 @@ fn prim_fetch_mercurial<'a>(
     args: &[ValueRef<'a>],
 ) -> Result<Value<'a>> {
     let mut url = String::new();
+    let mut reference: Option<String> = None;
     let mut rev: Option<String> = None;
     let mut name = "source".to_owned();
     let mut context = StringContext::new();
@@ -573,10 +578,14 @@ fn prim_fetch_mercurial<'a>(
                     )?;
                     // Unlike `fetchGit`'s, this `rev` is a revision when it
                     // matches `revRegex` (40 hex digits) and the input's
-                    // `ref` otherwise, which pure evaluation, brix's only
-                    // mode, never gets to fetch (below).
-                    rev = (s.len() == 40 && s.iter().all(u8::is_ascii_hexdigit))
-                        .then(|| String::from_utf8_lossy(s).to_ascii_lowercase());
+                    // `ref` otherwise, which pure evaluation never gets to
+                    // fetch (below).
+                    if s.len() == 40 && s.iter().all(u8::is_ascii_hexdigit) {
+                        rev = Some(String::from_utf8_lossy(s).to_ascii_lowercase());
+                    } else if !ev.config.pure_eval {
+                        let what = || msg!("argument 'rev' to 'fetchMercurial'");
+                        reference = Some(fetch_text(ev, s, what, a.pos)?.to_owned());
+                    }
                 }
                 b"name" => {
                     let s = ev.force_string_no_ctx(
@@ -611,12 +620,12 @@ fn prim_fetch_mercurial<'a>(
         url = fetch_text(ev, s, what, pos)?.to_owned();
     }
     // A plain `Error`, without a position of its own.
-    let Some(rev) = rev else {
+    if ev.config.pure_eval && rev.is_none() {
         return Err(ev.error(
             ErrorKind::Eval,
             "in pure evaluation mode, 'fetchMercurial' requires a Mercurial revision",
         ));
-    };
+    }
     let mut attrs: BTreeMap<String, FetchAttr> = BTreeMap::new();
     attrs.insert("type".into(), FetchAttr::String("hg".into()));
     let url = if url.contains("://") {
@@ -626,7 +635,8 @@ fn prim_fetch_mercurial<'a>(
     };
     attrs.insert("url".into(), FetchAttr::String(url));
     attrs.insert("name".into(), FetchAttr::String(name));
-    attrs.insert("rev".into(), FetchAttr::String(rev));
+    attrs.extend(reference.map(|r| ("ref".into(), FetchAttr::String(r))));
+    attrs.extend(rev.map(|r| ("rev".into(), FetchAttr::String(r))));
     let tree = ev
         .host
         .fetch_tree(&FetchRequest {

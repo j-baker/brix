@@ -314,6 +314,12 @@ impl<'s> Resolver<'s> {
         Ok(self)
     }
 
+    /// Takes `root` as what `--file` evaluated to.
+    pub fn with_root(mut self, root: Cursor<'s>) -> Self {
+        self.root = Some(root);
+        self
+    }
+
     pub fn session(&self) -> &'s Session {
         self.session
     }

@@ -26,6 +26,18 @@ pub(crate) struct HostRoot {
 }
 
 impl HostRoot {
+    /// The root of impure evaluation: the real file system. Nix puts its
+    /// store below it in a union, for paths that are not on disk; brix
+    /// mounts those here or in the evaluator.
+    pub(crate) fn impure() -> HostRoot {
+        HostRoot {
+            inner: RwLock::new(MountedAccessor::new(Arc::new(LogicalFs::new(
+                PathBuf::from("/"),
+                "",
+            )))),
+        }
+    }
+
     /// `allowed` are directories of the real file system (they come from
     /// file-system paths, see `NativeHost::new`).
     pub(crate) fn new(store_dir: &StoreDir, allowed: &[CanonPath], store_fs: StoreFs) -> HostRoot {

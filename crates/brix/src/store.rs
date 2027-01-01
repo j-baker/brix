@@ -836,6 +836,29 @@ impl Session {
         self.upload_for(&paths, "adding to the store")
     }
 
+    /// Copies sources this session fetched to another daemon's store, those
+    /// it lacks (`copyPaths`).
+    pub fn store_copy_sources(&self, paths: &[StorePath], destination: &str) -> Result<()> {
+        let uri = match destination {
+            "auto" => "daemon",
+            uri => uri,
+        };
+        let config = Config {
+            daemon: Some(uri.to_owned()),
+            ..self.config.clone()
+        };
+        let mut state = DaemonState::new(&config, self.config.store_dir())?;
+        let _waiting = brix_flake::Waiting::new(&*self.config.progress);
+        self.with(|ctx| {
+            daemon_build::upload_closures(
+                state.client("copying to a store")?,
+                self.config.store_dir(),
+                ctx.ev.services(),
+                paths.iter().cloned().collect(),
+            )
+        })
+    }
+
     /// Builds (or substitutes) `paths`, returning one result per request
     /// the daemon answered (`buildPathsWithResults`).
     pub fn store_realise(
@@ -867,6 +890,14 @@ impl Session {
     pub fn store_is_valid_path(&self, path: &StorePath) -> Result<bool> {
         self.with_daemon("querying a store path", |_, client| {
             Ok(client.is_valid_path(path)?)
+        })
+    }
+
+    /// Whether there is a store at all (`dummy://` is none).
+    pub fn store_is_configured(&self) -> bool {
+        self.with(|ctx| {
+            let daemon = ctx.host.daemon.lock().expect("daemon state poisoned");
+            daemon.is_configured()
         })
     }
 

@@ -32,6 +32,9 @@ pub struct ParseOptions {
     pub pipe_operators: bool,
     /// The `lint-*` settings.
     pub lints: Lints,
+    /// The home directory `~/…` path literals are below. `None`, as in
+    /// pure evaluation, makes them an error.
+    pub home: Option<Vec<u8>>,
 }
 
 /// How the parser treats a deprecated or non-portable construct (Nix's
@@ -115,6 +118,7 @@ fn parse_with_base(
         lookahead: VecDeque::new(),
         base_dir,
         lints: options.lints,
+        home: options.home.clone(),
         warnings,
     };
     let expr = parser.parse_expr()?;
@@ -132,6 +136,7 @@ struct Parser<'a> {
     lookahead: VecDeque<Token<'a>>,
     base_dir: &'a [u8],
     lints: Lints,
+    home: Option<Vec<u8>>,
     warnings: &'a mut Vec<Warning>,
 }
 
@@ -707,6 +712,19 @@ impl<'a> Parser<'a> {
             }
             // Pure evaluation rejects these before `lint-absolute-path-literals`
             // would look at them.
+            Tok::HPath(literal) if self.home.is_some() => {
+                let text = std::str::from_utf8(literal).expect("path characters are ASCII");
+                self.diagnose(self.lints.absolute_path_literals, "lint-absolute-path-literals", pos, |_| {
+                    format!("home path literals are not portable. Consider replacing path literal '{text}' by a string, relative path, or parameter")
+                })?;
+                let home = self.home.as_deref().expect("checked by the guard");
+                let start = Expr::Path {
+                    pos,
+                    anchor: PathAnchor::Root,
+                    path: resolve_path_literal(&text[2..], home),
+                };
+                self.parse_path_rest(pos, start)
+            }
             Tok::HPath(literal) => Err(ParseError {
                 msg: [
                     &b"the path '"[..],
